@@ -455,6 +455,122 @@ describe("the physical inputs and source gain (F02-B, F03-G)", () => {
   });
 });
 
+describe("the channel source, pair, name, color and Rec Point settings (F03-I, F03-J, F03-K, F03-R)", () => {
+  const value = (uri: string) => `<id-a> post /vd/parameters/${uri}?operation=value`;
+  const parameterRequests = (requests: readonly string[]) => requests.filter((line) => line.includes("/vd/parameters/"));
+
+  it("write a stereo channel side's input port at that side's address, a mono channel's at its own, and read them back (F03-I-A)", async () => {
+    const at = await unit({ parameters: { "209:0:0": 4294967295, "22:0:0": 0 } });
+    const set = await urx(["channel", "source", "set", "--channel", "5", "--side", "left", "--value", "usb-main-a-right", "--json"], at.listPort);
+    expect(JSON.parse(set.stdout).data).toMatchObject({ target: { channel: 5, side: "left" }, requested: "usb-main-a-right", planned: "usb-main-a-right", outcome: "accepted" });
+    expect(at.requests).toEqual([...CONNECT, ...guarded(value("209:0:0"))]);
+    expect((await urx(["channel", "source", "get", "--channel", "5", "--side", "left"], at.listPort)).stdout).toMatch(/^channel 5 left: usb-main-a-right \(observed/);
+    expect((await urx(["channel", "source", "get", "--channel", "1"], at.listPort)).stdout).toMatch(/^channel 1: input-1 \(observed/);
+    expect((await urx(["channel", "source", "set", "--channel", "1", "--value", "none"], at.listPort)).stdout).toBe("channel 1: none accepted\n");
+    expect((await urx(["channel", "source", "get", "--channel", "1", "--json"], at.listPort)).stdout).toMatch(/"reading":\{"value":"none"/);
+  });
+
+  it("refuse an input port the model lacks as unsupported, and one no model has before looking for a device (F03-I-A)", async () => {
+    const at = await unit();
+    const absent = await urx(["channel", "source", "set", "--channel", "1", "--value", "hdmi-left", "--json"], at.listPort);
+    expect(JSON.parse(absent.stdout).error.code).toBe("unsupported_operation");
+    expect(parameterRequests(at.requests)).toEqual([]);
+    const before = at.requests.length;
+    for (const text of ["aux", "usb-daw-13", "input-5", "", "NONE"]) {
+      const result = await urx(["channel", "source", "set", "--channel", "1", "--value", text, "--json"], at.listPort);
+      expect(JSON.parse(result.stdout).error.code, text).toBe("invalid_input");
+    }
+    expect(at.requests.slice(before)).toEqual([]);
+  });
+
+  it("read a pair's link and write its PAN or balance mode at its first channel, refusing its second channel and a stereo channel (F03-J-B)", async () => {
+    const at = await unit({ parameters: { "23:0:0": 1, "891:0:2": 0 } });
+    expect((await urx(["channel", "stereo-link", "get", "--channel", "1"], at.listPort)).stdout).toMatch(/^channel 1: on \(observed/);
+    const set = await urx(["channel", "pan-mode", "set", "--channel", "3", "--value", "balance", "--json"], at.listPort);
+    expect(JSON.parse(set.stdout).data).toMatchObject({ target: { channel: 3 }, planned: "balance", outcome: "accepted" });
+    expect(at.requests.slice(-4)).toEqual(guarded(value("891:0:2")));
+    expect((await urx(["channel", "pan-mode", "get", "--channel", "3"], at.listPort)).stdout).toMatch(/^channel 3: balance \(observed/);
+    const before = at.requests.length;
+    for (const [args, code] of [
+      [["channel", "pan-mode", "set", "--channel", "2", "--value", "pan"], "invalid_input"],
+      [["channel", "stereo-link", "get", "--channel", "4"], "invalid_input"],
+      [["channel", "pan-mode", "get", "--channel", "5"], "unsupported_operation"],
+    ] as const) {
+      const result = await urx([...args, "--json"], at.listPort);
+      expect(JSON.parse(result.stdout).error.code, args.join(" ")).toBe(code);
+    }
+    expect(parameterRequests(at.requests.slice(before))).toEqual([]);
+    // The link has no write while its write sequence is not established, and a pair takes no side.
+    for (const args of [
+      ["channel", "stereo-link", "set", "--channel", "1", "--value", "on"],
+      ["channel", "pan-mode", "get", "--channel", "1", "--side", "left"],
+    ]) {
+      const result = await urx([...args, "--json"], at.listPort);
+      expect(result.exit, args.join(" ")).toBe(2);
+    }
+  });
+
+  it("write a name exactly as given, an empty one and its spaces included, and show it quoted (F03-K-A)", async () => {
+    const at = await unit({ parameters: { "18:0:0": "Vox", "206:0:0": "" } });
+    const set = await urx(["channel", "name", "set", "--channel", "1", "--value", "Lead ", "--json"], at.listPort);
+    expect(JSON.parse(set.stdout).data).toMatchObject({ target: { channel: 1 }, requested: "Lead ", planned: "Lead ", outcome: "accepted" });
+    expect(at.requests).toEqual([...CONNECT, ...guarded(value("18:0:0"))]);
+    const read = await urx(["channel", "name", "get", "--channel", "1", "--json"], at.listPort);
+    expect(JSON.parse(read.stdout).data.reading).toMatchObject({ value: "Lead ", name_kind: "text", preset_index: null });
+    expect((await urx(["channel", "name", "get", "--channel", "1"], at.listPort)).stdout).toMatch(/^channel 1: "Lead " \(observed/);
+    // An empty name is a name; a stereo channel has one at its own address.
+    expect((await urx(["channel", "name", "set", "--channel", "5", "--value="], at.listPort)).stdout).toBe('channel 5: "" accepted\n');
+    expect((await urx(["channel", "name", "get", "--channel", "5"], at.listPort)).stdout).toMatch(/^channel 5: "" \(observed/);
+    // A quote and a backslash are escaped for a person, and kept as they are in JSON.
+    expect((await urx(["channel", "name", "set", "--channel", "1", "--value", 'a"b\\c'], at.listPort)).stdout).toBe('channel 1: "a\\"b\\\\c" accepted\n');
+    expect(JSON.parse((await urx(["channel", "name", "get", "--channel", "1", "--json"], at.listPort)).stdout).data.reading.value).toBe('a"b\\c');
+  });
+
+  it("read a preset name as its index, and a name with a control character escaped (F03-K-A)", async () => {
+    const at = await unit({ parameters: { "18:0:0": 3, "18:0:1": "a\u0007b" } });
+    const preset = await urx(["channel", "name", "get", "--channel", "1", "--json"], at.listPort);
+    expect(JSON.parse(preset.stdout).data.reading).toMatchObject({ value: null, name_kind: "preset", preset_index: "3" });
+    expect((await urx(["channel", "name", "get", "--channel", "1"], at.listPort)).stdout).toMatch(/^channel 1: Preset name \(index 3\) \(observed/);
+    expect((await urx(["channel", "name", "get", "--channel", "2"], at.listPort)).stdout).toMatch(/^channel 2: "a\\x07b" \(observed/);
+  });
+
+  it("refuse a name longer than eight code points, or with a control character, sending no write (F03-K-A)", async () => {
+    const at = await unit();
+    for (const text of ["123456789", "a\u0001", "ab\u0085"]) {
+      const result = await urx(["channel", "name", "set", "--channel", "1", "--value", text, "--json"], at.listPort);
+      expect(JSON.parse(result.stdout).error.code, JSON.stringify(text)).toBe("invalid_input");
+      expect(JSON.parse(result.stdout).data.requested).toBe(text);
+    }
+    // Eight code points, one of them outside the BMP, are a name.
+    const eight = await urx(["channel", "name", "set", "--channel", "1", "--value", "\u{1F3B5}ボーカル123", "--dry-run", "--json"], at.listPort);
+    expect(JSON.parse(eight.stdout).data).toMatchObject({ planned: "\u{1F3B5}ボーカル123", outcome: "not_sent" });
+    expect(parameterRequests(at.requests).filter((line) => !line.includes("895:0:0"))).toEqual([]);
+  });
+
+  it("write and read a color by its token (F03-K-A)", async () => {
+    const at = await unit({ parameters: { "208:0:1": 10 } });
+    expect((await urx(["channel", "color", "get", "--channel", "7"], at.listPort)).stdout).toMatch(/^channel 7: off \(observed/);
+    expect((await urx(["channel", "color", "set", "--channel", "7", "--value", "light-green"], at.listPort)).stdout).toBe("channel 7: light-green accepted\n");
+    expect(at.requests.slice(-4)).toEqual(guarded(value("208:0:1")));
+    expect((await urx(["channel", "color", "get", "--channel", "7"], at.listPort)).stdout).toMatch(/^channel 7: light-green \(observed/);
+  });
+
+  it("write a Rec Point a mono channel has, read a stereo channel's, and refuse a stage outside a stereo channel's set as invalid (F03-R)", async () => {
+    const at = await unit({ parameters: { "137:0:0": 0, "264:0:0": 4 } });
+    expect((await urx(["channel", "rec-point", "set", "--channel", "1", "--value", "pre-insert-fx"], at.listPort)).stdout).toBe("channel 1: pre-insert-fx accepted\n");
+    expect(at.requests.slice(-4)).toEqual(guarded(value("137:0:0")));
+    expect((await urx(["channel", "rec-point", "get", "--channel", "5"], at.listPort)).stdout).toMatch(/^channel 5: pre-fader \(observed/);
+    const before = at.requests.length;
+    // A stage outside the target's set is invalid input (F03-R), told once the model gives the channel's kind.
+    const lacking = await urx(["channel", "rec-point", "set", "--channel", "5", "--value", "pre-gate", "--json"], at.listPort);
+    expect(JSON.parse(lacking.stdout)).toMatchObject({ data: { requested: "pre-gate", planned: null, outcome: "not_sent" }, error: { code: "invalid_input" } });
+    expect(parameterRequests(at.requests.slice(before))).toEqual([]);
+    const unknown = at.requests.length;
+    expect(JSON.parse((await urx(["channel", "rec-point", "set", "--channel", "5", "--value", "post-fader", "--json"], at.listPort)).stdout).error.code).toBe("invalid_input");
+    expect(at.requests.slice(unknown)).toEqual([]);
+  });
+});
+
 describe("the channel processing settings (F04)", () => {
   const value = (uri: string) => `<id-a> post /vd/parameters/${uri}?operation=value`;
 

@@ -3,7 +3,7 @@
 // else, so a command or argument exists in both or in neither.
 
 import { bandsOf } from "../values.js";
-import { channelHelp, inputHelp, isWritable, SETTING_BINDINGS, sourceHelp, type SettingBinding, type SettingVerb } from "./settings.js";
+import { channelHelp, inputHelp, isWritable, pairHelp, SETTING_BINDINGS, sourceHelp, type SettingBinding, type SettingVerb } from "./settings.js";
 
 /** Where a command line comes from: the OS shell, the console prompt or a command file. */
 export type Mode = "one-shot" | "console" | "command-file";
@@ -81,6 +81,7 @@ const command = (spec: CommandSpec): CommandSpec =>
 function targetArguments(setting: SettingBinding, verb: SettingVerb): ArgumentSpec[] {
   if (setting.target === "input") return [{ name: "input", kind: "value", placeholder: "<n>", description: inputHelp(setting.setting), required: true }];
   if (setting.target === "source") return [{ name: "source", kind: "value", placeholder: "<source>", description: sourceHelp(setting.setting, verb), required: true }];
+  if (setting.target === "pair") return [{ name: "channel", kind: "value", placeholder: "<n>", description: pairHelp(setting.setting), required: true }];
   const target: ArgumentSpec[] = [{ name: "channel", kind: "value", placeholder: "<n>", description: channelHelp(setting.setting), required: true }];
   if (setting.target === "channel-side") {
     target.push({ name: "side", kind: "value", placeholder: "left|right", description: "The side of a stereo channel: required for a stereo channel, refused for a mono one" });
