@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { describe, expect, it } from "vitest";
-import { processInterrupts } from "./interrupts.js";
+import { ABANDONED, CommandInterruption, processInterrupts, type InterruptHandler } from "./interrupts.js";
 
 describe("Ctrl+C while a command listens", () => {
   it("listen to SIGINT only while subscribed, counting from 1 for each subscription period", () => {
@@ -18,5 +18,37 @@ describe("Ctrl+C while a command listens", () => {
     target.emit("SIGINT");
     again();
     expect(counts).toEqual([1, 2, 1]);
+  });
+});
+
+describe("a command's waits (I3)", () => {
+  /** Interruptions a test sends itself. */
+  function sent() {
+    let handler: InterruptHandler = () => {};
+    let count = 0;
+    return {
+      interrupts: { subscribe: (each: InterruptHandler) => ((handler = each), () => {}) },
+      send: () => handler((count += 1)),
+    };
+  }
+
+  it("keep only the waits under way, however many have ended, and end every one of them at the second Ctrl+C", async () => {
+    const control = sent();
+    const interruption = new CommandInterruption(control.interrupts);
+    for (let i = 0; i < 1000; i += 1) expect(await interruption.race(Promise.resolve(i))).toBe(i);
+    await expect(interruption.race(Promise.reject(new Error("refused")))).rejects.toThrow("refused");
+    expect(interruption.waits).toBe(0);
+    const never = new Promise<never>(() => {});
+    const first = interruption.race(never);
+    const second = interruption.race(never);
+    expect(interruption.waits).toBe(2);
+    control.send();
+    expect(interruption.waits).toBe(2);
+    control.send();
+    expect(await Promise.all([first, second])).toEqual([ABANDONED, ABANDONED]);
+    expect(interruption.waits).toBe(0);
+    // Once abandoned, a wait ends at once.
+    expect(await interruption.race(never)).toBe(ABANDONED);
+    expect(interruption.waits).toBe(0);
   });
 });
