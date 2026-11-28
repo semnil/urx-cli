@@ -233,7 +233,7 @@ export function ruleHelp(rule: Supported): { readonly value: string; readonly pl
         placeholder: `<${rule.min}-${rule.max}>`,
       };
     case "selector":
-      return { value: selectorHelp(rule), placeholder: tokensPlaceholder(rule.known) };
+      return { value: selectorHelp(rule), placeholder: tokensPlaceholder(selectorTokens(rule)) };
     case "name":
       return {
         value: `A name of up to ${rule.maxCodePoints} characters (Unicode code points), sent exactly as given, its spaces included; an empty value sets an empty name, and a control character is refused`,
@@ -265,21 +265,71 @@ const all = (words: readonly string[]): string => (words.length < 2 ? words.join
  * model; c on URX44 and URX44V`.
  */
 function selectorHelp(rule: Selector): string {
+  const tokens = selectorTokens(rule);
   const modelsOf = (token: string): readonly Model[] => (rule.choices.find((choice) => choice.token === token)?.models ?? MODELS) as readonly Model[];
-  if (rule.known.every((token) => modelsOf(token).length === MODELS.length)) return alternatives(rule.known);
+  if (tokens.every((token) => modelsOf(token).length === MODELS.length)) return `${alternatives(tokens)}${limitsHelp(rule)}`;
   const groups: { readonly models: readonly Model[]; readonly tokens: string[] }[] = [];
-  for (const token of rule.known) {
+  for (const token of tokens) {
     const models = modelsOf(token);
     const group = groups.find((each) => each.models.length === models.length && each.models.every((model) => models.includes(model)));
     if (group === undefined) groups.push({ models, tokens: [token] });
     else group.tokens.push(token);
   }
-  return `One of ${groups.map(({ models, tokens }) => `${all(tokens)} on ${models.length === MODELS.length ? "every model" : all(MODELS.filter((model) => models.includes(model)))}`).join("; ")}`;
+  return `One of ${groups.map(({ models, tokens }) => `${all(tokens)} on ${models.length === MODELS.length ? "every model" : all(MODELS.filter((model) => models.includes(model)))}`).join("; ")}${limitsHelp(rule)}`;
+}
+
+/**
+ * The tokens a selector takes at its target, in its order: its none, then its
+ * choices. A known token outside them is another target's (unsupported).
+ */
+const selectorTokens = (rule: Selector): readonly string[] => [...(rule.none === undefined ? [] : [rule.none.value]), ...rule.choices.map((choice) => choice.token)];
+
+/** A choice's catalog limits (F06-I-A): metadata for help, which nothing checks before a write. */
+interface Limit {
+  readonly maxRateHz: number | null;
+  readonly monoOnly: boolean;
+  readonly slot: string | null;
+}
+
+/**
+ * A selector's catalog limits for help, tokens with the same limits together:
+ * `; limits from the definitions, not checked before a write: a and b up to 96
+ * kHz, mono only, in the input amp slot`. Empty where no choice has one.
+ */
+function limitsHelp(rule: Selector): string {
+  const limits = (rule as { readonly limits?: Readonly<Record<string, Limit>> }).limits ?? {};
+  const text = (limit: Limit) =>
+    [
+      ...(limit.maxRateHz === null ? [] : [`up to ${decimalText(limit.maxRateHz / 1000)} kHz`]),
+      ...(limit.monoOnly ? ["mono only"] : []),
+      ...(limit.slot === null ? [] : [`in the ${limit.slot.replace(/-/g, " ")} slot`]),
+    ].join(", ");
+  const groups: { readonly text: string; readonly tokens: string[] }[] = [];
+  for (const token of rule.choices.map((choice) => choice.token)) {
+    const limit = limits[token];
+    const each = limit === undefined ? "" : text(limit);
+    if (each === "") continue;
+    const group = groups.find((entry) => entry.text === each);
+    if (group === undefined) groups.push({ text: each, tokens: [token] });
+    else group.tokens.push(token);
+  }
+  return groups.length === 0 ? "" : `; limits from the definitions, not checked before a write: ${groups.map(({ text, tokens }) => `${all(tokens)} ${text}`).join("; ")}`;
 }
 
 /** The help of a setting's value: one rule's, each band's with the bands that lack it named, or each kind of channel's. */
 export function settingValueHelp(setting: SettingId): { readonly value: string; readonly placeholder: string } {
   const rule = definedRuleOf(setting);
+  // A bus setting whose buses have rules of their own (F06-F): each bus's, with one placeholder for them all.
+  const buses = (settingDefinitions[setting].rule as { readonly address?: Readonly<Record<string, { readonly value?: ValueRule }>> }).address ?? {};
+  const single = rule?.kind === "by-band" || rule?.kind === "by-kind" ? undefined : rule;
+  if (isSupported(single) && Object.values(buses).some((entry) => entry?.value !== undefined)) {
+    const each = Object.entries(buses).map(([bus, entry]) => {
+      const own = entry.value ?? single;
+      if (!isSupported(own)) throw new Error(`the value of ${setting} on ${bus} is not one this CLI reads`);
+      return `on ${bus}, ${lowerFirst(ruleHelp(own).value)}`;
+    });
+    return { value: upperFirst(each.join("; ")), placeholder: ruleHelp(single).placeholder };
+  }
   if (rule?.kind === "by-kind") {
     const kinds = Object.entries(rule.rules).filter((entry): entry is [string, Supported] => isSupported(entry[1]));
     const merged = kindsSelector(rule.rules);
