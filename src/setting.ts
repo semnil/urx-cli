@@ -239,7 +239,9 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
     requested = { function: request.arguments.get("function"), parameter1: request.arguments.get("parameter1"), parameter2: request.arguments.get("parameter2") };
   } else if (verb === "set") {
     const text = request.arguments.get("value") as string;
-    requested = isSupported(rule) ? parseValue(rule, text) : undefined;
+    // An identifier is ASCII digits only (F11-U-A): `139.0`, `-0` and `+1` are no index, though decimal text reads them.
+    const token = binding.identifier !== true || /^[0-9]+$/.test(text);
+    requested = isSupported(rule) && token ? parseValue(rule, text) : undefined;
     // A value another band takes, or any value at a band without the setting, goes to urx-device as
     // read there, so it tells a setting or value this band lacks (unsupported) from one no band takes.
     if (requested === undefined && band !== undefined) requested = otherBandValue(binding, band, text);
@@ -371,7 +373,8 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
       if (written !== null && written.planned !== null && written.planned !== undefined && isSupported(rule)) {
         const asked = sameValue(written.requested, written.planned) ? "" : ` (requested ${valueText(rule, written.requested)})`;
         const value = valueText(rule, written.planned);
-        if (dryRun) human = error === null ? `${where}: would send ${value}${asked}; nothing was sent (dry run)\n` : null;
+        // A preview names what the write can do beyond its value (F11-C-A, F16-R-A).
+        if (dryRun) human = error === null ? `${where}: would send ${value}${asked}; nothing was sent (dry run)\n${binding.effects === undefined ? "" : `${binding.effects}.\n`}` : null;
         else if (outcome === "accepted") human = `${where}: ${value} accepted${asked}\n`;
         else if (outcome === "rejected") human = `${where}: ${value} rejected by the device${asked}\n`;
         // Uncertain covers a send that may not have finished as well as an answer that never came (K34).

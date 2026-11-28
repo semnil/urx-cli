@@ -165,7 +165,8 @@ export function parseValue(rule: Supported, text: string): unknown {
     case "text-index":
     case "numeric-set":
     case "context-stops":
-      // Decimal text: urx-device checks it against the effect's range, then the steps at the Room Size it reads.
+      // Decimal text, which urx-device checks: a preset number against its range, a numeric set's value as an exact
+      // member with no rounding (F11-C-A), an FX parameter against its range, then the steps at the Room Size it reads.
       return decimalValue(text);
     case "grid":
     case "stops": {
