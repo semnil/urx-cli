@@ -134,7 +134,7 @@ describe("the channel processing values (F04)", () => {
     for (const band of ["low-mid", "high-mid", "mid", undefined]) expect(valueRuleOf("channel.eq.band.type", band), String(band)).toBeUndefined();
     // A setting with one rule for every band takes it whatever the band.
     expect(valueRuleOf("channel.eq.band.gain", "low-mid")).toBe(valueRuleOf("channel.eq.band.gain"));
-    expect([isSupportedSetting("channel.eq.band.type"), isSupportedSetting("channel.ssmcs.internal-threshold")]).toEqual([true, false]);
+    expect([isSupportedSetting("channel.eq.band.type"), isSupportedSetting("knob.assignment")]).toEqual([true, false]);
   });
 
   it("bind every channel processing setting but SSMCS's internal Threshold and Makeup (F04-M-A)", () => {
@@ -413,6 +413,36 @@ describe("the routing sources and GEQ gain (F07-R, F08-M, F07-G)", () => {
   });
 });
 
+describe("the oscillator, device, integration, panel, scene and recorder settings (F09, F11 to F16)", () => {
+  it("write a numeric set's members, a consecutive set as a range, and a flag as on or off", () => {
+    expect(settingValueHelp("device.sample-rate").value).toMatch(/^Exactly 44100 Hz, 48000 Hz, 88200 Hz, 96000 Hz, 176400 Hz or 192000 Hz, with no rounding to the nearest$/);
+    expect(settingValueHelp("device.time-zone-index").value).toBe("A whole number from 0 to 153");
+    const flag = valueRuleOf("integration.active") as Parameters<typeof parseValue>[0];
+    expect(valueText(flag, true)).toBe("on");
+    expect(parseValue(flag, "on")).toBeUndefined();
+  });
+
+  it("say what a write reads first, and the models a setting is on, from the shared rule (F11-C-A, F11-U-A)", () => {
+    expect(renderHelp(["device", "sample-rate", "set"], "one-shot")).toContain(
+      "A write, and its dry run, first reads `device follow-usb`, which must be off; then on URX44 and URX44V, `recorder state`, which must be stopped; otherwise it is refused (precondition_failed). A rate change can interrupt audio and USB",
+    );
+    expect(renderHelp(["device", "follow-usb", "set"], "one-shot")).toContain("first reads on URX44 and URX44V, `recorder state`, which must be stopped;");
+    expect(renderHelp(["device", "sample-rate", "get"], "one-shot")).not.toContain("first reads");
+    expect(renderHelp(["device", "hdmi-hdcp", "get"], "one-shot")).toContain("Read the HDCP of the HDMI input on or off (URX44V only).");
+    expect(renderHelp(["device", "date-format", "get"], "one-shot")).toContain("(URX44 and URX44V only).");
+    expect(renderHelp(["device", "brightness", "get"], "one-shot")).not.toContain(" only).");
+    // An identifier's grammar (F11-U-A) is said where --value is.
+    expect(renderHelp(["device", "time-zone-index", "set"], "one-shot")).toContain("A whole number from 0 to 153, as ASCII digits only (leading zeros allowed), with no sign or decimal point\n");
+  });
+
+  it("take an optional --side where a bus has none, and --track on the recorder source", () => {
+    expect(parse(["oscillator", "assign", "get", "--bus", "fx-1"], "one-shot").kind).toBe("command");
+    expect(parse(["channel", "source", "get", "--channel", "1"], "one-shot").kind).toBe("command");
+    expect(parse(["bus", "geq", "on", "get", "--bus", "stereo"], "one-shot").kind).toBe("error");
+    expect(renderHelp(["recorder", "source", "get"], "one-shot")).toContain("--track <n>           The recorder track: 1 to 16, whatever the track count\n");
+  });
+});
+
 describe("the routing source help against urx-device (F07-R-A, F08-M-A)", () => {
   it("names, for each output or bus, model and side, exactly the sources urx-device writes", async () => {
     const { previewSetting } = await import("@urx/device-control/operations");
@@ -446,6 +476,32 @@ describe("the routing source help against urx-device (F07-R-A, F08-M-A)", () => 
             }
           }
         }
+      }
+    }
+  });
+});
+
+describe("the recorder source help against urx-device (F16-R-A)", () => {
+  it("names, for each model, exactly the sources urx-device writes to a track, on the models the recorder is on", async () => {
+    const { previewSetting } = await import("@urx/device-control/operations");
+    const { MODELS: models, settingDefinitions: definitions } = await import("@urx/device-control/catalog");
+    const rule = (definitions["recorder.source"].rule as unknown as { readonly value: Parameters<typeof routingHelp>[0] }).value;
+    const help = settingValueHelp("recorder.source").value;
+    expect(help).not.toContain("URX22");
+    const writes = help.slice(help.indexOf("A write takes only ") + "A write takes only ".length);
+    for (const model of models) {
+      for (const token of rule.known) {
+        const named = writes.split("; ").some((group) => {
+          const at = group.lastIndexOf(" on ");
+          return group.slice(0, at).split(/, | and /).includes(token) && group.slice(at + " on ".length).split(/, | and /).some((each) => each === "every model" || each === model);
+        });
+        let accepted = true;
+        try {
+          previewSetting(model, "recorder.source", { track: 1 }, token as never);
+        } catch {
+          accepted = false;
+        }
+        expect(named, `${token} on ${model}`).toBe(accepted);
       }
     }
   });

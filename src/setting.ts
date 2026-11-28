@@ -20,7 +20,7 @@ import {
   type WriteProgress,
   type WriteResult,
 } from "@urx/device-control/operations";
-import type { SettingBinding, SettingVerb } from "./cli/settings.js";
+import { sideOptional, type SettingBinding, type SettingVerb } from "./cli/settings.js";
 import { CommandRun } from "./command-run.js";
 import { connect, disconnect, type VerifiedDevice } from "./connect.js";
 import type { Diagnostics } from "./diagnostics.js";
@@ -60,6 +60,7 @@ type Target =
   | { readonly bus: string; readonly side: "left" | "right"; readonly band: string }
   | { readonly output: string }
   | { readonly output: string; readonly side: "left" | "right" }
+  | { readonly track: number }
   | Readonly<Record<string, never>>;
 
 /**
@@ -108,6 +109,11 @@ function targetOf(request: SettingRequest): Target | ResultError {
     return { bus, effect, parameter };
   }
   if (binding.target === "device") return {};
+  if (binding.target === "track") {
+    const track = numberOf(request.arguments.get("track"));
+    if (track === undefined) return { code: "invalid_input", message: "--track takes a recorder track number." };
+    return { track };
+  }
   if (binding.target === "output" || binding.target === "output-side") {
     // A closed list of tokens (F08-M): one no rule names is refused here; an output without the setting, by urx-device.
     const known = (settingDefinitions[binding.setting].rule as { readonly known?: readonly string[] }).known ?? [];
@@ -125,6 +131,8 @@ function targetOf(request: SettingRequest): Target | ResultError {
     if (typeof bus !== "string" || !known.includes(bus)) return { code: "invalid_input", message: `--bus takes ${alternatives(known)}.` };
     if (binding.target === "bus-side" || binding.target === "bus-side-band") {
       const side = request.arguments.get("side");
+      // A bus without sides (oscillator.assign's FX) takes none; urx-device tells which bus takes one.
+      if (side === undefined && binding.target === "bus-side" && sideOptional(binding.setting)) return { bus };
       if (side !== "left" && side !== "right") return { code: "invalid_input", message: "--side takes left or right." };
       if (binding.target === "bus-side") return { bus, side };
       const bands = bandsOf(binding.setting) ?? [];
@@ -173,6 +181,7 @@ function targetText(target: Target): string {
   if ("parameter" in target) return `bus ${target.bus} ${target.effect} ${target.parameter}`;
   if ("bus" in target) return `bus ${target.bus}${"side" in target ? ` ${target.side}` : ""}${"band" in target ? ` band ${target.band}` : ""}`;
   if ("output" in target) return `output ${target.output}${"side" in target ? ` ${target.side}` : ""}`;
+  if ("track" in target) return `track ${target.track}`;
   if ("source" in target) return `source ${target.source}`;
   return `channel ${target.channel}${target.side === undefined ? "" : ` ${target.side}`}${target.band === undefined ? "" : ` band ${target.band}`}`;
 }
@@ -213,7 +222,9 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
   let unread = false;
   if (verb === "set") {
     const text = request.arguments.get("value") as string;
-    requested = isSupported(rule) ? parseValue(rule, text) : undefined;
+    // An identifier is ASCII digits only (F11-U-A): `139.0`, `-0` and `+1` are no index, though decimal text reads them.
+    const token = binding.identifier !== true || /^[0-9]+$/.test(text);
+    requested = isSupported(rule) && token ? parseValue(rule, text) : undefined;
     // A value another band takes, or any value at a band without the setting, goes to urx-device as
     // read there, so it tells a setting or value this band lacks (unsupported) from one no band takes.
     if (requested === undefined && band !== undefined) requested = otherBandValue(binding, band, text);
@@ -340,7 +351,8 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
       if (written !== null && written.planned !== null && written.planned !== undefined && isSupported(rule)) {
         const asked = sameValue(written.requested, written.planned) ? "" : ` (requested ${valueText(rule, written.requested)})`;
         const value = valueText(rule, written.planned);
-        if (dryRun) human = error === null ? `${where}: would send ${value}${asked}; nothing was sent (dry run)\n` : null;
+        // A preview names what the write can do beyond its value (F11-C-A, F16-R-A).
+        if (dryRun) human = error === null ? `${where}: would send ${value}${asked}; nothing was sent (dry run)\n${binding.effects === undefined ? "" : `${binding.effects}.\n`}` : null;
         else if (outcome === "accepted") human = `${where}: ${value} accepted${asked}\n`;
         else if (outcome === "rejected") human = `${where}: ${value} rejected by the device${asked}\n`;
         // Uncertain covers a send that may not have finished as well as an answer that never came (K34).

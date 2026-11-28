@@ -1027,6 +1027,134 @@ describe("the routing sources and GEQ gain (F07-R, F08-M, F07-G)", () => {
   });
 });
 
+describe("the oscillator, device, integration, panel, scene and recorder settings (F09, F11 to F16)", () => {
+  const get = (uri: string) => `<id-a> get /vd/parameters/${uri}`;
+  const value = (uri: string) => `<id-a> post /vd/parameters/${uri}?operation=value`;
+  const parameterRequests = (requests: readonly string[]) => requests.filter((line) => line.includes("/vd/parameters/"));
+
+  it("write and read the oscillator's device-wide settings with no target argument (F09-O-A)", async () => {
+    const at = await unit({ parameters: { "713:0:0": 10000, "711:0:0": -1425 } });
+    expect((await urx(["oscillator", "frequency", "get"], at.listPort)).stdout).toMatch(/^oscillator frequency: 1000 Hz \(observed/);
+    expect(JSON.parse((await urx(["oscillator", "level", "get", "--json"], at.listPort)).stdout).data).toMatchObject({ target: {}, reading: { value: -14.25, state: "finite", unit: "dB" } });
+    expect((await urx(["oscillator", "frequency", "set", "--value", "440.04"], at.listPort)).stdout).toBe("oscillator frequency: 440 Hz accepted (requested 440.04 Hz)\n");
+    expect(at.requests.slice(-4)).toEqual(guarded(value("713:0:0")));
+  });
+
+  it("assign the oscillator to one side of a stereo bus, and to an FX bus with no side (F09-O-A)", async () => {
+    const at = await unit();
+    expect((await urx(["oscillator", "assign", "set", "--bus", "stereo", "--side", "right", "--value", "on"], at.listPort)).stdout).toBe("bus stereo right: on accepted\n");
+    expect(at.requests.slice(-4)).toEqual(guarded(value("716:0:1")));
+    expect((await urx(["oscillator", "assign", "set", "--bus", "fx-2", "--value", "on"], at.listPort)).stdout).toBe("bus fx-2: on accepted\n");
+    expect(at.requests.slice(-4)).toEqual(guarded(value("718:0:1")));
+    const before = at.requests.length;
+    for (const args of [
+      ["oscillator", "assign", "set", "--bus", "fx-1", "--side", "left", "--value", "on"],
+      ["oscillator", "assign", "set", "--bus", "stereo", "--value", "on"],
+    ]) {
+      expect(JSON.parse((await urx([...args, "--json"], at.listPort)).stdout).error.code, args.join(" ")).toBe("invalid_input");
+    }
+    expect(parameterRequests(at.requests.slice(before))).toEqual([]);
+  });
+
+  it("write the sample rate only from its set, after reading Follow USB and the recorder state (F11-C-A)", async () => {
+    const at = await unit({ parameters: { "848:0:0": 0, "836:0:0": 0 } });
+    const set = await urx(["device", "sample-rate", "set", "--value", "48000.0", "--json"], at.listPort);
+    expect(JSON.parse(set.stdout).data).toMatchObject({ target: {}, planned: { value: 48000, state: "finite", unit: "Hz" }, outcome: "accepted" });
+    const [regist, lock, write, unregist] = guarded(value("766:0:0"));
+    expect(at.requests).toEqual([...CONNECT, regist, lock, get("848:0:0"), get("836:0:0"), write, unregist]);
+    const before = at.requests.length;
+    // A rate outside the set is refused, not rounded, before anything is read.
+    expect(JSON.parse((await urx(["device", "sample-rate", "set", "--value", "46000", "--json"], at.listPort)).stdout).error.code).toBe("invalid_input");
+    expect(parameterRequests(at.requests.slice(before))).toEqual([]);
+    await at.close();
+    peer = undefined;
+    const following = await unit({ parameters: { "848:0:0": 1 } });
+    expect(JSON.parse((await urx(["device", "sample-rate", "set", "--value", "96000", "--json"], following.listPort)).stdout).error.code).toBe("precondition_failed");
+    expect(parameterRequests(following.requests).filter((line) => line.includes("operation=value"))).toEqual([]);
+  });
+
+  it("take a time-zone index as ASCII digits only, refusing a sign or a decimal point before any request (F11-U-A)", async () => {
+    const at = await unit();
+    for (const [text, written] of [["0139", 139], ["0", 0], ["153", 153]] as const) {
+      const set = await urx(["device", "time-zone-index", "set", "--value", text, "--json"], at.listPort);
+      expect(JSON.parse(set.stdout).data, text).toMatchObject({ planned: { value: written, state: "finite", unit: null }, outcome: "accepted" });
+      expect(at.requests.slice(-4), text).toEqual(guarded(value("831:0:0")));
+    }
+    // Text that is no index is refused before discovery; an index past the catalog's, by urx-device before any parameter request.
+    for (const [text, sent] of [...["139.0", "-0", "+139", "139.5", "1e2", ""].map((each) => [each, (requests: readonly string[]) => requests] as const), ["154", parameterRequests] as const]) {
+      for (const extra of [[], ["--dry-run"]]) {
+        const before = at.requests.length;
+        const set = await urx(["device", "time-zone-index", "set", `--value=${text}`, ...extra, "--json"], at.listPort);
+        expect(JSON.parse(set.stdout).error.code, `${text} ${extra.join(" ")}`).toBe("invalid_input");
+        expect(sent(at.requests.slice(before)), `${text} ${extra.join(" ")}`).toEqual([]);
+      }
+    }
+  });
+
+  it("say what a clock or recorder source write can do, in its help and its dry run, reading nothing more (F11-C-A, F16-R-A)", async () => {
+    const at = await unit({ parameters: { "848:0:0": 0, "836:0:0": 0 } });
+    const rate = await urx(["device", "sample-rate", "set", "--value", "192000", "--dry-run"], at.listPort);
+    expect(rate.stdout).toBe(
+      "device sample-rate: would send 192000 Hz; nothing was sent (dry run)\n" +
+        "A rate change can interrupt audio and USB, and the processing available depends on the rate: a bus's Flex12 GEQ is available up to 48 kHz, and a higher rate can revert it to PEQ and clear its GEQ values. On URX44 and URX44V the recorder has at most 16 tracks at 44.1 or 48 kHz, 8 at 88.2 or 96 kHz and 2 at 176.4 or 192 kHz, so a higher rate can lower its track count. A lower rate restores neither. An accepted write does not show that the rate stays.\n",
+    );
+    const [regist, lock, , unregist] = guarded(value("766:0:0"));
+    expect(at.requests.slice(CONNECT.length)).toEqual([regist, lock, get("848:0:0"), get("836:0:0"), unregist]);
+    const following = (await urx(["device", "follow-usb", "set", "--value", "on", "--dry-run"], at.listPort)).stdout;
+    expect(following).toMatch(/^device follow-usb: would send on; nothing was sent \(dry run\)\nWith it on, the USB host sets the sample rate and can change it, .+\.\n$/);
+    // The host's rate changes have a rate change's effects, said in full.
+    expect(following).toContain("A rate change can interrupt audio and USB, and the processing available depends on the rate: a bus's Flex12 GEQ is available up to 48 kHz");
+    expect(following).toContain("2 at 176.4 or 192 kHz, so a higher rate can lower its track count. A lower rate restores neither.\n");
+    expect((await urx(["recorder", "source", "set", "--track", "16", "--value", "none", "--dry-run"], at.listPort)).stdout).toMatch(/^track 16: would send none; nothing was sent \(dry run\)\nChanging a track's source can affect what is recorded; .+\.\n$/);
+    // The JSON preview keeps its O13 fields, and a write's own result says nothing more.
+    expect(Object.keys(JSON.parse((await urx(["device", "sample-rate", "set", "--value", "48000", "--dry-run", "--json"], at.listPort)).stdout).data)).toEqual(["mode", "device", "target", "requested", "planned", "outcome", "unverified"]);
+    expect((await urx(["device", "sample-rate", "set", "--value", "48000"], at.listPort)).stdout).toBe("device sample-rate: 48000 Hz accepted\n");
+    for (const [path, text] of [
+      [["device", "sample-rate"], "A rate change can interrupt audio and USB"],
+      [["device", "follow-usb"], "With it on, the USB host sets the sample rate and can change it"],
+      [["device", "follow-usb"], "8 at 88.2 or 96 kHz and 2 at 176.4 or 192 kHz"],
+      [["recorder", "source"], "Changing a track's source can affect what is recorded"],
+    ] as const) {
+      expect((await urx([...path, "set", "--help"], at.listPort)).stdout.replace(/\s+/g, " "), path.join(" ")).toContain(text);
+      expect((await urx([...path, "get", "--help"], at.listPort)).stdout.replace(/\s+/g, " "), path.join(" ")).not.toContain(text);
+    }
+  });
+
+  it("refuse a setting the model lacks as unsupported, and read the Console Lock, knob bank and integration state (F11-U-A, F12, F20-L)", async () => {
+    const small = await unit({ model: "URX22" });
+    expect(JSON.parse((await urx(["device", "date-format", "get", "--json"], small.listPort)).stdout).error.code).toBe("unsupported_operation");
+    expect(parameterRequests(small.requests)).toEqual([]);
+    await small.close();
+    peer = undefined;
+    const at = await unit({ parameters: { "895:0:0": 1, "769:0:0": 3, "816:0:0": 5 } });
+    expect((await urx(["device", "console-lock", "get"], at.listPort)).stdout).toMatch(/^device console-lock: on \(observed/);
+    expect(JSON.parse((await urx(["knob", "bank", "get", "--json"], at.listPort)).stdout).data.reading).toMatchObject({ value: 4, state: "finite", unit: null });
+    expect(JSON.parse((await urx(["integration", "active", "get", "--json"], at.listPort)).stdout).data.reading).toMatchObject({ value: true });
+    expect((await urx(["integration", "active", "set", "--value", "on", "--json"], at.listPort)).exit).toBe(2);
+  });
+
+  it("write a Post Fader Send source and the panel's SEND display target, and read the scene and recorder (F12-I-A, F13-S-A, F14-R-A, F16-R-A)", async () => {
+    const at = await unit({ parameters: { "895:0:0": 0, "781:0:0": 32768, "836:0:0": 4, "839:0:0": 8 } });
+    expect((await urx(["integration", "post-fader-source", "set", "--bus", "fx-2", "--value", "mix-2"], at.listPort)).stdout).toBe("bus fx-2: mix-2 accepted\n");
+    expect(at.requests.slice(-4)).toEqual(guarded(value("880:0:0")));
+    expect((await urx(["panel", "sends-target", "set", "--value", "fx-2"], at.listPort)).stdout).toBe("panel sends-target: fx-2 accepted\n");
+    expect(at.requests.slice(-4)).toEqual(guarded(value("763:0:0")));
+    expect((await urx(["scene", "current", "get"], at.listPort)).stdout).toMatch(/^scene current: initial \(observed/);
+    expect((await urx(["recorder", "state", "get"], at.listPort)).stdout).toMatch(/^recorder state: record-standby \(observed/);
+    expect(JSON.parse((await urx(["recorder", "track-count", "get", "--json"], at.listPort)).stdout).data.reading).toMatchObject({ value: 16, state: "finite", unit: "tracks" });
+    expect((await urx(["recorder", "source", "set", "--track", "16", "--value", "channel-1"], at.listPort)).stdout).toBe("track 16: channel-1 accepted\n");
+    expect(at.requests.slice(-4)).toEqual(guarded(value("736:0:15")));
+    const before = at.requests.length;
+    for (const [args, code] of [
+      [["recorder", "source", "set", "--track", "17", "--value", "channel-1"], "invalid_input"],
+      [["recorder", "source", "set", "--track", "1", "--value", "stream-left"], "unsupported_operation"],
+    ] as const) {
+      expect(JSON.parse((await urx([...args, "--json"], at.listPort)).stdout).error.code, args.join(" ")).toBe(code);
+    }
+    expect(parameterRequests(at.requests.slice(before))).toEqual([]);
+  });
+});
+
 describe("the channel processing settings (F04)", () => {
   const value = (uri: string) => `<id-a> post /vd/parameters/${uri}?operation=value`;
 

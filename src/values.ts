@@ -26,11 +26,13 @@ const SENTINEL_STATES: Readonly<Record<string, string>> = {
 };
 
 /** The rule kinds this CLI reads and shows; others are bound with their settings. */
-type Supported = Extract<ValueRule, { kind: "switch" | "choice" | "grid" | "stops" | "text-index" | "port-choice" | "selector" | "name" }> | ContextStopsRule;
+type Supported =
+  | Extract<ValueRule, { kind: "switch" | "choice" | "grid" | "stops" | "text-index" | "port-choice" | "selector" | "name" | "numeric-set" | "flag" }>
+  | ContextStopsRule;
 
 type Selector = Extract<ValueRule, { kind: "selector" }>;
 
-const SUPPORTED: ReadonlySet<string> = new Set(["switch", "choice", "grid", "stops", "text-index", "port-choice", "selector", "name", "context-stops"]);
+const SUPPORTED: ReadonlySet<string> = new Set(["switch", "choice", "grid", "stops", "text-index", "port-choice", "selector", "name", "context-stops", "numeric-set", "flag"]);
 
 export function isSupported(rule: ValueRule | ContextStopsRule | undefined): rule is Supported {
   return rule !== undefined && SUPPORTED.has(rule.kind);
@@ -157,9 +159,14 @@ export function parseValue(rule: Supported, text: string): unknown {
     case "name":
       // The exact text, an empty one included: urx-device checks its length and characters and never changes it (F03-K).
       return text;
+    case "flag":
+      // A read-only integer flag (F12-I): no command writes it.
+      return undefined;
     case "text-index":
+    case "numeric-set":
     case "context-stops":
-      // Decimal text: urx-device checks it against the effect's range, then the steps at the Room Size it reads.
+      // Decimal text, which urx-device checks: a preset number against its range, a numeric set's value as an exact
+      // member with no rounding (F11-C-A), an FX parameter against its range, then the steps at the Room Size it reads.
       return decimalValue(text);
     case "grid":
     case "stops": {
@@ -190,7 +197,7 @@ export interface NumericJson {
  * O6 numbers otherwise (a preset number with no unit).
  */
 export function valueJson(rule: Supported, value: unknown): unknown {
-  if (rule.kind === "switch" || rule.kind === "choice" || rule.kind === "port-choice" || rule.kind === "selector") return value;
+  if (rule.kind === "switch" || rule.kind === "flag" || rule.kind === "choice" || rule.kind === "port-choice" || rule.kind === "selector") return value;
   if (rule.kind === "name") return typeof value === "string" ? value : nameReadingJson(value as ChannelName);
   if (typeof value === "string") return { value: null, state: SENTINEL_STATES[value] ?? value, unit: rule.unit } satisfies NumericJson;
   if (isDecimalValue(value)) return { value: rawNumber(value.decimal), state: "finite", unit: rule.unit } satisfies NumericJson;
@@ -223,7 +230,7 @@ const quoted = (text: string): string => `"${escapeForDisplay(text.replace(/["\\
 
 /** `value` for a person: on/off, the choice or source, a quoted name, or the number with its unit; a special value as its name. */
 export function valueText(rule: Supported, value: unknown): string {
-  if (rule.kind === "switch") return value === true ? "on" : "off";
+  if (rule.kind === "switch" || rule.kind === "flag") return value === true ? "on" : "off";
   if (rule.kind === "choice" || rule.kind === "port-choice" || rule.kind === "selector") return String(value);
   if (rule.kind === "name") {
     if (typeof value === "string") return quoted(value);
@@ -251,7 +258,17 @@ export function ruleHelp(rule: Supported): { readonly value: string; readonly pl
   const tie = "(a tie goes to the lower value)";
   switch (rule.kind) {
     case "switch":
+    case "flag":
       return { value: "on or off", placeholder: "on|off" };
+    case "numeric-set": {
+      // Consecutive whole numbers read as a range; any other set as its members (F11-C-A: no rounding to a member).
+      const values = [...rule.values];
+      const consecutive = values.length > 2 && values.every((each, i) => i === 0 || each === (values[i - 1] as number) + 1);
+      const text = consecutive
+        ? `A whole number from ${withUnit(String(values[0]), rule.unit)} to ${withUnit(String(values[values.length - 1]), rule.unit)}`
+        : `Exactly ${alternatives(values.map((each) => withUnit(String(each), rule.unit)))}, with no rounding to the nearest`;
+      return { value: text, placeholder: `<${rule.unit ?? "value"}>` };
+    }
     case "choice":
       return { value: alternatives(rule.choices), placeholder: tokensPlaceholder(rule.choices) };
     case "grid": {
@@ -419,6 +436,9 @@ export function settingValueHelp(setting: SettingId): { readonly value: string; 
   }
   if (rule?.kind !== "by-band") {
     if (!isSupported(rule)) throw new Error(`the value of ${setting} is not one this CLI reads`);
+    // A routing source of a setting some models only have (the recorder's, F16-R): its tokens on those models.
+    const models = (settingDefinitions[setting].rule as { readonly models?: readonly Model[] }).models;
+    if (rule.kind === "port-choice" && rule.writes !== undefined && models !== undefined) return { value: routingHelp(rule, models), placeholder: "<source>" };
     return ruleHelp(rule);
   }
   const bands = bandsOf(setting) ?? [];

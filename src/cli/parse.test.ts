@@ -173,6 +173,7 @@ describe("modes", () => {
       "output-side": ["--output", "main", "--side", "left"],
       "bus-side-band": ["--bus", "stereo", "--side", "left", "--band", "20"],
       device: [],
+      track: ["--track", "1"],
       channel: ["--channel", "1"],
       "channel-side": ["--channel", "1"],
       "channel-band": ["--channel", "1", "--band", "low"],
