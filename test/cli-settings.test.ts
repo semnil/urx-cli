@@ -1073,6 +1073,48 @@ describe("the oscillator, device, integration, panel, scene and recorder setting
     expect(parameterRequests(following.requests).filter((line) => line.includes("operation=value"))).toEqual([]);
   });
 
+  it("take a time-zone index as ASCII digits only, refusing a sign or a decimal point before any request (F11-U-A)", async () => {
+    const at = await unit();
+    for (const [text, written] of [["0139", 139], ["0", 0], ["153", 153]] as const) {
+      const set = await urx(["device", "time-zone-index", "set", "--value", text, "--json"], at.listPort);
+      expect(JSON.parse(set.stdout).data, text).toMatchObject({ planned: { value: written, state: "finite", unit: null }, outcome: "accepted" });
+      expect(at.requests.slice(-4), text).toEqual(guarded(value("831:0:0")));
+    }
+    // Text that is no index is refused before discovery; an index past the catalog's, by urx-device before any parameter request.
+    for (const [text, sent] of [...["139.0", "-0", "+139", "139.5", "1e2", ""].map((each) => [each, (requests: readonly string[]) => requests] as const), ["154", parameterRequests] as const]) {
+      for (const extra of [[], ["--dry-run"]]) {
+        const before = at.requests.length;
+        const set = await urx(["device", "time-zone-index", "set", `--value=${text}`, ...extra, "--json"], at.listPort);
+        expect(JSON.parse(set.stdout).error.code, `${text} ${extra.join(" ")}`).toBe("invalid_input");
+        expect(sent(at.requests.slice(before)), `${text} ${extra.join(" ")}`).toEqual([]);
+      }
+    }
+  });
+
+  it("say what a clock or recorder source write can do, in its help and its dry run, reading nothing more (F11-C-A, F16-R-A)", async () => {
+    const at = await unit({ parameters: { "848:0:0": 0, "836:0:0": 0 } });
+    const rate = await urx(["device", "sample-rate", "set", "--value", "192000", "--dry-run"], at.listPort);
+    expect(rate.stdout).toBe(
+      "device sample-rate: would send 192000 Hz; nothing was sent (dry run)\n" +
+        "A rate change can interrupt audio and USB, and the processing available depends on the rate: a bus's Flex12 GEQ is available up to 48 kHz, and a higher rate can revert it to PEQ and clear its GEQ values. On URX44 and URX44V the recorder has at most 16 tracks at 44.1 or 48 kHz, 8 at 88.2 or 96 kHz and 2 at 176.4 or 192 kHz, so a higher rate can lower its track count. A lower rate restores neither. An accepted write does not show that the rate stays.\n",
+    );
+    const [regist, lock, , unregist] = guarded(value("766:0:0"));
+    expect(at.requests.slice(CONNECT.length)).toEqual([regist, lock, get("848:0:0"), get("836:0:0"), unregist]);
+    expect((await urx(["device", "follow-usb", "set", "--value", "on", "--dry-run"], at.listPort)).stdout).toMatch(/^device follow-usb: would send on; nothing was sent \(dry run\)\nWith it on, the USB host sets the sample rate, .+\.\n$/);
+    expect((await urx(["recorder", "source", "set", "--track", "16", "--value", "none", "--dry-run"], at.listPort)).stdout).toMatch(/^track 16: would send none; nothing was sent \(dry run\)\nChanging a track's source can affect what is recorded; .+\.\n$/);
+    // The JSON preview keeps its O13 fields, and a write's own result says nothing more.
+    expect(Object.keys(JSON.parse((await urx(["device", "sample-rate", "set", "--value", "48000", "--dry-run", "--json"], at.listPort)).stdout).data)).toEqual(["mode", "device", "target", "requested", "planned", "outcome", "unverified"]);
+    expect((await urx(["device", "sample-rate", "set", "--value", "48000"], at.listPort)).stdout).toBe("device sample-rate: 48000 Hz accepted\n");
+    for (const [path, text] of [
+      [["device", "sample-rate"], "A rate change can interrupt audio and USB"],
+      [["device", "follow-usb"], "With it on, the USB host sets the sample rate"],
+      [["recorder", "source"], "Changing a track's source can affect what is recorded"],
+    ] as const) {
+      expect((await urx([...path, "set", "--help"], at.listPort)).stdout.replace(/\s+/g, " "), path.join(" ")).toContain(text);
+      expect((await urx([...path, "get", "--help"], at.listPort)).stdout.replace(/\s+/g, " "), path.join(" ")).not.toContain(text);
+    }
+  });
+
   it("refuse a setting the model lacks as unsupported, and read the Console Lock, knob bank and integration state (F11-U-A, F12, F20-L)", async () => {
     const small = await unit({ model: "URX22" });
     expect(JSON.parse((await urx(["device", "date-format", "get", "--json"], small.listPort)).stdout).error.code).toBe("unsupported_operation");
