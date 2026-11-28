@@ -331,16 +331,11 @@ function otherBandValue(binding: SettingBinding, band: string, text: string): un
  * band reads it, or two show it apart.
  */
 function bandRequestedJson(binding: SettingBinding, text: string): unknown {
-  const shown = new Map<string, unknown>();
-  for (const band of bandsOf(binding.setting) ?? []) {
+  const rules = (bandsOf(binding.setting) ?? []).flatMap((band) => {
     const rule = valueRuleOf(binding.setting, band);
-    const value = isSupported(rule) ? parseValue(rule, text) : undefined;
-    if (isSupported(rule) && value !== undefined) {
-      const json = valueJson(rule, value);
-      shown.set(JSON.stringify(json), json);
-    }
-  }
-  return shown.size === 1 ? [...shown.values()][0] : undefined;
+    return isSupported(rule) ? [rule] : [];
+  });
+  return agreedJson(rules, text);
 }
 
 /**
