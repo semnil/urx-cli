@@ -368,3 +368,18 @@ describe("the FX return parameters (F06-F, F06-V)", () => {
     }
   });
 });
+
+describe("the output EQ, delay, MONITOR, PHONES and CUE settings (F07, F08)", () => {
+  it("write the --bus help from each band's write gate, the --output help, and no target for a device-wide setting", () => {
+    expect(renderHelp(["bus", "peq", "band", "gain", "set"], "one-shot")).toContain(
+      "The bus, one this setting has: stereo, mix-1 or mix-2; another bus is refused as unsupported. A write is defined for stereo on every model; mix-1 and mix-2 on URX22 (at one band or more);",
+    );
+    expect(renderHelp(["output", "level", "set"], "one-shot")).toContain(
+      "--output <output>     The output, one this setting has: phones-1 or phones-2; another output is refused as unsupported. A write is defined for phones-1 and phones-2 on every model;",
+    );
+    expect(renderHelp(["cue", "mode", "set"], "one-shot")).toContain("Usage: urx cue mode set --value mix|last [--device <device-id>]");
+    expect(parse(["cue", "mode", "get"], "one-shot").kind).toBe("command");
+    expect(parse(["bus", "geq", "on", "get", "--bus", "stereo"], "one-shot").kind).toBe("error");
+    expect(settingCommandOf(["bus", "eq", "type", "set"])).toBeUndefined();
+  });
+});

@@ -864,6 +864,104 @@ describe("the FX return parameters (F06-F, F06-V)", () => {
   });
 });
 
+describe("the output EQ, delay, MONITOR, PHONES and CUE settings (F07, F08)", () => {
+  const value = (uri: string) => `<id-a> post /vd/parameters/${uri}?operation=value`;
+  const parameterRequests = (requests: readonly string[]) => requests.filter((line) => line.includes("/vd/parameters/"));
+
+  it("write one side's GEQ at that side's address after one EQ type read, and read it back with the side in its target (F07-G-A)", async () => {
+    const at = await unit({ parameters: { "497:0:0": 2, "543:0:1": 0, "894:0:2": 0 } });
+    const set = await urx(["bus", "geq", "on", "set", "--bus", "stereo", "--side", "right", "--value", "on", "--json"], at.listPort);
+    expect(JSON.parse(set.stdout).data).toMatchObject({ target: { bus: "stereo", side: "right" }, planned: true, outcome: "accepted" });
+    // The GEQ is written only where the bus's EQ type is Flex12 GEQ, read just before.
+    const [regist, lock, write, unregist] = guarded(value("543:0:1"));
+    expect(at.requests).toEqual([...CONNECT, regist, lock, "<id-a> get /vd/parameters/497:0:0", write, unregist]);
+    expect((await urx(["bus", "geq", "on", "get", "--bus", "stereo", "--side", "right"], at.listPort)).stdout).toMatch(/^bus stereo right: on \(observed/);
+    expect((await urx(["bus", "geq", "limit", "get", "--bus", "mix-2", "--side", "left"], at.listPort)).stdout).toMatch(/^bus mix-2 left: plus-minus-15 \(observed/);
+  });
+
+  it("refuse a GEQ write while the bus's EQ type is PEQ, writing nothing (F07-G-A)", async () => {
+    const at = await unit({ parameters: { "497:0:0": 0 } });
+    const result = await urx(["bus", "geq", "link", "set", "--bus", "stereo", "--value", "left-to-right", "--json"], at.listPort);
+    expect(JSON.parse(result.stdout).error.code).toBe("precondition_failed");
+    expect(parameterRequests(at.requests).filter((line) => !line.includes("895:0:0"))).toEqual(["<id-a> get /vd/parameters/497:0:0"]);
+  });
+
+  it("write one PEQ band of a bus at its own address, and refuse a type at a middle band as unsupported (F07-P-A)", async () => {
+    const at = await unit({ parameters: { "517:0:0": 0 } });
+    const set = await urx(["bus", "peq", "band", "gain", "set", "--bus", "stereo", "--band", "high-mid", "--value", "-3.005", "--json"], at.listPort);
+    expect(JSON.parse(set.stdout).data).toMatchObject({ target: { bus: "stereo", band: "high-mid" }, planned: { value: -3.01, state: "finite", unit: "dB" }, outcome: "accepted" });
+    expect(at.requests).toEqual([...CONNECT, ...guarded(value("517:0:0"))]);
+    expect((await urx(["bus", "peq", "band", "gain", "get", "--bus", "stereo", "--band", "high-mid"], at.listPort)).stdout).toMatch(/^bus stereo band high-mid: -3.01 dB \(observed/);
+    const before = at.requests.length;
+    for (const args of [
+      ["bus", "peq", "band", "type", "get", "--bus", "stereo", "--band", "low-mid"],
+      ["bus", "peq", "band", "type", "set", "--bus", "stereo", "--band", "high-mid", "--value", "peaking"],
+      // A MIX PEQ write is defined on URX22 only (F03-G), and FX has no output PEQ.
+      ["bus", "peq", "band", "gain", "set", "--bus", "mix-1", "--band", "low", "--value", "1"],
+      ["bus", "peq", "band", "gain", "get", "--bus", "fx-1", "--band", "low"],
+    ]) {
+      const result = await urx([...args, "--json"], at.listPort);
+      expect(JSON.parse(result.stdout).error.code, args.join(" ")).toBe("unsupported_operation");
+    }
+    expect(parameterRequests(at.requests.slice(before))).toEqual([]);
+  });
+
+  it("read an EQ type, which has no set, and write the STREAMING delay time and a MONITOR's mono (F07-G-A, F07-D-A, F08-M-A)", async () => {
+    const at = await unit({ parameters: { "497:0:0": 2, "708:0:0": 341, "722:0:1": 0 } });
+    expect((await urx(["bus", "eq", "type", "get", "--bus", "stereo"], at.listPort)).stdout).toMatch(/^bus stereo: flex12-geq \(observed/);
+    expect((await urx(["bus", "eq", "type", "set", "--bus", "stereo", "--value", "peq", "--json"], at.listPort)).exit).toBe(2);
+    expect((await urx(["bus", "delay", "time", "get", "--bus", "stream"], at.listPort)).stdout).toMatch(/^bus stream: 3.41 ms \(observed/);
+    expect((await urx(["bus", "delay", "time", "set", "--bus", "stream", "--value", "12.345"], at.listPort)).stdout).toBe("bus stream: 12.34 ms accepted (requested 12.345 ms)\n");
+    expect(at.requests.slice(-4)).toEqual(guarded(value("708:0:0")));
+    expect((await urx(["bus", "mono", "set", "--bus", "monitor-2", "--value", "on"], at.listPort)).stdout).toBe("bus monitor-2: on accepted\n");
+    expect(at.requests.slice(-4)).toEqual(guarded(value("722:0:1")));
+    const before = at.requests.length;
+    expect(JSON.parse((await urx(["bus", "delay", "time", "get", "--bus", "stereo", "--json"], at.listPort)).stdout).error.code).toBe("unsupported_operation");
+    expect(parameterRequests(at.requests.slice(before))).toEqual([]);
+  });
+
+  it("write a PHONES level by its output, and refuse an output without one (F08-M-A)", async () => {
+    const at = await unit({ parameters: { "725:0:1": 25 } });
+    const read = await urx(["output", "level", "get", "--output", "phones-2", "--json"], at.listPort);
+    expect(JSON.parse(read.stdout).data).toMatchObject({ target: { output: "phones-2" }, reading: { value: 2.5, state: "finite", unit: null } });
+    expect((await urx(["output", "level", "set", "--output", "phones-2", "--value", "0"], at.listPort)).stdout).toBe("output phones-2: 0 accepted\n");
+    expect(at.requests.slice(-4)).toEqual(guarded(value("725:0:1")));
+    const before = at.requests.length;
+    const main = await urx(["output", "level", "set", "--output", "main", "--value", "maybe", "--json"], at.listPort);
+    expect(JSON.parse(main.stdout).error.code).toBe("unsupported_operation");
+    expect(parameterRequests(at.requests.slice(before))).toEqual([]);
+    const unknown = at.requests.length;
+    const bad = JSON.parse((await urx(["output", "level", "get", "--output", "phones-3", "--json"], at.listPort)).stdout);
+    expect(bad.error).toEqual({ code: "invalid_input", message: "--output takes main, line, usb-main-a, usb-main-b, usb-main-c, usb-sub, phones-1 or phones-2." });
+    expect(at.requests.slice(unknown)).toEqual([]);
+  });
+
+  it("write a channel's and a bus's CUE, and the device-wide CUE mode with no target argument (F08-C-A)", async () => {
+    const at = await unit({ parameters: { "897:0:0": 0 } });
+    expect((await urx(["channel", "cue", "set", "--channel", "5", "--value", "on"], at.listPort)).stdout).toBe("channel 5: on accepted\n");
+    expect(at.requests.slice(-4)).toEqual(guarded(value("265:0:0")));
+    expect((await urx(["bus", "cue", "set", "--bus", "stream", "--value", "off"], at.listPort)).stdout).toBe("bus stream: off accepted\n");
+    expect(at.requests.slice(-4)).toEqual(guarded(value("709:0:0")));
+    const read = await urx(["cue", "mode", "get", "--json"], at.listPort);
+    expect(JSON.parse(read.stdout).data).toMatchObject({ target: {}, reading: { value: "mix" } });
+    expect((await urx(["cue", "mode", "set", "--value", "last"], at.listPort)).stdout).toBe("cue mode: last accepted\n");
+    expect(at.requests.slice(-4)).toEqual(guarded(value("897:0:0")));
+    expect((await urx(["cue", "mode", "get", "--bus", "stereo", "--json"], at.listPort)).exit).toBe(2);
+  });
+
+  it("refuse a side or band the setting does not take, and a bus target no rule names, before any request (F07)", async () => {
+    const at = await unit();
+    for (const [args, message] of [
+      [["bus", "geq", "on", "get", "--bus", "stereo", "--side", "up"], "--side takes left or right."],
+      [["bus", "peq", "band", "q", "get", "--bus", "stereo", "--band", "mid"], "--band takes low, low-mid, high-mid or high."],
+      [["bus", "geq", "limit", "get", "--bus", "aux", "--side", "left"], "--bus takes stereo, mix-1, mix-2, fx-1, fx-2, stream, monitor-1 or monitor-2."],
+    ] as const) {
+      expect(JSON.parse((await urx([...args, "--json"], at.listPort)).stdout).error, args.join(" ")).toEqual({ code: "invalid_input", message });
+    }
+    expect(at.requests).toEqual([]);
+  });
+});
+
 describe("the channel processing settings (F04)", () => {
   const value = (uri: string) => `<id-a> post /vd/parameters/${uri}?operation=value`;
 
