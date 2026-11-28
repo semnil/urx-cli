@@ -120,9 +120,11 @@ describe("the channel processing values (F04)", () => {
     expect([valueJson(preset, 7), valueText(preset, 7)]).toEqual([{ value: 7, state: "finite", unit: null }, "7"]);
   });
 
-  it("pass a routing-source token as it is, for urx-device to tell an unknown one from one the model lacks", () => {
+  it("read a routing-source token some model has, or none, and nothing else", () => {
     const key = ruleAt("channel.ducker.key-source");
-    expect([parseValue(key, "mix-1"), parseValue(key, "channel-12"), parseValue(key, "bogus")]).toEqual(["mix-1", "channel-12", "bogus"]);
+    // channel-4 is URX44's and URX44V's: urx-device refuses it on URX22 as one the model lacks.
+    expect([parseValue(key, "mix-1"), parseValue(key, "none"), parseValue(key, "channel-4")]).toEqual(["mix-1", "none", "channel-4"]);
+    for (const text of ["mix-3", "channel-6", "channel-12", "MIX-1", "", "bogus"]) expect(parseValue(key, text), text).toBeUndefined();
     expect([valueJson(key, "none"), valueText(key, "stereo")]).toEqual(["none", "stereo"]);
   });
 

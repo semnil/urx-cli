@@ -87,15 +87,19 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
   const parsedTarget = targetOf(request);
   const target = isError(parsedTarget) ? null : parsedTarget;
   if (isError(parsedTarget)) run.stop(parsedTarget);
-  // The rule of the band the target names, for a band setting: a band without the setting has none.
-  const rule = valueRuleOf(binding.setting, target?.band);
+  // The rule of the band the arguments name, for a band setting: a band without the setting has
+  // none. It comes from --band itself, so the value is read whether or not the target is: a refused
+  // target still shows the value it was asked to take.
+  const named = request.arguments.get("band");
+  const band = typeof named === "string" && (bandsOf(binding.setting) ?? []).includes(named) ? named : undefined;
+  const rule = valueRuleOf(binding.setting, band);
   let requested: unknown = undefined;
-  if (verb === "set" && target !== null) {
+  if (verb === "set") {
     const text = request.arguments.get("value") as string;
     requested = isSupported(rule) ? parseValue(rule, text) : undefined;
     // A value another band takes, or any value at a band without the setting, goes to urx-device as
     // read there, so it tells a setting or value this band lacks (unsupported) from one no band takes.
-    if (requested === undefined && target.band !== undefined) requested = otherBandValue(binding, target.band, text);
+    if (requested === undefined && band !== undefined) requested = otherBandValue(binding, band, text);
     if (requested === undefined && run.first() === null) run.stop({ code: "invalid_input", message: `--value is not one of the values \`${command}\` takes.` });
   }
 

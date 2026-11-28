@@ -64,8 +64,8 @@ export function isSupportedSetting(setting: SettingId): boolean {
  * range and rounds it (W2) on its exact value, not on the binary number
  * nearest to it. A preset number is decimal text too, which urx-device
  * refuses unless it is a whole number of its range; a routing-source token is
- * passed as it is, for urx-device to tell an unknown token from one this
- * model lacks.
+ * one some model has, or the rule's none, which urx-device then takes or
+ * refuses as one this model lacks.
  */
 export function parseValue(rule: Supported, text: string): unknown {
   switch (rule.kind) {
@@ -74,7 +74,8 @@ export function parseValue(rule: Supported, text: string): unknown {
     case "choice":
       return rule.choices.includes(text) ? text : undefined;
     case "port-choice":
-      return text;
+      // A token some model has, or none: urx-device then tells one this model lacks (unsupported).
+      return text === rule.none.value || rule.known.includes(text) ? text : undefined;
     case "text-index":
       return decimalValue(text);
     case "grid":

@@ -419,6 +419,35 @@ describe("the channel processing settings (F04)", () => {
     }
   });
 
+  it("keep the value a refused target was asked to take, for a write and its dry run, sending nothing", async () => {
+    const at = await unit();
+    for (const [args, requested] of [
+      [["channel", "fader", "set", "--channel", "bad", "--value=-6"], { value: -6, state: "finite", unit: "dB" }],
+      [["channel", "polarity", "set", "--channel", "5", "--side", "up", "--value", "normal"], "normal"],
+      [["channel", "comp", "ratio", "set", "--channel", "bad", "--value", "inf"], { value: null, state: "positive_infinity", unit: "ratio" }],
+      // A band the setting lacks still reads the value of a setting that has one rule for every band.
+      [["channel", "eq", "band", "gain", "set", "--channel", "1", "--band", "mid", "--value", "3"], { value: 3, state: "finite", unit: "dB" }],
+      [["channel", "eq", "band", "type", "set", "--channel", "bad", "--band", "low", "--value", "hpf"], "hpf"],
+    ] as const) {
+      for (const extra of [[], ["--dry-run"]]) {
+        const result = await urx([...args, ...extra, "--json"], at.listPort);
+        expect(result.exit, args.join(" ")).toBe(2);
+        expect(JSON.parse(result.stdout).data, `${args.join(" ")} ${extra.join(" ")}`).toMatchObject({ requested, planned: null, outcome: "not_sent" });
+        expect(JSON.parse(result.stdout).error.code).toBe("invalid_input");
+      }
+    }
+    expect(at.requests).toEqual([]);
+  });
+
+  it("refuse a key source no model has before looking for a device, whether one is online or not (F04-U-A)", async () => {
+    const at = await unit();
+    for (const text of ["mix-3", "", "MIX-1", "channel-6"]) {
+      const result = await urx(["channel", "ducker", "key-source", "set", "--channel", "5", "--value", text, "--json"], at.listPort);
+      expect(JSON.parse(result.stdout).error.code, text).toBe("invalid_input");
+    }
+    expect(at.requests).toEqual([]);
+  });
+
   it("refuse a key source the model lacks as unsupported, while another model has it (F04-U-A)", async () => {
     const at = await unit({ model: "URX22" });
     const result = await urx(["channel", "ducker", "key-source", "set", "--channel", "3", "--value", "channel-4", "--json"], at.listPort);
