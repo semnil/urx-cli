@@ -805,6 +805,34 @@ describe("the FX return parameters (F06-F, F06-V)", () => {
     expect(parameterRequests(at.requests)).toEqual([]);
   });
 
+  it("refuse a target no model has as unsupported whatever its value, and a value its own rule lacks as invalid (F06-F-A, F05-S-A, F05-B-A)", async () => {
+    const at = await unit();
+    for (const args of [
+      // An effect the bus does not offer, and a bus that is no FX bus: THRU is a value of other effects' HPF only.
+      [...reverb, "set", "--bus", "fx-2", "--effect", "rev-x-hall", "--parameter", "hpf", "--value", "thru"],
+      [...reverb, "set", "--bus", "stereo", "--effect", "rev-x-hall", "--parameter", "hpf", "--value", "thru", "--dry-run"],
+      // A send no route has, and a bus the setting has no address on, with a value no rule reads.
+      ["send", "pan", "set", "--source", "channel-1", "--destination", "fx-1", "--value", "abc"],
+      ["send", "on", "set", "--source", "mix-1", "--destination", "fx-1", "--value", "maybe"],
+      ["bus", "pan-link", "set", "--bus", "stereo", "--value", "maybe"],
+    ]) {
+      const result = JSON.parse((await urx([...args, "--json"], at.listPort)).stdout);
+      expect(result.error.code, args.join(" ")).toBe("unsupported_operation");
+      expect(result.data, args.join(" ")).toMatchObject({ requested: null, planned: null, outcome: "not_sent" });
+    }
+    expect(parameterRequests(at.requests)).toEqual([]);
+    // Where the target is one some model has, a value its rule lacks is invalid before any request.
+    const before = at.requests.length;
+    for (const args of [
+      [...reverb, "set", "--bus", "fx-1", "--effect", "rev-x-hall", "--parameter", "hpf", "--value", "thru"],
+      ["send", "pan", "set", "--source", "channel-1", "--destination", "mix-1", "--value", "abc"],
+      ["bus", "pan-link", "set", "--bus", "mix-1", "--value", "maybe"],
+    ]) {
+      expect(JSON.parse((await urx([...args, "--json"], at.listPort)).stdout).error.code, args.join(" ")).toBe("invalid_input");
+    }
+    expect(at.requests.slice(before)).toEqual([]);
+  });
+
   it("refuse a bus, effect or parameter no rule names before looking for a device, keeping the value asked for (F06-F-A)", async () => {
     const at = await unit();
     for (const [args, message] of [

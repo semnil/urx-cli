@@ -173,6 +173,8 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
   const parameter = typeof parameterText === "string" ? parameterText : undefined;
   const rule = fx ? fxValueRuleOf(binding.setting, effect, parameter) : valueRuleOf(binding.setting, band);
   let requested: unknown = undefined;
+  // Whether the value goes to urx-device as given, unread: for a target no model has.
+  let unread = false;
   if (verb === "set") {
     const text = request.arguments.get("value") as string;
     requested = isSupported(rule) ? parseValue(rule, text) : undefined;
@@ -181,6 +183,12 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
     if (requested === undefined && band !== undefined) requested = otherBandValue(binding, band, text);
     // Likewise an FX-return parameter the named effect lacks, which urx-device refuses as unsupported.
     if (requested === undefined && fx && !isSupported(rule)) requested = fxOtherValue(binding, effect, parameter, text);
+    // A target the shared rule has on no model takes any value to urx-device as given, which refuses the
+    // target as unsupported before it reads the value: the refusal does not depend on the value.
+    if (requested === undefined && target !== null && lacksEverywhere(binding, target)) {
+      requested = text;
+      unread = true;
+    }
     if (requested === undefined && run.first() === null) run.stop({ code: "invalid_input", message: `--value is not one of the values \`${command}\` takes.` });
   }
 
@@ -263,10 +271,11 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
   const where = target === null ? command : targetText(target);
   const present = (value: unknown) => (value === undefined || value === null || !isSupported(rule) ? null : valueJson(rule, value));
   // A requested value shown even where the named band gives no rule: as every band rule that reads it shows it.
+  const givenValue = request.arguments.get("value") as string;
   const shownRequested = (value: unknown) =>
-    isSupported(rule) || verb !== "set"
+    verb !== "set" || (isSupported(rule) && !unread)
       ? present(value)
-      : ((fx ? agreedJson(fxCandidateRules(binding.setting, effect, parameter), request.arguments.get("value") as string) : bandRequestedJson(binding, request.arguments.get("value") as string)) ?? null);
+      : ((fx ? agreedJson(fxCandidateRules(binding.setting, effect, parameter), givenValue) : isSupported(rule) ? agreedJson([rule], givenValue) : bandRequestedJson(binding, givenValue)) ?? null);
   return run.finish(
     io.stdout,
     json,
@@ -345,14 +354,47 @@ function bandRequestedJson(binding: SettingBinding, text: string): unknown {
  * first candidate rule reads it. Undefined when none reads it.
  */
 function fxOtherValue(binding: SettingBinding, effect: string | undefined, parameter: string | undefined, text: string): unknown {
-  const rule = fxRuleOfSetting(binding.setting);
-  const known = effect !== undefined && Object.hasOwn(rule?.effects ?? {}, effect) && parameter !== undefined && (rule?.knownParameters ?? []).includes(parameter);
-  if (known) return text;
   for (const candidate of fxCandidateRules(binding.setting, effect, parameter)) {
     const value = parseValue(candidate, text);
     if (value !== undefined) return value;
   }
   return undefined;
+}
+
+/** A send's source and destination as the shared rule names them (F05-S). */
+const SEND_SOURCE = /^(channel|fx)-[1-9][0-9]*$/;
+const SEND_DESTINATION = /^(mix|fx)-[12]$/;
+
+/**
+ * Whether the shared rule has the target on no model, whatever its value: a
+ * bus without the setting's address, a send with no route for the setting
+ * from either kind of channel, an FX bus without the effect or an effect
+ * without the parameter. A target only some model lacks is not one.
+ */
+function lacksEverywhere(binding: SettingBinding, target: Target): boolean {
+  const rule = settingDefinitions[binding.setting].rule as {
+    readonly address?: Readonly<Record<string, unknown>>;
+    readonly routes?: readonly { readonly from: string; readonly to: string }[];
+  };
+  if (binding.target === "bus" && "bus" in target) return !Object.hasOwn(rule.address ?? {}, target.bus);
+  if (binding.target === "send" && "destination" in target) {
+    if (!SEND_SOURCE.test(target.source) || !SEND_DESTINATION.test(target.destination)) return true;
+    const from = target.source.startsWith("fx-") ? ["fx"] : ["mono", "stereo"];
+    const to = target.destination.startsWith("fx-") ? "fx" : "mix";
+    return !(rule.routes ?? []).some((route) => from.includes(route.from) && route.to === to);
+  }
+  if (binding.target === "fx-parameter" && "parameter" in target) {
+    const fx = fxRuleOfSetting(binding.setting);
+    const effect = fx !== undefined && Object.hasOwn(fx.effects, target.effect) ? fx.effects[target.effect] : undefined;
+    return (
+      fx === undefined ||
+      !Object.hasOwn(fx.buses, target.bus) ||
+      effect === undefined ||
+      !Object.hasOwn(effect.selector, target.bus) ||
+      !Object.hasOwn(effect.parameters, target.parameter)
+    );
+  }
+  return false;
 }
 
 /** The JSON of `text` as `rules` read it, where every one that reads it shows it the same; undefined otherwise. */
