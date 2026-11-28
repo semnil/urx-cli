@@ -14,6 +14,7 @@ import {
   isWritable,
   outputHelp,
   pairHelp,
+  knobTargetHelp,
   sideOptional,
   trackHelp,
   sendDestinationHelp,
@@ -109,6 +110,13 @@ function targetArguments(setting: SettingBinding, verb: SettingVerb): ArgumentSp
   }
   if (setting.target === "bus") return [{ name: "bus", kind: "value", placeholder: "<bus>", description: busHelp(setting.setting, verb), required: true }];
   if (setting.target === "device") return [];
+  if (setting.target === "knob") {
+    const help = knobTargetHelp();
+    return [
+      { name: "bank", kind: "value", placeholder: "<n>", description: help.bank, required: true },
+      { name: "knob", kind: "value", placeholder: "a|b|c|d", description: help.knob, required: true },
+    ];
+  }
   if (setting.target === "track") return [{ name: "track", kind: "value", placeholder: "<n>", description: trackHelp(setting.setting), required: true }];
   if (setting.target === "output" || setting.target === "output-side") {
     const target: ArgumentSpec[] = [{ name: "output", kind: "value", placeholder: "<output>", description: outputHelp(setting.setting, verb), required: true }];
@@ -146,6 +154,19 @@ function targetArguments(setting: SettingBinding, verb: SettingVerb): ArgumentSp
   return target;
 }
 
+/**
+ * The value arguments of a setting's set: `--value`, or a knob assignment's
+ * three strings (F12-K-A), each required, an empty one given as "".
+ */
+function valueArguments(setting: SettingBinding): ArgumentSpec[] {
+  if (setting.target !== "knob") return [{ name: "value", kind: "value", placeholder: setting.placeholder, description: setting.value, required: true }];
+  return [
+    { name: "function", kind: "value", placeholder: "<function>", description: `The function. ${setting.value}`, required: true },
+    { name: "parameter1", kind: "value", placeholder: "<parameter1>", description: "The first parameter, as the triple names it", required: true },
+    { name: "parameter2", kind: "value", placeholder: "<parameter2>", description: "The second parameter, as the triple names it", required: true },
+  ];
+}
+
 /** The `get` command of one bound setting, and its `set` command where the setting can be written (K35). */
 function settingCommands(setting: SettingBinding): CommandSpec[] {
   const modes: Mode[] = ["one-shot", "console", "command-file"];
@@ -159,7 +180,7 @@ function settingCommands(setting: SettingBinding): CommandSpec[] {
       modes,
       arguments: [
         ...targetArguments(setting, "set"),
-        { name: "value", kind: "value", placeholder: setting.placeholder, description: setting.value, required: true },
+        ...valueArguments(setting),
         SETTING_DEVICE,
         SETTING_JSON,
         VERBOSE_FLAG,

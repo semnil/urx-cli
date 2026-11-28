@@ -13,6 +13,7 @@ import {
   readSetting,
   validateSetting,
   writeSetting,
+  type CompositeStep,
   type OperationFailure,
   type Reading,
   type VerifiedPlan,
@@ -22,6 +23,7 @@ import {
 } from "@urx/device-control/operations";
 import { sideOptional, type SettingBinding, type SettingVerb } from "./cli/settings.js";
 import { CommandRun } from "./command-run.js";
+import { escapeForDisplay } from "./escape.js";
 import { connect, disconnect, type VerifiedDevice } from "./connect.js";
 import type { Diagnostics } from "./diagnostics.js";
 import { ABANDONED, type CommandInterruption } from "./interrupts.js";
@@ -61,6 +63,7 @@ type Target =
   | { readonly output: string }
   | { readonly output: string; readonly side: "left" | "right" }
   | { readonly track: number }
+  | { readonly bank: number; readonly knob: string }
   | Readonly<Record<string, never>>;
 
 /**
@@ -109,6 +112,14 @@ function targetOf(request: SettingRequest): Target | ResultError {
     return { bus, effect, parameter };
   }
   if (binding.target === "device") return {};
+  if (binding.target === "knob") {
+    // A bank and a knob as numbers and tokens; urx-device refuses one outside its catalog (F12-K-A).
+    const bank = numberOf(request.arguments.get("bank"));
+    const knob = request.arguments.get("knob");
+    if (bank === undefined) return { code: "invalid_input", message: "--bank takes a knob bank number." };
+    if (typeof knob !== "string") return { code: "invalid_input", message: "--knob takes a, b, c or d." };
+    return { bank, knob };
+  }
   if (binding.target === "track") {
     const track = numberOf(request.arguments.get("track"));
     if (track === undefined) return { code: "invalid_input", message: "--track takes a recorder track number." };
@@ -182,6 +193,7 @@ function targetText(target: Target): string {
   if ("bus" in target) return `bus ${target.bus}${"side" in target ? ` ${target.side}` : ""}${"band" in target ? ` band ${target.band}` : ""}`;
   if ("output" in target) return `output ${target.output}${"side" in target ? ` ${target.side}` : ""}`;
   if ("track" in target) return `track ${target.track}`;
+  if ("knob" in target) return `bank ${target.bank} knob ${target.knob}`;
   if ("source" in target) return `source ${target.source}`;
   return `channel ${target.channel}${target.side === undefined ? "" : ` ${target.side}`}${target.band === undefined ? "" : ` band ${target.band}`}`;
 }
@@ -220,7 +232,11 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
   let requested: unknown = undefined;
   // Whether the value goes to urx-device as given, unread: for a target no model has.
   let unread = false;
-  if (verb === "set") {
+  // A knob assignment's three strings, as given (F12-K-A): urx-device takes or refuses the triple.
+  const knob = binding.target === "knob";
+  if (verb === "set" && knob) {
+    requested = { function: request.arguments.get("function"), parameter1: request.arguments.get("parameter1"), parameter2: request.arguments.get("parameter2") };
+  } else if (verb === "set") {
     const text = request.arguments.get("value") as string;
     requested = isSupported(rule) ? parseValue(rule, text) : undefined;
     // A value another band takes, or any value at a band without the setting, goes to urx-device as
@@ -328,6 +344,7 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
     command,
     (error) => {
       const base = { mode: dryRun ? "dry_run" : "execute", device: deviceJson, target };
+      if (knob) return knobResult(base, verb, dryRun, error, reading, (plan ?? progress ?? intended) as { steps?: readonly CompositeStep[] } | null, (plan as VerifiedPlan<unknown> | null)?.unverified ?? [], where);
       if (verb === "get") {
         // A value read before a later failure, such as a failed close, is still the result's.
         const data = { ...base, reading: reading === null ? null : { ...asReading(present(reading.value)), observed_at: reading.observedAt } };
@@ -358,9 +375,59 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
       }
       return { data, human };
     },
-    // A write sent without a confirmed answer is uncertain acceptance (E1).
-    (error: ResultError) => ((progress as WriteProgress<unknown> | null)?.outcome === "uncertain" ? EXIT.uncertain : baseExitCode(error.code)),
+    // A write sent without a confirmed answer is uncertain acceptance (E1); a composite write with an accepted step
+    // before its failure is a partial success (O11), apart from an interruption, which keeps its own code.
+    (error: ResultError) => {
+      const steps = ((progress ?? plan) as { steps?: readonly CompositeStep[] } | null)?.steps ?? [];
+      if (knob && error.code !== "interrupted" && steps.some((step) => step.outcome === "accepted")) return EXIT.partial;
+      if (knob && steps.some((step) => step.outcome === "uncertain")) return error.code === "interrupted" ? baseExitCode(error.code) : EXIT.uncertain;
+      return (progress as WriteProgress<unknown> | null)?.outcome === "uncertain" ? EXIT.uncertain : baseExitCode(error.code);
+    },
   );
+}
+
+/**
+ * A knob assignment's result (F12-K-A): a read as its three components, each
+ * with its own observation time (O12); a write, or its dry run, as its three
+ * steps in order (O11), the failure on the step it stopped at. Strings from
+ * the device are quoted and escaped for a person.
+ */
+function knobResult(
+  base: Record<string, unknown>,
+  verb: SettingVerb,
+  dryRun: boolean,
+  error: ResultError | null,
+  reading: Reading<unknown> | null,
+  written: { steps?: readonly CompositeStep[] } | null,
+  unverified: readonly string[],
+  where: string,
+): { data: Readonly<Record<string, unknown>>; human: string | null } {
+  const quote = (text: unknown) => `"${escapeForDisplay(String(text).replace(/["\\]/g, (character) => `\\${character}`))}"`;
+  if (verb === "get") {
+    const value = reading?.value as Readonly<Record<string, { readonly value: string; readonly observedAt: string }>> | undefined;
+    const components = value === undefined ? null : Object.fromEntries(Object.entries(value).map(([name, each]) => [name, { value: each.value, observed_at: each.observedAt }]));
+    const human = value === undefined ? null : Object.entries(value).map(([name, each]) => `${where} ${name}: ${quote(each.value)} (observed ${each.observedAt})\n`).join("");
+    return { data: { ...base, reading: components === null ? null : { components } }, human };
+  }
+  const steps = written?.steps ?? [];
+  // The step the failure stopped at: one the device refused or left uncertain, or else, for a failure after planning
+  // that is no interruption, the first step it left unsent (O11).
+  const failed = error === null || dryRun ? -1 : steps.findIndex((step) => step.outcome === "rejected" || step.outcome === "uncertain");
+  const stopped = failed >= 0 || error === null || dryRun || error.code === "interrupted" ? failed : steps.findIndex((step) => step.outcome === "not_sent");
+  const items = steps.map((step, i) => ({
+    setting: "knob.assignment",
+    target: base.target,
+    component: step.component,
+    requested: step.requested,
+    planned: step.planned,
+    outcome: dryRun ? "not_sent" : step.outcome,
+    error: i === stopped && error !== null ? error : null,
+  }));
+  const data = { ...base, steps: items, ...(dryRun ? { unverified: unverified.map((code) => ({ code, message: UNVERIFIED, step: null })) } : {}) };
+  const said = (outcome: string) =>
+    dryRun ? "would be sent; nothing was sent (dry run)" : outcome === "accepted" ? "accepted" : outcome === "rejected" ? "rejected by the device" : outcome === "uncertain" ? "whether the device received and accepted it is unknown" : "not sent";
+  const human = items.length === 0 ? null : items.map((item) => `${where} ${item.component}: ${quote(item.planned)} ${said(item.outcome)}\n`).join("");
+  return { data, human };
 }
 
 /**

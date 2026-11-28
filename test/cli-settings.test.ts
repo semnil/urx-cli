@@ -1108,6 +1108,79 @@ describe("the oscillator, device, integration, panel, scene and recorder setting
   });
 });
 
+describe("the knob assignment (F12-K)", () => {
+  const value = (uri: string) => `<id-a> post /vd/parameters/${uri}?operation=value`;
+  const parameterRequests = (requests: readonly string[]) => requests.filter((line) => line.includes("/vd/parameters/"));
+  const knob = ["knob", "assignment"];
+  const triple = ["--function", "Monitor", "--parameter1", "Monitor 2", "--parameter2", "Level"];
+
+  it("read a knob's three components in order, each with its own observation time (O12)", async () => {
+    const at = await unit({ parameters: { "770:0:6": "Phones", "771:0:6": "Phones 1", "772:0:6": "Level" } });
+    const read = await urx([...knob, "get", "--bank", "2", "--knob", "c", "--json"], at.listPort);
+    const data = JSON.parse(read.stdout).data;
+    expect(data.target).toEqual({ bank: 2, knob: "c" });
+    expect(Object.keys(data.reading.components)).toEqual(["function", "parameter1", "parameter2"]);
+    expect(data.reading.components.parameter1).toMatchObject({ value: "Phones 1", observed_at: expect.any(String) });
+    expect(parameterRequests(at.requests)).toEqual(["770:0:6", "771:0:6", "772:0:6"].map((uri) => `<id-a> get /vd/parameters/${uri}`));
+    expect((await urx([...knob, "get", "--bank", "2", "--knob", "c"], at.listPort)).stdout).toMatch(/^bank 2 knob c function: "Phones" \(observed .+\)\nbank 2 knob c parameter1: "Phones 1" \(observed .+\)\nbank 2 knob c parameter2: "Level" \(observed .+\)\n$/);
+  });
+
+  it("write a knob's three strings in order under one guard, each a step (O11)", async () => {
+    const at = await unit();
+    const set = await urx([...knob, "set", "--bank", "2", "--knob", "c", ...triple, "--json"], at.listPort);
+    expect(set.exit).toBe(0);
+    const data = JSON.parse(set.stdout).data;
+    expect(data.steps).toEqual(
+      [["function", "Monitor"], ["parameter1", "Monitor 2"], ["parameter2", "Level"]].map(([component, text]) => ({
+        setting: "knob.assignment",
+        target: { bank: 2, knob: "c" },
+        component,
+        requested: text,
+        planned: text,
+        outcome: "accepted",
+        error: null,
+      })),
+    );
+    const [regist, lock, , unregist] = guarded(value("770:0:6"));
+    expect(at.requests).toEqual([...CONNECT, regist, lock, value("770:0:6"), value("771:0:6"), value("772:0:6"), unregist]);
+    // An empty parameter is a string the triple names, sent as is.
+    expect((await urx([...knob, "set", "--bank", "1", "--knob", "a", "--function", "No Assign", "--parameter1=", "--parameter2="], at.listPort)).stdout).toBe(
+      'bank 1 knob a function: "No Assign" accepted\nbank 1 knob a parameter1: "" accepted\nbank 1 knob a parameter2: "" accepted\n',
+    );
+  });
+
+  it("keep an accepted step when a later one is refused, with exit 6, and leave the rest unsent (O11, E1)", async () => {
+    const at = await unit({ writeResponses: { "/vd/parameters/771:0:6": 400 } });
+    const set = await urx([...knob, "set", "--bank", "2", "--knob", "c", ...triple, "--json"], at.listPort);
+    expect(set.exit).toBe(6);
+    const result = JSON.parse(set.stdout);
+    expect(result.data.steps.map((step: { outcome: string }) => step.outcome)).toEqual(["accepted", "rejected", "not_sent"]);
+    expect(result.data.steps[1].error.code).toBe("device_rejected");
+    expect([result.data.steps[0].error, result.data.steps[2].error]).toEqual([null, null]);
+    expect(result.error.code).toBe("device_rejected");
+    expect(parameterRequests(at.requests).filter((line) => line.includes("operation=value"))).toEqual([value("770:0:6"), value("771:0:6")]);
+  });
+
+  it("refuse the first write with exit 4, a triple the catalog lacks before any write, and preview three unsent steps", async () => {
+    const refused = await unit({ writeResponse: 400 });
+    const first = await urx([...knob, "set", "--bank", "2", "--knob", "c", ...triple, "--json"], refused.listPort);
+    expect(first.exit).toBe(4);
+    expect(JSON.parse(first.stdout).data.steps.map((step: { outcome: string }) => step.outcome)).toEqual(["rejected", "not_sent", "not_sent"]);
+    await refused.close();
+    peer = undefined;
+    const at = await unit();
+    const bad = await urx([...knob, "set", "--bank", "2", "--knob", "c", "--function", "Monitor", "--parameter1", "Monitor 3", "--parameter2", "Level", "--json"], at.listPort);
+    expect(JSON.parse(bad.stdout)).toMatchObject({ data: { steps: [] }, error: { code: "invalid_input" } });
+    const dry = await urx([...knob, "set", "--bank", "2", "--knob", "c", ...triple, "--dry-run", "--json"], at.listPort);
+    expect(JSON.parse(dry.stdout).data).toMatchObject({ mode: "dry_run", unverified: [] });
+    expect(JSON.parse(dry.stdout).data.steps.map((step: { outcome: string }) => step.outcome)).toEqual(["not_sent", "not_sent", "not_sent"]);
+    expect(parameterRequests(at.requests).filter((line) => line.includes("operation=value"))).toEqual([]);
+    for (const args of [["--bank", "5", "--knob", "a"], ["--bank", "1", "--knob", "e"]]) {
+      expect(JSON.parse((await urx([...knob, "get", ...args, "--json"], at.listPort)).stdout).error.code, args.join(" ")).toBe("invalid_input");
+    }
+  });
+});
+
 describe("the channel processing settings (F04)", () => {
   const value = (uri: string) => `<id-a> post /vd/parameters/${uri}?operation=value`;
 

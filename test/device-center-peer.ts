@@ -22,6 +22,8 @@ export interface PeerUnit {
   readonly parameters?: Record<string, number | string>;
   /** The response code every write is answered with; 200 when omitted. */
   readonly writeResponse?: number;
+  /** Response codes for writes by parameter path, such as `/vd/parameters/771:0:6`, in place of `writeResponse`. */
+  readonly writeResponses?: Readonly<Record<string, number>>;
   /** Parameter URIs (`/vd/parameters/...`) the unit never answers. */
   readonly silent?: readonly string[];
   /**
@@ -191,7 +193,7 @@ function unitServer(unit: PeerUnit, requests: string[], held: (() => void)[], ..
         if (unit.holdReads?.includes(path) === true) held.push(answer);
         else answer();
       } else if (vdp.method === "post") {
-        const code = unit.writeResponse ?? 200;
+        const code = unit.writeResponses?.[path] ?? unit.writeResponse ?? 200;
         if (code === 200) parameters.set(key, vdp.data?.current_value as number | string);
         socket.write(line({ vdp: { method: "post", uri: vdp.uri, data: { response_code: code } } }));
       }
