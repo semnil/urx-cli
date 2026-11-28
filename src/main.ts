@@ -13,6 +13,7 @@ import { renderVersion, type Runtime } from "./cli/version.js";
 import { LINE_BYTES } from "./command-file.js";
 import { Diagnostics } from "./diagnostics.js";
 import { ABANDONED, CommandInterruption, processInterrupts, type Interrupts } from "./interrupts.js";
+import type { ConsoleTerminal } from "./console/session.js";
 import type { AddonCheck } from "./native/addon.js";
 import { processOutput, stdoutFailureLine, writeWithDeadline, type OutputStream } from "./output.js";
 import { EXIT, jsonLine } from "./result.js";
@@ -29,6 +30,8 @@ export interface DeviceIo {
   readonly watchIntervalMs?: number;
   /** A meter watch's row interval and reception deadline, for tests; 100 ms and 3 seconds when absent (M7, M8). */
   readonly meterTiming?: { readonly intervalMs: number; readonly deadlineMs: number };
+  /** The console's terminal, for tests; the process's standard input and standard error when absent (U5). */
+  readonly terminal?: ConsoleTerminal;
 }
 
 export interface Io {
@@ -71,6 +74,21 @@ export async function main(args: readonly string[], io: Io): Promise<number> {
       const path = parsed.command.path.join(" ");
       const setting = settingCommandOf(parsed.command.path);
       const meter = path === "meter level watch" ? "level" : path === "meter reduction watch" ? "reduction" : undefined;
+      if (path === "console") {
+        const device = io.device ?? { interrupts: processInterrupts(), now: () => performance.now() };
+        const [{ runConsole }, { expectedIdentity, openAddon }] = await Promise.all([import("./console/session.js"), import("./native/addon.js")]);
+        const terminal: ConsoleTerminal = device.terminal ?? {
+          input: process.stdin,
+          inputIsTerminal: process.stdin.isTTY === true,
+          editorOutput: process.stderr,
+          errorIsTerminal: process.stderr.isTTY === true,
+        };
+        const addon = device.addon ?? (() => openAddon(expectedIdentity(io.build)));
+        return await runConsole(
+          { stdout: io.stdout, stderr: io.stderr, build: io.build, runtime: io.runtime, terminal, addon, interrupts: device.interrupts, now: device.now, listPort: device.listPort, watchIntervalMs: device.watchIntervalMs, meterTiming: device.meterTiming },
+          parsed.arguments,
+        );
+      }
       if (path === "device list" || path === "run" || path === "settings apply" || setting !== undefined || meter !== undefined) {
         const device = io.device ?? { interrupts: processInterrupts(), now: () => performance.now() };
         // From here until the result is written, Ctrl+C belongs to the command.

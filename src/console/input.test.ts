@@ -1,0 +1,132 @@
+import { PassThrough } from "node:stream";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { LINE_BYTES } from "../command-file.js";
+import { ConsoleInput, PASTE_END, PASTE_START } from "./input.js";
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+/** An input over a fake terminal: what the editor receives, and the events. */
+function keyboard() {
+  const source = Object.assign(new PassThrough(), { setRawMode: vi.fn() });
+  const events = { interrupts: 0, refused: 0, ended: [] as string[] };
+  const input = new ConsoleInput(source, {
+    interrupt: () => (events.interrupts += 1),
+    pasteRefused: () => (events.refused += 1),
+    ended: (cause) => events.ended.push(cause),
+  });
+  const received: string[] = [];
+  input.editor.on("data", (chunk: string) => received.push(chunk));
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  return { source, input, events, edited: () => received.join(""), settle };
+}
+
+describe("typed input and a paste at the prompt (U8)", () => {
+  it("pass typed input to the editor, and a paste inside the editor's own boundaries", async () => {
+    const { source, events, edited, settle } = keyboard();
+    source.write("ab\x1b[D");
+    source.write(`${PASTE_START}x\ty${PASTE_END}c`);
+    await settle();
+    expect(edited()).toBe(`ab\x1b[D${PASTE_START}x\ty${PASTE_END}c`);
+    expect(events.refused).toBe(0);
+  });
+
+  it("remove exactly one trailing CRLF, LF or CR, and refuse a paste with a line break left", async () => {
+    const cases: [string, string | null][] = [
+      ["one\r\n", "one"],
+      ["one\n", "one"],
+      ["one\r", "one"],
+      ["one\n\n", null],
+      ["a\nb", null],
+      ['"a\nb"', null],
+      ["\n", ""],
+    ];
+    for (const [paste, inserted] of cases) {
+      const { source, events, edited, settle } = keyboard();
+      source.write(`${PASTE_START}${paste}${PASTE_END}`);
+      await settle();
+      expect(edited(), JSON.stringify(paste)).toBe(inserted === null || inserted === "" ? "" : `${PASTE_START}${inserted}${PASTE_END}`);
+      expect(events.refused, JSON.stringify(paste)).toBe(inserted === null ? 1 : 0);
+    }
+  });
+
+  it("refuse a paste holding a control character the editor would take as a key", async () => {
+    for (const control of ["\x03", "\x04", "\x1b[A", "\x7f", "\x00"]) {
+      const { source, events, edited, settle } = keyboard();
+      source.write(`${PASTE_START}a${control}b${PASTE_END}`);
+      await settle();
+      expect(edited(), JSON.stringify(control)).toBe("");
+      expect(events.refused, JSON.stringify(control)).toBe(1);
+      expect(events.interrupts).toBe(0);
+    }
+  });
+
+  it("recognize boundaries and characters split across chunks", async () => {
+    const { source, events, edited, settle } = keyboard();
+    const bytes = Buffer.from(`${PASTE_START}日本語${PASTE_END}`, "utf8");
+    for (const byte of bytes) source.write(Buffer.of(byte));
+    await settle();
+    expect(edited()).toBe(`${PASTE_START}日本語${PASTE_END}`);
+    expect(events.refused).toBe(0);
+  });
+
+  it("pass on an Escape that begins no boundary once nothing completes it", async () => {
+    vi.useFakeTimers();
+    const { source, edited } = keyboard();
+    source.write("\x1b");
+    await vi.advanceTimersByTimeAsync(10);
+    expect(edited()).toBe("");
+    await vi.advanceTimersByTimeAsync(200);
+    expect(edited()).toBe("\x1b");
+  });
+
+  it("refuse a paste longer than a line without keeping it (C9)", async () => {
+    const { source, input, events, edited, settle } = keyboard();
+    source.write(PASTE_START);
+    for (let sent = 0; sent < LINE_BYTES * 4; sent += 1024) source.write("x".repeat(1024));
+    source.write(PASTE_END);
+    await settle();
+    expect(events.refused).toBe(1);
+    expect(edited()).toBe("");
+    input.close();
+  });
+});
+
+describe("input while a command runs (U9, I1)", () => {
+  it("discard everything but Ctrl+C, and say whether anything was discarded", async () => {
+    const { source, input, events, edited, settle } = keyboard();
+    input.setBusy(true);
+    source.write(`channel on get\r\x03${PASTE_START}pasted${PASTE_END}`);
+    await settle();
+    expect(edited()).toBe("");
+    expect(events.interrupts).toBe(1);
+    expect(input.discarded).toBe(true);
+    input.setBusy(false);
+    expect(input.discarded).toBe(false);
+    source.write("x");
+    await settle();
+    expect(edited()).toBe("x");
+  });
+
+  it("report no discard when only Ctrl+C arrived", async () => {
+    const { source, input, settle } = keyboard();
+    input.setBusy(true);
+    source.write("\x03\x03");
+    await settle();
+    expect(input.discarded).toBe(false);
+  });
+});
+
+describe("the input's end (I4)", () => {
+  it("report the end once, and a failure as an input error", async () => {
+    const ended = keyboard();
+    ended.source.end();
+    await ended.settle();
+    expect(ended.events.ended).toEqual(["input_closed"]);
+    const failed = keyboard();
+    failed.source.destroy(new Error("EIO"));
+    await failed.settle();
+    expect(failed.events.ended[0]).toBe("input_error");
+  });
+});

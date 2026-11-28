@@ -1,0 +1,302 @@
+// `urx console` through the built CLI, the addon and the production Rust
+// transport, on a fake terminal against a controlled local peer (K30): the
+// terminal requirement (U5), startup's one connection or no prompt (U4), the
+// prompts (U6), commands on the session's connection, an ordinary failure
+// back at the prompt, the session-ending ones (N1, I4, U5), Ctrl+C at the
+// prompt and during a command (I1–I3), input discarded while busy (U9), a
+// paste refused whole (U8), and `device use` and `device current` (U4, U10).
+// Needs `pnpm build` and `pnpm build:native`.
+
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { afterEach, describe, expect, it } from "vitest";
+import { startPeer, type Peer, type PeerUnit } from "./device-center-peer.js";
+import { chunkBytes, currentOf, deviceValuesOf, fileBytes } from "./urxf-fixture.js";
+
+const dist = new URL("../dist/", import.meta.url);
+
+let peer: Peer | undefined;
+afterEach(async () => {
+  await peer?.close();
+  peer = undefined;
+});
+
+const UNIT = { id: "<id-a>", model: "URX44", firmware: "1.5.0.1" };
+const FIRMWARE = "urx: Firmware compatibility has not been verified.\n";
+const get = (uri: string) => `<id-a> get /vd/parameters/${uri}`;
+
+async function unit(settings: Partial<PeerUnit> = {}) {
+  peer = await startPeer([{ ...UNIT, ...settings, parameters: { "895:0:0": 0, "139:0:0": -600, "140:0:0": 1, ...settings.parameters } }]);
+  return peer;
+}
+
+/** A console session on a fake terminal: keys typed into its input, and what each stream received. */
+async function session(listPort: number, args: string[] = [], options: { readonly terminal?: boolean } = {}) {
+  const { main } = (await import(new URL("main.js", dist).href)) as typeof import("../src/main.js");
+  const { BUILD_INFO } = (await import(new URL("build-info.js", dist).href)) as typeof import("../src/build-info.js");
+  const out = { stdout: [] as string[], stderr: [] as string[], editor: [] as string[] };
+  const stream = (name: "stdout" | "stderr") => ({ write: (chunk: string, done: (error?: Error | null) => void) => (out[name].push(chunk), done(null), true) });
+  const input = Object.assign(new PassThrough(), { setRawMode: () => {} });
+  const editor = Object.assign(new PassThrough(), { columns: 200, isTTY: true });
+  editor.on("data", (chunk: Buffer) => out.editor.push(chunk.toString("utf8")));
+  const signals = new Set<(count: number) => void>();
+  let signalled = 0;
+  const exit = main(["console", ...args], {
+    stdout: stream("stdout"),
+    stderr: stream("stderr"),
+    build: BUILD_INFO,
+    runtime: { version: process.versions.node, platform: process.platform, arch: process.arch },
+    device: {
+      interrupts: { subscribe: (handler) => (signals.add(handler), () => signals.delete(handler)) },
+      now: () => performance.now(),
+      listPort,
+      watchIntervalMs: 50,
+      terminal: { input, inputIsTerminal: options.terminal ?? true, editorOutput: editor, errorIsTerminal: options.terminal ?? true },
+    },
+  });
+  const text = (name: keyof typeof out) => out[name].join("");
+  return {
+    exit,
+    /** Whether anything listens to the terminal's own Ctrl+C. */
+    listening: () => signals.size > 0,
+    /** Ctrl+C as the terminal's own signal, outside the prompt's raw mode. */
+    signal: () => {
+      signalled += 1;
+      for (const handler of [...signals]) handler(signalled);
+    },
+    type: (keys: string) => input.write(keys),
+    end: () => input.end(),
+    stdout: () => text("stdout"),
+    stderr: () => text("stderr"),
+    editor: () => text("editor"),
+    /** Waits until the editor has drawn `count` prompts. */
+    prompts: async (count: number) => {
+      await expect.poll(() => (text("editor").match(/urx(\(disconnected\))?> /g) ?? []).length, { timeout: 10_000 }).toBeGreaterThanOrEqual(count);
+    },
+  };
+}
+
+describe("console startup (U4, U5, U6)", () => {
+  it("refuse a session without a terminal before connecting", async () => {
+    const at = await unit();
+    const console_ = await session(at.listPort, [], { terminal: false });
+    expect(await console_.exit).toBe(2);
+    expect(console_.stderr()).toBe("urx: invalid_input: `urx console` needs a terminal for its input and for standard error.\n");
+    expect(at.requests).toEqual([]);
+  });
+
+  it("open no prompt when no device can be selected", async () => {
+    peer = await startPeer([]);
+    const console_ = await session(peer.listPort);
+    expect(await console_.exit).toBe(3);
+    expect(console_.stderr()).toContain("urx: device_not_found:");
+    expect(console_.editor()).not.toContain("urx> ");
+  });
+
+  it("show the device it connected to, then the prompt, and end at exit with the connection closed", async () => {
+    const at = await unit();
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    expect(console_.stderr()).toBe(`${FIRMWARE}urx: Connected to URX44 <id-a>.\n`);
+    console_.type("channel fader get --channel 1\r");
+    await console_.prompts(2);
+    expect(console_.stdout()).toMatch(/^channel 1: -6 dB \(observed .+\)\n$/);
+    console_.type("exit\r");
+    expect(await console_.exit).toBe(0);
+    expect(at.requests).toContain(get("139:0:0"));
+    await expect.poll(() => at.openSockets()).toBe(0);
+  });
+});
+
+describe("console startup interrupted", () => {
+  it("end with 130 and no prompt at a Ctrl+C before the connection is verified", async () => {
+    // The opening waits on the device's record, which the peer holds.
+    const at = await unit({ holdDevice: true });
+    const console_ = await session(at.listPort);
+    await expect.poll(() => at.requests.includes("<id-a> get /vd/device")).toBe(true);
+    expect(console_.listening()).toBe(true);
+    console_.signal();
+    expect(await console_.exit).toBe(130);
+    expect(console_.editor()).not.toContain("urx> ");
+  });
+});
+
+describe("commands at the prompt (I1, I2, I4, U9)", () => {
+  it("return to the prompt after an ordinary failure, and run the next command", async () => {
+    const at = await unit();
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    console_.type("channel fader set --channel 1 --value 99 --json\r");
+    await console_.prompts(2);
+    expect(JSON.parse(console_.stdout()).error.code).toBe("invalid_input");
+    console_.type("frobnicate\r");
+    await console_.prompts(3);
+    expect(console_.stderr()).toContain("urx: invalid_input: Unknown command.");
+    console_.type("channel fader get --channel 1 --json\r");
+    await console_.prompts(4);
+    expect(console_.stdout().trim().split("\n").map((line) => JSON.parse(line).command)).toEqual(["channel fader set", "channel fader get"]);
+    console_.type("\x03");
+    expect(await console_.exit).toBe(0);
+  });
+
+  it("end normally at Ctrl+C or the end of input at the prompt, running nothing half typed", async () => {
+    for (const ending of ["\x03", "end", "\x04"]) {
+      const at = await unit();
+      const console_ = await session(at.listPort);
+      await console_.prompts(1);
+      if (ending === "end") console_.end();
+      else console_.type(`${ending === "\x03" ? "channel fader get --channel 1" : ""}${ending}`);
+      expect(await console_.exit, JSON.stringify(ending)).toBe(0);
+      expect(at.requests.filter((request) => request.includes("139:0:0"))).toEqual([]);
+      await at.close();
+      peer = undefined;
+    }
+  });
+
+  it("discard what is typed while a command runs, with one notice at the prompt", async () => {
+    const at = await unit({ holdReads: ["/vd/parameters/139:0:0"] });
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    console_.type("channel fader get --channel 1\r");
+    await expect.poll(() => at.requests.includes(get("139:0:0"))).toBe(true);
+    console_.type("channel on get --channel 1\rmore");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    at.answerHeld();
+    await console_.prompts(2);
+    expect(console_.stderr()).toContain("urx: Input received while the command ran was discarded.\n");
+    console_.type("exit\r");
+    expect(await console_.exit).toBe(0);
+    // The line typed while busy never ran.
+    expect(at.requests.filter((request) => request.includes("140:"))).toEqual([]);
+  });
+
+  it("cancel a command at the first Ctrl+C and return to the prompt; a second ends the session with 130", async () => {
+    const at = await unit({ holdReads: ["/vd/parameters/139:0:0"] });
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    console_.type("channel fader watch --channel 1\r");
+    await expect.poll(() => at.requests.includes(get("139:0:0"))).toBe(true);
+    console_.type("\x03");
+    at.answerHeld();
+    await console_.prompts(2);
+    expect(console_.stderr()).toContain("urx: interrupted:");
+    console_.type("channel fader get --channel 1\r");
+    await expect.poll(() => at.requests.filter((request) => request === get("139:0:0")).length).toBe(2);
+    console_.type("\x03\x03");
+    expect(await console_.exit).toBe(130);
+  });
+
+  it("end the session when the input ends while a command runs (I4)", async () => {
+    const at = await unit();
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    console_.type("channel fader watch --channel 1\r");
+    await expect.poll(() => at.requests.filter((request) => request === get("139:0:0")).length).toBeGreaterThan(1);
+    console_.end();
+    expect(await console_.exit).toBe(1);
+    expect(console_.stderr()).toContain("urx: input_closed:");
+    await expect.poll(() => at.openSockets()).toBe(0);
+  });
+});
+
+describe("device commands on the session's connection", () => {
+  it("apply a settings file and list the devices without changing the target", async () => {
+    const params = currentOf("URX44");
+    const at = await unit({ parameters: deviceValuesOf(params) });
+    const folder = mkdtempSync(join(tmpdir(), "urx-console-"));
+    try {
+      const path = join(folder, "setup.urxf");
+      writeFileSync(path, fileBytes(chunkBytes("CURRENT", params)));
+      const console_ = await session(at.listPort);
+      await console_.prompts(1);
+      console_.type(`settings apply ${path} --json\r`);
+      await console_.prompts(2);
+      const applied = JSON.parse(console_.stdout());
+      expect(applied.error).toBeNull();
+      expect((applied.data.steps as { outcome: string }[]).every((step) => step.outcome === "accepted")).toBe(true);
+      console_.type("device list --json\r");
+      await console_.prompts(3);
+      expect(JSON.parse(console_.stdout().trim().split("\n").at(-1) as string).data.devices).toEqual([{ id: "<id-a>", model: "URX44", firmware: "1.5.0.1" }]);
+      console_.type("device current\r");
+      await console_.prompts(4);
+      expect(console_.stdout().endsWith("<id-a>  URX44\n")).toBe(true);
+      console_.type("exit\r");
+      expect(await console_.exit).toBe(0);
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it("end the session at a response deadline (N1)", async () => {
+    const at = await unit({ silent: ["/vd/parameters/139:0:0"] });
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    console_.type("channel fader get --channel 1\r");
+    expect(await console_.exit).toBe(1);
+    expect(console_.stderr()).toContain("urx: response_timeout:");
+    expect(console_.editor().match(/urx> /g)).toHaveLength(1);
+  }, 20_000);
+});
+
+describe("a paste at the prompt (U8)", () => {
+  it("insert a one-line paste without running it, and refuse a multiline one whole, keeping the line", async () => {
+    const at = await unit();
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    console_.type("\x1b[200~channel fader get --channel 1\r\n\x1b[201~");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(at.requests).not.toContain(get("139:0:0"));
+    console_.type("\r");
+    await console_.prompts(2);
+    expect(at.requests).toContain(get("139:0:0"));
+    console_.type("channel on");
+    console_.type("\x1b[200~ get\nexit\x1b[201~");
+    await expect.poll(() => console_.editor()).toContain("urx: invalid_input: The paste holds a line break or a control character; nothing was inserted.\n");
+    console_.type(" get --channel 1 --json\r");
+    await console_.prompts(4);
+    expect(JSON.parse(console_.stdout().trim().split("\n").at(-1) as string).command).toBe("channel on get");
+    console_.type("exit\r");
+    expect(await console_.exit).toBe(0);
+  });
+});
+
+describe("the session's connection (U4, U6, U10, N1)", () => {
+  it("leave the session disconnected after a failed switch, refuse device commands, and connect again", async () => {
+    const at = await unit();
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    console_.type("device use --id <id-z>\r");
+    await expect.poll(() => console_.editor()).toContain("urx(disconnected)> ");
+    expect(console_.stderr()).toContain("urx: device_not_found:");
+    console_.type("channel fader get --channel 1 --json\r");
+    await console_.prompts(3);
+    expect(JSON.parse(console_.stdout()).error.code).toBe("not_connected");
+    console_.type("device current\r");
+    await console_.prompts(4);
+    expect(console_.stdout()).toContain("disconnected\n");
+    console_.type("device use --id <id-a>\r");
+    await console_.prompts(5);
+    expect(console_.editor()).toMatch(/urx> (\x1b\[\d+G)?$/);
+    expect(console_.stderr().match(/urx: Connected to URX44 <id-a>\.\n/g)).toHaveLength(2);
+    console_.type("device current --json\r");
+    await console_.prompts(6);
+    expect(JSON.parse(console_.stdout().trim().split("\n").at(-1) as string).data.device).toEqual({ id: "<id-a>", model: "URX44" });
+    console_.type("exit\r");
+    expect(await console_.exit).toBe(0);
+  });
+
+  it("end the session when the connection is lost", async () => {
+    const at = await unit();
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    await at.close();
+    peer = undefined;
+    console_.type("channel fader get --channel 1\r");
+    const code = await console_.exit;
+    // The request finds the connection lost, or already ended and refuses to send it: either way the session ends.
+    expect(code).toBe(3);
+    expect(console_.stderr()).toMatch(/urx: (connection_lost|not_connected): /);
+  }, 20_000);
+});

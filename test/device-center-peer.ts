@@ -50,6 +50,8 @@ export interface PeerUnit {
   readonly readSequences?: Readonly<Record<string, readonly (number | string | { readonly code: number })[]>>;
   /** Parameter write paths, such as `/vd/parameters/771:0:6`, whose replies are held until `Peer.answerHeld`. */
   readonly holdWrites?: readonly string[];
+  /** Holds the device record's answer (`/vd/device`) until `answerHeld`: an opening that waits on its identity check. */
+  readonly holdDevice?: boolean;
 }
 
 export interface PeerOptions {
@@ -230,7 +232,9 @@ function unitServer(unit: PeerUnit, requests: string[], held: (() => void)[], ..
           : unit.firmware === null
             ? [{ firm_name: "Boot", firm_version: "1.0" }]
             : [{ firm_name: "System", firm_version: unit.firmware ?? "1.5.0.1" }];
-      socket.write(line({ vdp: { method: "get", uri: vdp.uri, data: { firm_list: firmList } } }));
+      const answer = () => socket.write(line({ vdp: { method: "get", uri: vdp.uri, data: { firm_list: firmList } } }));
+      if (unit.holdDevice === true) held.push(answer);
+      else answer();
     }
   }, ...trackers);
 }

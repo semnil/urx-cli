@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { main, type Io } from "./main.js";
 import type { OutputStream } from "./output.js";
 
@@ -97,10 +97,15 @@ describe("one-shot invocation", () => {
     expect(run.stderr()).toBe("urx: standard output could not be written.\n");
   });
 
-  it("exit 1 for a command this build does not run, without stdout output", async () => {
+  it("refuse `urx console` without a terminal before loading the addon or connecting (U5)", async () => {
     const run = io();
-    expect(await main(["console"], run.value)).toBe(1);
+    const addon = vi.fn();
+    const terminal = { input: { on: vi.fn(), off: vi.fn(), resume: vi.fn(), pause: vi.fn() }, inputIsTerminal: false, editorOutput: process.stderr, errorIsTerminal: true };
+    const exit = await main(["console"], { ...run.value, device: { interrupts: { subscribe: () => () => {} }, now: () => 0, addon, terminal } });
+    expect(exit).toBe(2);
     expect(run.stdout()).toBe("");
-    expect(run.stderr()).toBe("urx: `urx console` is not available in this build.\n");
+    expect(run.stderr()).toBe("urx: invalid_input: `urx console` needs a terminal for its input and for standard error.\n");
+    expect(addon).not.toHaveBeenCalled();
+    expect(terminal.input.on).not.toHaveBeenCalled();
   });
 });
