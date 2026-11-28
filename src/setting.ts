@@ -27,10 +27,10 @@ import {
 } from "@urx/device-control/operations";
 import { sideOptional, type SettingBinding, type SettingCommandVerb, type SettingVerb } from "./cli/settings.js";
 import { CommandRun, type Outcome } from "./command-run.js";
-import { connect, disconnect, type VerifiedDevice } from "./connect.js";
+import { onConnection, type ConsoleCommand, type VerifiedDevice } from "./connect.js";
 import type { Diagnostics } from "./diagnostics.js";
 import { ABANDONED, type CommandInterruption } from "./interrupts.js";
-import { addonFailure, failure, laterFailure, operationFailure } from "./messages.js";
+import { failure, laterFailure, operationFailure } from "./messages.js";
 import type { AddonCheck } from "./native/addon.js";
 import { AddonTransport } from "./native/transport.js";
 import type { OutputFailure, OutputStream } from "./output.js";
@@ -216,30 +216,24 @@ const UNVERIFIED = "This condition depends on a write that has not been sent.";
 
 const isError = (value: unknown): value is ResultError => typeof value === "object" && value !== null && "code" in value && "message" in value;
 
-/** Runs one setting command and returns its exit code. */
-export async function runSetting(io: SettingIo, request: SettingRequest, json: boolean): Promise<number> {
-  const run = new CommandRun(io.diagnostics, io.interruption);
+/** Runs one setting command and returns its exit code: on its own connection, or the console's (`within`). */
+export async function runSetting(io: SettingIo, request: SettingRequest, json: boolean, within: ConsoleCommand = {}): Promise<number> {
+  const { held } = within;
+  const run = within.run ?? new CommandRun(io.diagnostics, io.interruption);
   const setting = new SettingCommand(request);
   // The arguments are read before anything else: a refusal sends nothing.
   if (setting.refusal !== null) run.stop(setting.refusal);
-  const check = run.first() === null ? io.addon() : null;
-  if (check !== null && !check.ok) run.stop(addonFailure(check.problem));
-  else if (check !== null && run.first() === null) {
-    const deviceId = request.arguments.get("device");
-    const connected = await connect(run, io.diagnostics, check.addon, typeof deviceId === "string" ? deviceId : undefined, io.listPort);
-    if (connected !== null) {
-      setting.device = connected.device;
-      if (run.first() === null) {
-        const { connection, notifications } = connected.opened;
-        const transport = new AddonTransport(connection, notifications);
-        await run.note("execution", "started");
-        const executing = run.mark();
-        await setting.execute(run, io, json, transport, null);
-        await run.ended("execution", executing);
-      }
-      await disconnect(run, connected);
-    }
-  }
+  const deviceId = request.arguments.get("device");
+  await onConnection(run, { ...io, ...(held === undefined ? {} : { held }) }, typeof deviceId === "string" ? deviceId : undefined, async (connected) => {
+    setting.device = connected.device;
+    if (run.first() !== null) return;
+    const { connection, notifications } = connected.opened;
+    const transport = new AddonTransport(connection, notifications);
+    await run.note("execution", "started");
+    const executing = run.mark();
+    await setting.execute(run, io, json, transport, null);
+    await run.ended("execution", executing);
+  });
   return run.finish(io.stdout, json, setting.command, (error) => setting.outcome(error), (error) => setting.exit(error));
 }
 
@@ -400,9 +394,9 @@ export class SettingCommand {
     const { binding, verb, target, knob, command, where } = this;
     const context = new OperationContext(transport, device.model);
     // A Ctrl+C reaches every operation on the connection, the lock guard's registration included (U5).
-    run.interruption.onInterrupt(() => {
-      context.cancel("interrupted");
-      transport.cancelAll("interrupted");
+    run.interruption.onInterrupt((cause) => {
+      context.cancel(cause);
+      transport.cancelAll(cause);
     });
     const stopped = (error: unknown) => this.#stopped(run, error);
     try {
@@ -494,8 +488,8 @@ export class SettingCommand {
     }
     const read = operation.progress as CompositeReadProgress | null;
     if (this.verb !== "set" && read !== null && typeof read === "object" && typeof read.failedComponent === "string") this.#failedComponent ??= read.failedComponent;
-    // The cancellation a Ctrl+C asked for is that Ctrl+C, already the stop, as a watch's failed output is.
-    const asked = (code: string) => (code === "interrupted" && run.interruption.interrupted) || code === this.#cancelled;
+    // The cancellation a Ctrl+C or the console's ended input asked for is already the stop, as a watch's failed output is.
+    const asked = (code: string) => code === run.interruption.stopped || code === this.#cancelled;
     if (!asked(operation.code)) run.stop(operationFailure(operation as OperationFailure));
     // A cause found after the first stop, such as a sent lock read's own failure after a
     // Ctrl+C, is reported beside it once (E3), even with the stop's own code.

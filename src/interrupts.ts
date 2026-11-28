@@ -34,14 +34,19 @@ export function processInterrupts(target: NodeJS.Process = process): Interrupts 
 
 export const ABANDONED: unique symbol = Symbol("abandoned");
 
+/** Why a command is asked to stop from outside it: Ctrl+C, or the console's input ending (I1, I4). */
+export type StopCause = "interrupted" | "input_closed" | "input_error";
+
 /**
  * Ctrl+C for one command, from the moment it is chosen until its result has
- * been written: an interruption in any part of it is the command's.
+ * been written: an interruption in any part of it is the command's. The
+ * console can also stop it when its input ends (I4).
  */
 export class CommandInterruption {
   #interrupted = false;
   #abandoned = false;
-  readonly #handlers: (() => void)[] = [];
+  #stopped: StopCause | null = null;
+  readonly #handlers: ((cause: StopCause) => void)[] = [];
   /**
    * The waits under way, each ended by the second interruption. A wait leaves
    * once its work settles, so what is kept grows with the waits at one time,
@@ -59,7 +64,7 @@ export class CommandInterruption {
         return;
       }
       this.#interrupted = true;
-      for (const handler of this.#handlers) handler();
+      this.stop("interrupted");
     });
   }
 
@@ -72,10 +77,22 @@ export class CommandInterruption {
     return this.#abandoned;
   }
 
-  /** Calls `handler` at the first interruption, or now if it has arrived already. */
-  onInterrupt(handler: () => void): void {
+  /** The cause the command was first asked to stop with, or null. */
+  get stopped(): StopCause | null {
+    return this.#stopped;
+  }
+
+  /** Asks the command to stop with `cause`: only the first ask reaches its handlers. */
+  stop(cause: StopCause): void {
+    if (this.#stopped !== null) return;
+    this.#stopped = cause;
+    for (const handler of this.#handlers) handler(cause);
+  }
+
+  /** Calls `handler` at the first ask to stop, or now if it has come already. */
+  onInterrupt(handler: (cause: StopCause) => void): void {
     this.#handlers.push(handler);
-    if (this.#interrupted) handler();
+    if (this.#stopped !== null) handler(this.#stopped);
   }
 
   /** `work`, or ABANDONED once a second interruption stops the wait for it. */

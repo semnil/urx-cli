@@ -7,8 +7,8 @@ import { firmwareStatus, isModel } from "@urx/device-control/catalog";
 import type { CommandRun } from "./command-run.js";
 import type { Diagnostics } from "./diagnostics.js";
 import { ABANDONED } from "./interrupts.js";
-import { lifecycleFailure } from "./messages.js";
-import type { NativeAddon } from "./native/addon.js";
+import { addonFailure, lifecycleFailure } from "./messages.js";
+import type { AddonCheck, NativeAddon } from "./native/addon.js";
 import { closeConnection, discoverDevices, openDevice, selectDevice, type DeviceConnection } from "./native/device.js";
 
 /** The device an operation's connection verified (O10). */
@@ -37,7 +37,7 @@ export async function connect(run: CommandRun, diagnostics: Diagnostics, addon: 
   const { interruption } = run;
   const control = new addon.Control();
   interruption.onInterrupt(() => control.cancel());
-  const cancelled = (record: { kind: string }) => record.kind === "cancelled" && interruption.interrupted;
+  const cancelled = (record: { kind: string }) => record.kind === "cancelled" && interruption.stopped !== null;
 
   await run.note("discovery", "started");
   if (run.first() !== null) return null;
@@ -94,3 +94,41 @@ export async function disconnect(run: CommandRun, connected: Connected): Promise
   await run.ended("teardown", since);
 }
 
+
+/** A command the console runs: on its connection, with a run the console reads after (U4, U5, N1). */
+export interface ConsoleCommand {
+  readonly held?: Connected;
+  readonly run?: CommandRun;
+}
+
+/** Where a device command gets its connection: one of its own, or the console's (D13, U4). */
+export interface ConnectionSource {
+  readonly diagnostics: Diagnostics;
+  readonly addon: () => AddonCheck;
+  readonly listPort?: number;
+  /** The console's connection, which the command uses and does not close. */
+  readonly held?: Connected;
+}
+
+/**
+ * Runs `use` on the command's connection: the console's held one, or one
+ * discovered and opened for the command — after the addon's identity check —
+ * and closed after `use` whatever happened. `use` is called whenever there is
+ * a connection, even once `run` has stopped, and starts no request then.
+ */
+export async function onConnection(run: CommandRun, source: ConnectionSource, deviceId: string | undefined, use: (connected: Connected) => Promise<void>): Promise<void> {
+  if (source.held !== undefined) {
+    await use(source.held);
+    return;
+  }
+  if (run.first() !== null) return;
+  const check = source.addon();
+  if (!check.ok) {
+    run.stop(addonFailure(check.problem));
+    return;
+  }
+  const connected = await connect(run, source.diagnostics, check.addon, deviceId, source.listPort);
+  if (connected === null) return;
+  await use(connected);
+  await disconnect(run, connected);
+}

@@ -37,9 +37,9 @@ export function renderDevices(devices: readonly DiscoveredDevice[]): string {
 }
 
 /** Runs `urx device list` and returns its exit code. */
-export async function runDeviceList(io: DeviceListIo, json: boolean): Promise<number> {
+export async function runDeviceList(io: DeviceListIo, json: boolean, within: { readonly run?: CommandRun } = {}): Promise<number> {
   const { interruption } = io;
-  const run = new CommandRun(io.diagnostics, interruption);
+  const run = within.run ?? new CommandRun(io.diagnostics, interruption);
   let devices: readonly DiscoveredDevice[] | null = null;
   // Nothing is loaded once the command has stopped, as after a Ctrl+C while it was being loaded.
   const check = run.first() === null ? io.addon() : null;
@@ -56,7 +56,7 @@ export async function runDeviceList(io: DeviceListIo, json: boolean): Promise<nu
         // A second Ctrl+C: the discovery is no longer waited for (I3).
       } else if (outcome.kind === "failure") {
         // A cancellation the interruption asked for is not another failure.
-        if (!(outcome.failure.kind === "cancelled" && interruption.interrupted)) run.stop(lifecycleFailure(outcome.failure));
+        if (!(outcome.failure.kind === "cancelled" && interruption.stopped !== null)) run.stop(lifecycleFailure(outcome.failure));
         if (outcome.cleanup.failure !== null) run.stop(lifecycleFailure(outcome.cleanup.failure));
       } else {
         devices = byId(outcome.value);

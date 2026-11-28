@@ -170,7 +170,7 @@ async function runLines(
 ): Promise<{ readonly failed: { readonly line: number; readonly error: ResultError } | null; readonly exit: number; readonly stdoutBroken: boolean }> {
   const { interruption, diagnostics } = io;
   const guardContext = new OperationContext(transport, (settings[0]?.setting.device as VerifiedDevice).model);
-  interruption.onInterrupt(() => guardContext.cancel("interrupted"));
+  interruption.onInterrupt((cause) => guardContext.cancel(cause));
   let opening: Promise<ConsoleLockGuard> | null = null;
   const effects = new PendingEffects();
   let succeeded = false;

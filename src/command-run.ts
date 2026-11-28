@@ -56,8 +56,8 @@ export class CommandRun {
   constructor(diagnostics: Diagnostics, interruption: CommandInterruption) {
     this.#diagnostics = diagnostics;
     this.#interruption = interruption;
-    interruption.onInterrupt(() => {
-      if (!this.#decided) this.#stops.stop(failure("interrupted"));
+    interruption.onInterrupt((cause) => {
+      if (!this.#decided) this.#stops.stop(failure(cause));
     });
   }
 

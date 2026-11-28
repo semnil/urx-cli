@@ -22,10 +22,10 @@ import {
 } from "@urx/device-control/catalog";
 import { operationFailureOf, type OperationFailure } from "@urx/device-control/operations";
 import { CommandRun } from "./command-run.js";
-import { connect, disconnect, type VerifiedDevice } from "./connect.js";
+import { onConnection, type ConsoleCommand, type VerifiedDevice } from "./connect.js";
 import type { Diagnostics } from "./diagnostics.js";
 import { ABANDONED, type CommandInterruption } from "./interrupts.js";
-import { addonFailure, laterFailure, operationFailure } from "./messages.js";
+import { laterFailure, operationFailure } from "./messages.js";
 import type { AddonCheck } from "./native/addon.js";
 import type { RoutedNotification } from "./native/notifications.js";
 import { AddonTransport } from "./native/transport.js";
@@ -153,10 +153,11 @@ function whereOf(target: Target): string {
 /** A receipt time in milliseconds since the epoch, as O5's UTC ISO 8601. */
 const isoOf = (receivedAtMs: string): string => new Date(Number(receivedAtMs)).toISOString();
 
-/** Runs one meter watch and returns its exit code. */
-export async function runMeter(io: MeterIo, request: MeterRequest, json: boolean): Promise<number> {
+/** Runs one meter watch and returns its exit code: on its own connection, or the console's (`within`). */
+export async function runMeter(io: MeterIo, request: MeterRequest, json: boolean, within: ConsoleCommand = {}): Promise<number> {
   const command = `meter ${request.kind} watch`;
-  const run = new CommandRun(io.diagnostics, io.interruption);
+  const { held } = within;
+  const run = within.run ?? new CommandRun(io.diagnostics, io.interruption);
   const { intervalMs, deadlineMs } = io.meterTiming ?? { intervalMs: METER_INTERVAL_MS, deadlineMs: METER_DEADLINE_MS };
   const unit = request.kind === "level" ? "dBFS" : "dB";
   const decode = (raw: string): Decoded | undefined => {
@@ -170,46 +171,42 @@ export async function runMeter(io: MeterIo, request: MeterRequest, json: boolean
   if ("code" in parsed) run.stop(parsed);
   const where = target === null ? command : whereOf(target);
 
-  let device: VerifiedDevice | null = null;
+  // Set inside the connection callback, which TypeScript cannot follow.
+  let device = null as VerifiedDevice | null;
   let sides: Side[] = [];
   let watching = false;
 
-  const check = run.first() === null ? io.addon() : null;
-  if (check !== null && !check.ok) run.stop(addonFailure(check.problem));
-  else if (check !== null && target !== null && run.first() === null) {
-    const deviceId = request.arguments.get("device");
-    const connected = await connect(run, io.diagnostics, check.addon, typeof deviceId === "string" ? deviceId : undefined, io.listPort);
-    if (connected !== null) {
+  const deviceId = request.arguments.get("device");
+  if (target !== null) {
+    await onConnection(run, { ...io, ...(held === undefined ? {} : { held }) }, typeof deviceId === "string" ? deviceId : undefined, async (connected) => {
       device = connected.device;
-      if (run.first() === null) {
-        const point = pointOf(device.model, target);
-        if (typeof point === "string") {
-          run.stop(point === "unsupported_operation" ? { code: point, message: `This ${device.model} has no ${where} meter.` } : refused(`${where} is no meter point.`));
-        } else {
-          const { connection, notifications } = connected.opened;
-          const transport = new AddonTransport(connection, notifications);
-          const operation = transport.createOperation();
-          await run.note("execution", "started");
-          const executing = run.mark();
-          sides = point.shape === "mono" ? [side(null, point.address)] : [side("left", point.left), side("right", point.right)];
-          const stopped = (error: unknown) => {
-            const failed = operationFailureOf(error);
-            if (failed === undefined) {
-              run.stop({ code: "internal_error", message: "An internal error occurred." });
-              return;
-            }
-            if (!(failed.code === "interrupted" && run.interruption.interrupted)) run.stop(operationFailure(failed as OperationFailure));
-            if (failed.later !== undefined) run.stop(laterFailure(failed.later));
-          };
-          await watch(run, io, json, command, { id: device.id, model: device.model }, target, where, unit, sides, decode, intervalMs, deadlineMs, transport, operation, stopped, () => {
-            watching = true;
-          });
-          operation.finish();
-          await run.ended("execution", executing);
-        }
+      if (run.first() !== null) return;
+      const point = pointOf(connected.device.model, target);
+      if (typeof point === "string") {
+        run.stop(point === "unsupported_operation" ? { code: point, message: `This ${connected.device.model} has no ${where} meter.` } : refused(`${where} is no meter point.`));
+        return;
       }
-      await disconnect(run, connected);
-    }
+      const { connection, notifications } = connected.opened;
+      const transport = new AddonTransport(connection, notifications);
+      const operation = transport.createOperation();
+      await run.note("execution", "started");
+      const executing = run.mark();
+      sides = point.shape === "mono" ? [side(null, point.address)] : [side("left", point.left), side("right", point.right)];
+      const stopped = (error: unknown) => {
+        const failed = operationFailureOf(error);
+        if (failed === undefined) {
+          run.stop({ code: "internal_error", message: "An internal error occurred." });
+          return;
+        }
+        if (failed.code !== run.interruption.stopped) run.stop(operationFailure(failed as OperationFailure));
+        if (failed.later !== undefined) run.stop(laterFailure(failed.later));
+      };
+      await watch(run, io, json, command, { id: connected.device.id, model: connected.device.model }, target, where, unit, sides, decode, intervalMs, deadlineMs, transport, operation, stopped, () => {
+        watching = true;
+      });
+      operation.finish();
+      await run.ended("execution", executing);
+    });
   }
 
   const deviceJson = device === null ? null : { id: device.id, model: device.model };
@@ -275,8 +272,8 @@ async function watch(
     clearTimeout(rowTimer);
     end();
   };
-  run.interruption.onInterrupt(() => {
-    operation.cancel("interrupted");
+  run.interruption.onInterrupt((cause) => {
+    operation.cancel(cause);
     stop(null);
   });
 
