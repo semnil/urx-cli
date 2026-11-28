@@ -435,6 +435,9 @@ export function settingValueHelp(setting: SettingId): { readonly value: string; 
   }
   if (rule?.kind !== "by-band") {
     if (!isSupported(rule)) throw new Error(`the value of ${setting} is not one this CLI reads`);
+    // A routing source of a setting some models only have (the recorder's, F16-R): its tokens on those models.
+    const models = (settingDefinitions[setting].rule as { readonly models?: readonly Model[] }).models;
+    if (rule.kind === "port-choice" && rule.writes !== undefined && models !== undefined) return { value: routingHelp(rule, models), placeholder: "<source>" };
     return ruleHelp(rule);
   }
   const bands = bandsOf(setting) ?? [];

@@ -478,3 +478,29 @@ describe("the routing source help against urx-device (F07-R-A, F08-M-A)", () => 
     }
   });
 });
+
+describe("the recorder source help against urx-device (F16-R-A)", () => {
+  it("names, for each model, exactly the sources urx-device writes to a track, on the models the recorder is on", async () => {
+    const { previewSetting } = await import("@urx/device-control/operations");
+    const { MODELS: models, settingDefinitions: definitions } = await import("@urx/device-control/catalog");
+    const rule = (definitions["recorder.source"].rule as unknown as { readonly value: Parameters<typeof routingHelp>[0] }).value;
+    const help = settingValueHelp("recorder.source").value;
+    expect(help).not.toContain("URX22");
+    const writes = help.slice(help.indexOf("A write takes only ") + "A write takes only ".length);
+    for (const model of models) {
+      for (const token of rule.known) {
+        const named = writes.split("; ").some((group) => {
+          const at = group.lastIndexOf(" on ");
+          return group.slice(0, at).split(/, | and /).includes(token) && group.slice(at + " on ".length).split(/, | and /).some((each) => each === "every model" || each === model);
+        });
+        let accepted = true;
+        try {
+          previewSetting(model, "recorder.source", { track: 1 }, token as never);
+        } catch {
+          accepted = false;
+        }
+        expect(named, `${token} on ${model}`).toBe(accepted);
+      }
+    }
+  });
+});
