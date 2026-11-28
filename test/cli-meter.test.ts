@@ -336,6 +336,8 @@ describe("a meter watch (F10-M-A, M6–M8, O15)", () => {
     expect(records(result.stdout).at(-1)).toMatchObject({ type: "result", error: { code: "interrupted" } });
     // The watch releases its own subscription before the connection closes, and reports that release's refusal.
     expect(result.stderr).toContain("urx: also: device_rejected: The device rejected the request while its response was awaited.\n");
+    // One failed release is reported once.
+    expect(result.stderr.split("\n").filter((line) => line.startsWith("urx: also: "))).toHaveLength(1);
   });
 
   it("start no subscription once a Ctrl+C or a failed standard error stopped the watch while its start was noted (U5)", async () => {
@@ -395,6 +397,39 @@ describe("a meter watch (F10-M-A, M6–M8, O15)", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("keep a watch whose reading arrived in time though JavaScript handles it after the deadline's timer (M8)", async () => {
+    const at = await unit();
+    const interrupt = interrupts();
+    const stdout = output();
+    const pending = urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--json"], at.listPort, { interrupts: interrupt, stdout, timing: { intervalMs: 5, deadlineMs: 1000 } });
+    await until(() => expect(registered(at, "/vd/meters/115:0")).toEqual(["regist"]));
+    at.notify("<id-a>", "/vd/meters/115:0", -100);
+    await until(() => expect(rows(stdout)).toBe(1));
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    // Received about 500 ms after the first, in time; JavaScript is busy until well past the 1-second deadline.
+    at.notify("<id-a>", "/vd/meters/115:0", -200);
+    // Blocked in a check-phase callback, so the deadline's timer is the first thing the next turn runs, before the
+    // reading the addon already holds reaches JavaScript.
+    await new Promise<void>((resolve) =>
+      setImmediate(() => {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 700);
+        resolve();
+      }),
+    );
+    await until(() => expect(rows(stdout)).toBe(2));
+    // Then silence: the next deadline is 1 second from that reading's receipt, not from when JavaScript took it.
+    const result = await pending;
+    const ended = Date.now();
+    const lines = records(result.stdout);
+    expect(lines.map((line) => line.data.reading?.value ?? null)).toEqual([-10, -20, null]);
+    expect(lines[2]?.error.code).toBe("meter_timeout");
+    const received = Date.parse(lines[1]?.data.reading.observed_at as string);
+    expect(ended - received).toBeGreaterThanOrEqual(1000);
+    expect(ended - received).toBeLessThan(1500);
+    expect(result.exit).toBe(1);
+    void interrupt;
   });
 
   it("report what a refused registration's own cleanup could not undo, once, beside the refusal (K10, E3)", async () => {

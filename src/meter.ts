@@ -188,7 +188,7 @@ export async function runMeter(io: MeterIo, request: MeterRequest, json: boolean
           const executing = run.mark();
           // A stop while the stage was noted, a Ctrl+C or a failed standard error, leaves `watch` to start no subscription.
           sides = point.shape === "mono" ? [side(null, point.address)] : [side("left", point.left), side("right", point.right)];
-          const stopped = (error: unknown) => {
+          const stopped = (error: unknown, registering = false) => {
             const failed = operationFailureOf(error);
             if (failed === undefined) {
               run.stop({ code: "internal_error", message: "An internal error occurred." });
@@ -196,8 +196,9 @@ export async function runMeter(io: MeterIo, request: MeterRequest, json: boolean
             }
             if (!(failed.code === "interrupted" && run.interruption.interrupted)) run.stop(operationFailure(failed as OperationFailure));
             if (failed.later !== undefined) run.stop(laterFailure(failed.later));
-            // What a failed registration's own cleanup could not undo is reported beside it once (K10, E3).
-            const cleanup = cleanupFailureOf(failed.progress);
+            // What a failed registration's own cleanup could not undo is reported beside it once (K10, E3); a release's
+            // own failure is that release's, which its progress repeats.
+            const cleanup = registering ? cleanupFailureOf(failed.progress) : undefined;
             if (cleanup !== undefined && (cleanup.code !== failed.later?.code || cleanup.phase !== failed.later?.phase)) run.stop(laterFailure(cleanup));
           };
           await watch(run, io, json, command, { id: device.id, model: device.model }, target, where, unit, sides, decode, intervalMs, deadlineMs, transport, operation, stopped, () => {
@@ -260,7 +261,7 @@ async function watch(
   deadlineMs: number,
   transport: AddonTransport,
   operation: ReturnType<AddonTransport["createOperation"]>,
-  stopped: (error: unknown) => void,
+  stopped: (error: unknown, registering?: boolean) => void,
   started: () => void,
 ): Promise<void> {
   let ending = false;
@@ -321,6 +322,19 @@ async function watch(
   };
 
   const gap = () => stop({ code: "meter_timeout", message: sides.some((each) => each.latest === null) ? "The meter's first readings did not arrive within 3 seconds." : "A meter side received nothing for 3 seconds." });
+  // A side's deadline is 3 seconds from its last receipt (or the registration's end), whenever JavaScript handled it.
+  // When its timer runs, readings the addon already received are handed over first: the verdict waits one turn of
+  // the event loop, after the notifications waiting in it, and a side that received one in time is rescheduled.
+  const arm = (each: Side) => {
+    clearTimeout(each.timer);
+    each.timer = setTimeout(() => setImmediate(due), Math.max(0, each.since + deadlineMs - Date.now()));
+  };
+  const due = () => {
+    if (ending) return;
+    const now = Date.now();
+    if (sides.some((each) => now - each.since >= deadlineMs)) gap();
+    else for (const each of sides) arm(each);
+  };
   const deliver = (routed: RoutedNotification) => {
     if (ending) return;
     const { notification } = routed;
@@ -331,7 +345,7 @@ async function watch(
     // A reading that arrives after a side's deadline passed is not adopted: that side's gap ended the watch, even
     // where its timer has not run yet (M8).
     const received = Number(routed.receivedAtMs);
-    if (sides.some((each) => each.since > 0 && received - each.since > deadlineMs)) {
+    if (sides.some((each) => each.since > 0 && received - each.since >= deadlineMs)) {
       gap();
       return;
     }
@@ -344,8 +358,7 @@ async function watch(
     at.latest = { reading, observedAt: isoOf(routed.receivedAtMs) };
     at.fresh = true;
     at.since = received;
-    clearTimeout(at.timer);
-    at.timer = setTimeout(gap, deadlineMs);
+    arm(at);
     emit();
   };
 
@@ -374,13 +387,13 @@ async function watch(
         for (const each of sides) {
           if (each.latest !== null) continue;
           each.since = registered;
-          each.timer = setTimeout(gap, deadlineMs);
+          arm(each);
         }
         await run.interruption.race(ended);
       }
     }
   } catch (error) {
-    stopped(error);
+    stopped(error, true);
   }
   stop(null);
   // On the way out: the row being written, then one every side has a new reading for; a lone new side is omitted.
