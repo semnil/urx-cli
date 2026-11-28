@@ -199,7 +199,7 @@ const sourceTokensOf = (setting: SettingBinding["setting"]): readonly string[] =
   Object.keys((settingDefinitions[setting].rule as { readonly sources?: Readonly<Record<string, unknown>> }).sources ?? {});
 
 /** How a person reads a target: `input 1`, `source aux`, `channel 5 left`, `channel 1 band low`, `send channel-1 to mix-1`, `bus fx-1`. */
-function targetText(target: Target): string {
+export function targetText(target: Target): string {
   if ("input" in target) return `input ${target.input}`;
   if ("destination" in target) return `send ${target.source} to ${target.destination}`;
   if ("parameter" in target) return `bus ${target.bus} ${target.effect} ${target.parameter}`;

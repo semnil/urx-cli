@@ -4,7 +4,9 @@
 // of every line's outcome at the end. The first failure stops the lines after
 // it. The file is read once: what runs is what was checked.
 
+import { dirname } from "node:path";
 import { ConsoleLockGuard, OperationContext } from "@urx/device-control/operations";
+import { ApplyCommand } from "./apply.js";
 import { parse } from "./cli/parse.js";
 import { settingCommandOf } from "./cli/settings.js";
 import { CommandRun } from "./command-run.js";
@@ -27,6 +29,9 @@ export interface RunRequest {
 
 type LineOutcome = "succeeded" | "failed" | "not_run";
 
+/** A command a file's line can hold: a setting's get or set, or a settings file's application. */
+type LineCommand = SettingCommand | ApplyCommand;
+
 /** Runs one command file and returns its exit code. */
 export async function runFile(io: SettingIo, request: RunRequest, json: boolean): Promise<number> {
   const dryRun = request.arguments.has("dry-run");
@@ -48,7 +53,7 @@ export async function runFile(io: SettingIo, request: RunRequest, json: boolean)
 
   const bytes = await interruption.race(readCommandFile(request.file));
   const text = bytes === ABANDONED ? null : bytes instanceof Uint8Array ? linesOf(bytes) : bytes;
-  const settings: { readonly line: number; readonly setting: SettingCommand }[] = [];
+  const settings: { readonly line: number; readonly setting: LineCommand }[] = [];
   if (bytes === ABANDONED) return EXIT.interrupted;
   if (text !== null && "code" in text) {
     fail({ code: text.code, message: text.message }, null);
@@ -64,11 +69,16 @@ export async function runFile(io: SettingIo, request: RunRequest, json: boolean)
         break;
       }
       const found = settingCommandOf(parsed.command.path);
-      if (found === undefined) {
+      const applies = parsed.command.path.join(" ") === "settings apply";
+      if (found === undefined && !applies) {
         fail({ code: "invalid_input", message: `Line ${line}: \`${parsed.command.path.join(" ")}\` does not run in a command file.` }, line);
         break;
       }
-      const setting = new SettingCommand({ binding: found.binding, verb: found.verb, arguments: parsed.arguments }, dryRun);
+      // A settings file is read when its line runs (F18-U-B), a relative path from the command file's folder (T2).
+      const setting =
+        found === undefined
+          ? new ApplyCommand(parsed.positional as string, dryRun, dirname(request.file))
+          : new SettingCommand({ binding: found.binding, verb: found.verb, arguments: parsed.arguments }, dryRun);
       if (setting.refusal !== null) {
         fail({ code: setting.refusal.code, message: `Line ${line}: ${setting.refusal.message}` }, line);
         break;
@@ -91,7 +101,8 @@ export async function runFile(io: SettingIo, request: RunRequest, json: boolean)
         // The model's checks of every line, still before anything is sent (B2).
         for (const { line, setting } of settings) {
           setting.device = connected.device;
-          const refused = setting.check(connected.device.model);
+          // A settings file's values are checked when its line runs, against the file read then (F18-U-B).
+          const refused = setting instanceof ApplyCommand ? null : setting.check(connected.device.model);
           if (refused !== null) {
             fail({ code: refused.code, message: `Line ${line}: ${refused.message}` }, line);
             break;
@@ -153,7 +164,7 @@ async function runLines(
   json: boolean,
   run: CommandRun,
   transport: AddonTransport,
-  settings: readonly { readonly line: number; readonly setting: SettingCommand }[],
+  settings: readonly { readonly line: number; readonly setting: LineCommand }[],
   outcomes: Map<number, LineOutcome>,
   dryRun: boolean,
 ): Promise<{ readonly failed: { readonly line: number; readonly error: ResultError } | null; readonly exit: number; readonly stdoutBroken: boolean }> {
@@ -170,16 +181,26 @@ async function runLines(
     // An interruption between lines stops the run: no later line starts.
     if (interruption.interrupted || run.first() !== null) break;
     const lineRun = new CommandRun(diagnostics, interruption);
-    const shared: SharedRun = {
-      guard: () => (opening ??= ConsoleLockGuard.open(guardContext)),
-      // A dry run's write is planned after the earlier lines' unsent writes, whose effects stay unverified (O13, W4).
-      ...(dryRun && setting.writes ? { affected: effects.affecting(setting.step) } : {}),
-    };
+    const guard = () => (opening ??= ConsoleLockGuard.open(guardContext));
     await lineRun.note("execution", "started");
     const executing = lineRun.mark();
-    await setting.execute(lineRun, io, json, transport, shared);
+    if (setting instanceof ApplyCommand) {
+      // The file is read, checked and planned as its line runs; a failure is this line's (F18-U-B).
+      await setting.capture(lineRun);
+      setting.plan(lineRun, (setting.device as VerifiedDevice).model);
+      await setting.execute(lineRun, transport, { guard });
+      // A dry run's later lines are planned after every write this one planned and did not send (O13, W4).
+      if (dryRun) for (const step of setting.planned) effects.add(step);
+    } else {
+      const shared: SharedRun = {
+        guard,
+        // A dry run's write is planned after the earlier lines' unsent writes, whose effects stay unverified (O13, W4).
+        ...(dryRun && setting.writes ? { affected: effects.affecting(setting.step) } : {}),
+      };
+      await setting.execute(lineRun, io, json, transport, shared);
+      if (dryRun && setting.writes) effects.add(setting.step);
+    }
     await lineRun.ended("execution", executing);
-    if (dryRun && setting.writes) effects.add(setting.step);
     const lineExit = await lineRun.finish(
       io.stdout,
       json,
@@ -191,6 +212,8 @@ async function runLines(
       },
       (error) => (succeeded && error.code !== "interrupted" ? EXIT.partial : setting.exit(error)),
     );
+    // An applied settings file's plan and outcomes are not kept once its result is written (F18-U-B).
+    if (setting instanceof ApplyCommand) setting.release();
     const own = lineRun.first();
     if (lineRun.outputFailure !== null) stdoutBroken = true;
     if (own === null && lineExit === EXIT.success && !stdoutBroken) {

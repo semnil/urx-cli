@@ -1,0 +1,380 @@
+// `urx settings apply <file>` through the built CLI, the addon and the
+// production Rust transport, against a controlled local peer whose state is
+// the file's (K30): the file read and checked before any device is involved
+// (F18-F-A, F18-L-A), the plan for the connected model (F18-M-A, K36), the
+// Console Lock guard and the sample-rate check before the first write (L3,
+// L5, F20-L-A), the writes in order with their outcomes and the omissions
+// (O11, F18-R-A), a dry run (O13), the exit codes (E1), the result in
+// bounded writes (F18-Z-A), and a command file's apply line (F18-U-B, T2).
+// Needs `pnpm build` and `pnpm build:native`.
+
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { parseUrxf, type Model } from "@urx/device-control/catalog";
+import { planCurrent } from "@urx/device-control/operations";
+import { afterEach, describe, expect, it } from "vitest";
+import { startPeer, type Peer, type PeerUnit } from "./device-center-peer.js";
+import { chunkBytes, currentOf, deviceValuesOf, fileBytes, settingsFile } from "./urxf-fixture.js";
+
+const dist = new URL("../dist/", import.meta.url);
+
+let peer: Peer | undefined;
+let folder: string | undefined;
+afterEach(async () => {
+  await peer?.close();
+  peer = undefined;
+  if (folder !== undefined) rmSync(folder, { recursive: true, force: true });
+  folder = undefined;
+});
+
+function interrupts() {
+  const handlers = new Set<(count: number) => void>();
+  let count = 0;
+  return {
+    value: { subscribe: (handler: (count: number) => void) => (handlers.add(handler), () => handlers.delete(handler)) },
+    send: () => {
+      count += 1;
+      for (const handler of [...handlers]) handler(count);
+    },
+  };
+}
+
+/** Writes `bytes` to a file of its own under the test's folder and returns its path. */
+function file(bytes: Uint8Array | string, name = `settings-${Math.random().toString(36).slice(2)}.urxf`): string {
+  folder ??= mkdtempSync(join(tmpdir(), "urx-apply-"));
+  const path = join(folder, name);
+  writeFileSync(path, bytes);
+  return path;
+}
+
+async function urx(args: string[], listPort: number, options: { readonly interrupts?: ReturnType<typeof interrupts> } = {}) {
+  const { main } = (await import(new URL("main.js", dist).href)) as typeof import("../src/main.js");
+  const { BUILD_INFO } = (await import(new URL("build-info.js", dist).href)) as typeof import("../src/build-info.js");
+  const chunks = { stdout: [] as string[], stderr: [] as string[] };
+  const stream = (name: "stdout" | "stderr") => ({ write: (chunk: string, done: (error?: Error | null) => void) => (chunks[name].push(chunk), done(null), true) });
+  const exit = await main(args, {
+    stdout: stream("stdout"),
+    stderr: stream("stderr"),
+    build: BUILD_INFO,
+    runtime: { version: process.versions.node, platform: process.platform, arch: process.arch },
+    device: { interrupts: options.interrupts?.value ?? { subscribe: () => () => {} }, now: () => performance.now(), listPort },
+  });
+  return { exit, stdout: chunks.stdout.join(""), stderr: chunks.stderr.join(""), writes: chunks.stdout };
+}
+
+const CONNECT = ["list get /vddp_srv/devices", "<id-a> get /vd/synchronize", "<id-a> get /vd/synchronize", "<id-a> get /vd/device"];
+const LOCK = "/vd/parameters/895:0:0";
+const RATE = "/vd/parameters/766:0:0";
+/** No firmware is validated yet (D15): every connection warns once. */
+const FIRMWARE = "urx: Firmware compatibility has not been verified.\n";
+const records = (text: string) => text.split("\n").filter((line) => line !== "").map((line) => JSON.parse(line) as Record<string, any>);
+const writesOf = (requests: readonly string[]) => requests.filter((request) => request.endsWith("?operation=value"));
+
+/** A unit of `model` whose state is the file's, with the Console Lock off. */
+async function unit(model: Model, values: Record<string, number | string>, settings: Partial<PeerUnit> = {}) {
+  peer = await startPeer([{ id: "<id-a>", model, firmware: "1.5.0.1", ...settings, parameters: { ...values, "895:0:0": 0, ...settings.parameters } }]);
+  return peer;
+}
+
+describe("a settings file applied to the connected device (F18-M-A, K36, O11)", () => {
+  it("send every planned write in order under the Console Lock guard, after the rate check, and list the omissions", async () => {
+    const params = currentOf("URX44");
+    const bytes = fileBytes(chunkBytes("CURRENT", params));
+    const plan = planCurrent(parseUrxf(bytes), "URX44");
+    const at = await unit("URX44", deviceValuesOf(params));
+    const run = await urx(["settings", "apply", file(bytes), "--json"], at.listPort);
+    expect(run.stderr).toBe(FIRMWARE);
+    expect(run.exit).toBe(0);
+    const [result] = records(run.stdout);
+    expect(result?.type).toBe("result");
+    expect(result?.command).toBe("settings apply");
+    expect(result?.error).toBeNull();
+    expect(result?.data.mode).toBe("execute");
+    expect(result?.data.device).toEqual({ id: "<id-a>", model: "URX44" });
+    const steps = result?.data.steps as Record<string, any>[];
+    expect(steps.map((step) => [step.setting, step.target, step.component])).toEqual(plan.steps.map((step) => [step.setting, step.target, step.component]));
+    expect(steps.every((step) => step.outcome === "accepted" && step.error === null)).toBe(true);
+    expect(result?.data.omissions).toEqual(plan.omissions.map(({ setting, target, component, reason }) => ({ setting, target, component, reason })));
+    expect(result?.data).not.toHaveProperty("unverified");
+    // The guard's registration and lock read, the rate's registration and read, then the first write.
+    const first = at.requests.findIndex((request) => request.endsWith("?operation=value"));
+    expect(at.requests.slice(0, first)).toEqual(
+      expect.arrayContaining([...CONNECT, `<id-a> post ${LOCK}?operation=regist`, `<id-a> get ${LOCK}`, `<id-a> post ${RATE}?operation=regist`, `<id-a> get ${RATE}`]),
+    );
+    expect(at.requests.indexOf(`<id-a> get ${LOCK}`)).toBeLessThan(at.requests.indexOf(`<id-a> get ${RATE}`));
+    // No clock write (L3), and one write a step.
+    expect(writesOf(at.requests).filter((request) => request.includes("/766:"))).toEqual([]);
+    expect(at.requests.slice(-2)).toEqual([`<id-a> post ${RATE}?operation=unregist`, `<id-a> post ${LOCK}?operation=unregist`]);
+  }, 60_000);
+
+  it("refuse a file whose sample rate is not the device's before any write (L3)", async () => {
+    const params = currentOf("URX44");
+    const at = await unit("URX44", { ...deviceValuesOf(params), "766:0:0": 96000 });
+    const run = await urx(["settings", "apply", file(fileBytes(chunkBytes("CURRENT", params))), "--json"], at.listPort);
+    expect(run.exit).toBe(1);
+    const [result] = records(run.stdout);
+    expect(result?.error?.code).toBe("precondition_failed");
+    expect((result?.data.steps as { outcome: string }[]).every((step) => step.outcome === "not_sent")).toBe(true);
+    expect(result?.data.omissions).not.toBeNull();
+    expect(writesOf(at.requests)).toEqual([]);
+  }, 30_000);
+
+  it("refuse a file that does not fit the connected model before any request of the application (F18-M-A)", async () => {
+    // A rate no model takes leaves the plan unbuilt.
+    const params = currentOf("URX44", { "766:0": 12345 });
+    const at = await unit("URX44", deviceValuesOf(params));
+    const run = await urx(["settings", "apply", file(fileBytes(chunkBytes("CURRENT", params))), "--json"], at.listPort);
+    expect(run.exit).toBe(2);
+    const [result] = records(run.stdout);
+    expect(result?.error?.code).toBe("invalid_input");
+    expect(result?.data.steps).toEqual([]);
+    expect(result?.data.omissions).toBeNull();
+    expect(at.requests).toEqual(CONNECT);
+  }, 30_000);
+});
+
+describe("the file read once and checked before any device is involved (F18-F-A, F18-L-A)", () => {
+  it("refuse a missing file, a malformed one and one over 8 MiB without discovery", async () => {
+    const at = await unit("URX44", {});
+    const scene = chunkBytes("SCENE", new Map([[1, [1]]]));
+    // A SCENE chunk whose declared length runs past the file: the whole file is refused, not only the scene.
+    const broken = fileBytes(chunkBytes("CURRENT", currentOf("URX44")), scene.slice(0, scene.length - 8));
+    const cases: [string, string, number][] = [
+      [join(tmpdir(), "urx-apply-missing", "none.urxf"), "file_error", 2],
+      [file(broken), "invalid_input", 2],
+      [file(new Uint8Array(8 * 1024 * 1024 + 1)), "invalid_input", 2],
+      [file("not a settings file"), "invalid_input", 2],
+    ];
+    for (const [path, code, exit] of cases) {
+      const run = await urx(["settings", "apply", path, "--json"], at.listPort);
+      expect(run.exit, path).toBe(exit);
+      const [result] = records(run.stdout);
+      expect(result?.error?.code, path).toBe(code);
+      expect(result?.data, path).toMatchObject({ device: null, steps: [], omissions: null });
+    }
+    expect(at.requests).toEqual([]);
+  }, 30_000);
+
+  it("take a file of exactly 8 MiB, its padding counted (F18-L-A)", async () => {
+    const params = currentOf("URX22");
+    const current = chunkBytes("CURRENT", params);
+    const base = fileBytes(current, chunkBytes("SCENE", new Map([[1, [1]]]))).length;
+    const remainder = new Uint8Array(8 * 1024 * 1024 - base);
+    const bytes = fileBytes(current, chunkBytes("SCENE", new Map([[1, [1]]]), remainder));
+    expect(bytes.length).toBe(8 * 1024 * 1024);
+    const at = await unit("URX22", deviceValuesOf(params));
+    const run = await urx(["settings", "apply", file(bytes), "--json", "--dry-run"], at.listPort);
+    expect(run.stderr).toBe(FIRMWARE);
+    expect(run.exit).toBe(0);
+  }, 60_000);
+});
+
+describe("a dry run (O13, W3)", () => {
+  it("make the guard's and the rate's reads, send no write, and show every planned write not sent", async () => {
+    const params = currentOf("URX22");
+    const bytes = fileBytes(chunkBytes("CURRENT", params));
+    const plan = planCurrent(parseUrxf(bytes), "URX22");
+    const at = await unit("URX22", deviceValuesOf(params));
+    const run = await urx(["settings", "apply", file(bytes), "--json", "--dry-run"], at.listPort);
+    expect(run.exit).toBe(0);
+    const [result] = records(run.stdout);
+    expect(result?.data.mode).toBe("dry_run");
+    const steps = result?.data.steps as Record<string, any>[];
+    expect(steps).toHaveLength(plan.steps.length);
+    expect(steps.every((step) => step.outcome === "not_sent" && step.error === null)).toBe(true);
+    expect(Array.isArray(result?.data.unverified)).toBe(true);
+    expect(writesOf(at.requests)).toEqual([]);
+    expect(at.requests).toContain(`<id-a> get ${RATE}`);
+  }, 60_000);
+
+  it("say for a person what would be sent and that the file does not record its model", async () => {
+    const params = currentOf("URX22");
+    const at = await unit("URX22", deviceValuesOf(params));
+    const run = await urx(["settings", "apply", file(fileBytes(chunkBytes("CURRENT", params))), "--dry-run"], at.listPort);
+    expect(run.exit).toBe(0);
+    const lines = run.stdout.split("\n");
+    expect(lines[0]).toMatch(/^settings apply: \d+ writes planned from the file's CURRENT values, read for the connected URX22; the file does not record which model saved it$/);
+    expect(lines.some((line) => /^channel fader \(channel 1\): would send (-?[0-9.]+|-inf) dB$/.test(line))).toBe(true);
+    // A value whose conversion waits on the FX bus's unsent type write (O13).
+    expect(lines.some((line) => /^bus fx parameter \(bus fx-1 rev-x-hall reverb-time\): would send .+; the value to send depends on a write not sent$/.test(line))).toBe(true);
+    expect(lines.some((line) => /^bus fx parameter \(bus fx-1 rev-x-hall reverb-time\): unverified \(revx_room_size, step \d+\): /.test(line))).toBe(true);
+    expect(lines.some((line) => /: not applied \((excluded_by_scope|not_writable|inactive_bank|device_controlled)\)$/.test(line))).toBe(true);
+    expect(lines.at(-2)).toMatch(/^settings apply: \d+ writes, \d+ not applied; nothing was sent \(dry run\)$/);
+  }, 60_000);
+});
+
+describe("a failure partway (O11, E1)", () => {
+  it("keep the accepted writes, stop at the rejected one and exit 6; a first write rejected exits 4", async () => {
+    const params = currentOf("URX44");
+    const bytes = fileBytes(chunkBytes("CURRENT", params));
+    const plan = planCurrent(parseUrxf(bytes), "URX44");
+    const probe = await unit("URX44", deviceValuesOf(params));
+    await urx(["settings", "apply", file(bytes), "--json"], probe.listPort);
+    const sent = writesOf(probe.requests).map((request) => request.slice("<id-a> post ".length).split("?")[0] as string);
+    await probe.close();
+    peer = undefined;
+    for (const [index, exit] of [
+      [0, 4],
+      [3, 6],
+    ] as const) {
+      const at = await unit("URX44", deviceValuesOf(params), { writeResponses: { [sent[index] as string]: 400 } });
+      const run = await urx(["settings", "apply", file(bytes), "--json"], at.listPort);
+      expect(run.exit, `${index}`).toBe(exit);
+      const [result] = records(run.stdout);
+      expect(result?.error?.code).toBe("device_rejected");
+      const outcomes = (result?.data.steps as { outcome: string }[]).map((step) => step.outcome);
+      expect(outcomes.slice(0, index + 1)).toEqual([...Array(index).fill("accepted"), "rejected"]);
+      expect(outcomes.slice(index + 1).every((outcome) => outcome === "not_sent")).toBe(true);
+      expect(outcomes).toHaveLength(plan.steps.length);
+      expect(writesOf(at.requests)).toHaveLength(index + 1);
+      await at.close();
+      peer = undefined;
+    }
+  }, 120_000);
+
+  it("stop the writes not yet sent at a rate notification other than the file's, and keep the accepted ones (L5)", async () => {
+    const params = currentOf("URX44");
+    const bytes = fileBytes(chunkBytes("CURRENT", params));
+    const probe = await unit("URX44", deviceValuesOf(params));
+    await urx(["settings", "apply", file(bytes), "--json"], probe.listPort);
+    const sent = writesOf(probe.requests).map((request) => request.slice("<id-a> post ".length).split("?")[0] as string);
+    await probe.close();
+    peer = undefined;
+    const at = await unit("URX44", deviceValuesOf(params), { holdWrites: [sent[2] as string] });
+    const running = urx(["settings", "apply", file(bytes), "--json"], at.listPort);
+    await expect.poll(() => writesOf(at.requests).length, { timeout: 10_000 }).toBe(3);
+    at.notify("<id-a>", RATE, 96000);
+    // A later return to the file's rate does not resume them.
+    at.notify("<id-a>", RATE, 48000);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    at.answerHeld();
+    const run = await running;
+    expect(run.exit).toBe(6);
+    const [result] = records(run.stdout);
+    expect(result?.error?.code).toBe("precondition_failed");
+    const outcomes = (result?.data.steps as { outcome: string }[]).map((step) => step.outcome);
+    expect(outcomes.slice(0, 2)).toEqual(["accepted", "accepted"]);
+    expect(outcomes.slice(3).every((outcome) => outcome === "not_sent")).toBe(true);
+    expect(writesOf(at.requests)).toHaveLength(3);
+  }, 120_000);
+
+  it("refuse every write while the Console Lock is on (F20-L-A)", async () => {
+    const params = currentOf("URX44");
+    const at = await unit("URX44", deviceValuesOf(params), { parameters: { "895:0:0": 1 } });
+    const run = await urx(["settings", "apply", file(fileBytes(chunkBytes("CURRENT", params))), "--json"], at.listPort);
+    expect(run.exit).toBe(1);
+    const [result] = records(run.stdout);
+    expect(result?.error?.code).toBe("precondition_failed");
+    expect(writesOf(at.requests)).toEqual([]);
+  }, 30_000);
+
+  it("stop at a Ctrl+C, keep what was accepted and exit 130", async () => {
+    const params = currentOf("URX44");
+    const bytes = fileBytes(chunkBytes("CURRENT", params));
+    const probe = await unit("URX44", deviceValuesOf(params));
+    await urx(["settings", "apply", file(bytes), "--json"], probe.listPort);
+    const sent = writesOf(probe.requests).map((request) => request.slice("<id-a> post ".length).split("?")[0] as string);
+    await probe.close();
+    peer = undefined;
+    const at = await unit("URX44", deviceValuesOf(params), { holdWrites: [sent[2] as string] });
+    const signals = interrupts();
+    const running = urx(["settings", "apply", file(bytes), "--json"], at.listPort, { interrupts: signals });
+    await expect.poll(() => writesOf(at.requests).length, { timeout: 10_000 }).toBe(3);
+    signals.send();
+    const run = await running;
+    expect(run.exit).toBe(130);
+    const [result] = records(run.stdout);
+    expect(result?.error?.code).toBe("interrupted");
+    const outcomes = (result?.data.steps as { outcome: string }[]).map((step) => step.outcome);
+    expect(outcomes.slice(0, 2)).toEqual(["accepted", "accepted"]);
+    expect(outcomes.slice(3).every((outcome) => outcome === "not_sent")).toBe(true);
+  }, 120_000);
+});
+
+describe("the result in bounded writes (F18-Z-A)", () => {
+  it("write a result larger than 64 KiB in writes of at most 64 KiB that join to one JSON line", async () => {
+    const params = currentOf("URX44V");
+    const at = await unit("URX44V", deviceValuesOf(params));
+    const run = await urx(["settings", "apply", file(fileBytes(chunkBytes("CURRENT", params))), "--json", "--dry-run"], at.listPort);
+    expect(run.exit).toBe(0);
+    expect(Buffer.byteLength(run.stdout)).toBeGreaterThan(64 * 1024);
+    expect(run.writes.length).toBeGreaterThan(1);
+    expect(Math.max(...run.writes.map((chunk) => Buffer.byteLength(chunk)))).toBeLessThanOrEqual(64 * 1024);
+    expect(run.stdout.endsWith("\n")).toBe(true);
+    expect(records(run.stdout)).toHaveLength(1);
+  }, 60_000);
+});
+
+describe("an apply line in a command file (F18-U-B, T2)", () => {
+  it("read the file when its line runs, a relative path from the command file's folder", async () => {
+    const params = currentOf("URX22");
+    const at = await unit("URX22", { ...deviceValuesOf(params), "139:0:0": -600 });
+    file(fileBytes(chunkBytes("CURRENT", params)), "setup.urxf");
+    const commands = file("channel fader get --channel 1\nsettings apply setup.urxf\nchannel fader get --channel 1\n", "commands.urx");
+    const run = await urx(["run", commands, "--json"], at.listPort);
+    expect(run.stderr).toBe(FIRMWARE);
+    expect(run.exit).toBe(0);
+    const lines = records(run.stdout);
+    expect(lines.map((line) => [line.type, line.command, line.data.line ?? null])).toEqual([
+      ["result", "channel fader get", 1],
+      ["result", "settings apply", 2],
+      ["result", "channel fader get", 3],
+      ["summary", "run", null],
+    ]);
+    expect((lines[1]?.data.steps as { outcome: string }[]).every((step) => step.outcome === "accepted")).toBe(true);
+    // One guard for the run's writes.
+    expect(at.requests.filter((request) => request === `<id-a> post ${LOCK}?operation=regist`)).toHaveLength(1);
+  }, 60_000);
+
+  it("in a dry run, leave a later line's condition the file's unsent writes can change unverified (O13, W4)", async () => {
+    const params = currentOf("URX22");
+    // The unit's FX 1 is the file's REV-X Hall, so the later line's live type check alone would pass.
+    const at = await unit("URX22", deviceValuesOf(params));
+    file(fileBytes(chunkBytes("CURRENT", params)), "setup.urxf");
+    const commands = file("settings apply setup.urxf\nbus fx parameter set --bus fx-1 --effect rev-x-hall --parameter diffusion --value 5\n", "commands.urx");
+    const run = await urx(["run", commands, "--json", "--dry-run"], at.listPort);
+    expect(run.exit).toBe(0);
+    const lines = records(run.stdout);
+    expect(lines[1]?.command).toBe("bus fx parameter set");
+    // The file's FX 1 type write, planned and not sent, can change the type the later write needs.
+    expect((lines[1]?.data.unverified as { code: string }[]).map((entry) => entry.code)).toContain("fx_type_matches");
+    expect(writesOf(at.requests)).toEqual([]);
+  }, 60_000);
+
+  it("fail the line of a missing file, keep the earlier result and leave the later lines unrun", async () => {
+    const at = await unit("URX22", { "139:0:0": -600 });
+    const commands = file("channel fader get --channel 1\nsettings apply missing.urxf\nchannel fader get --channel 1\n", "commands.urx");
+    const run = await urx(["run", commands, "--json"], at.listPort);
+    expect(run.exit).toBe(6);
+    const lines = records(run.stdout);
+    expect(lines.map((line) => [line.command, line.error?.code ?? null])).toEqual([
+      ["channel fader get", null],
+      ["settings apply", "file_error"],
+      ["run", "file_error"],
+    ]);
+    expect(lines[1]?.data).toMatchObject({ steps: [], omissions: null, line: 2 });
+    expect(lines[2]?.data.commands).toEqual([
+      { line: 1, outcome: "succeeded" },
+      { line: 2, outcome: "failed" },
+      { line: 3, outcome: "not_run" },
+    ]);
+  }, 30_000);
+
+  it("refuse --dry-run on the line itself: a command file's dry run is the whole file's", async () => {
+    const at = await unit("URX22", {});
+    const commands = file("settings apply setup.urxf --dry-run\n", "commands.urx");
+    const run = await urx(["run", commands, "--json"], at.listPort);
+    expect(run.exit).toBe(2);
+    expect(at.requests).toEqual([]);
+  }, 30_000);
+});
+
+describe("settings files across models (F18-M-A)", () => {
+  it("plan each model's own file for that model", () => {
+    for (const model of ["URX22", "URX44", "URX44V"] as const) {
+      const plan = planCurrent(parseUrxf(settingsFile(model)), model);
+      expect(plan.steps.length, model).toBeGreaterThan(0);
+    }
+  });
+});
