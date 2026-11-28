@@ -382,6 +382,27 @@ describe("the physical inputs and source gain (F02-B, F03-G)", () => {
     expect(at.requests.slice(before)).toEqual([]);
   });
 
+  it("refuse a jack or channel number that is not exactly a safe integer before looking for a device, and keep a leading zero's number", async () => {
+    const at = await unit({ parameters: { "1:0:0": 0 } });
+    for (const number of ["9007199254740993", "9".repeat(309)]) {
+      for (const [args, message] of [
+        [["input", "gain", "set", "--input", number, "--value", "3"], "--input takes an input jack number."],
+        [["input", "gain", "set", "--input", number, "--value", "3", "--dry-run"], "--input takes an input jack number."],
+        [["channel", "fader", "set", "--channel", number, "--value", "3"], "--channel takes a channel number."],
+        [["channel", "eq", "band", "gain", "set", "--channel", number, "--band", "low", "--value", "3"], "--channel takes a channel number."],
+      ] as const) {
+        const result = JSON.parse((await urx([...args, "--json"], at.listPort)).stdout);
+        expect(result.error, `${args.join(" ")}`).toEqual({ code: "invalid_input", message });
+        expect(result.data, `${args.join(" ")}`).toMatchObject({ target: null, requested: { value: 3, state: "finite", unit: "dB" }, outcome: "not_sent" });
+      }
+      const read = JSON.parse((await urx(["input", "gain", "get", "--input", number, "--json"], at.listPort)).stdout);
+      expect(read).toMatchObject({ data: { target: null, reading: null }, error: { code: "invalid_input" } });
+    }
+    expect(at.requests).toEqual([]);
+    const padded = await urx(["input", "gain", "get", "--input", "0001", "--json"], at.listPort);
+    expect(JSON.parse(padded.stdout).data.target).toEqual({ input: 1 });
+  });
+
   it("refuse a gain outside -8 to 70 dB, sending no write (F02-B)", async () => {
     const at = await unit();
     for (const text of ["70.5", "-8.5", "x"]) {

@@ -53,8 +53,16 @@ type Target =
   | { readonly source: string }
   | { readonly channel: number; readonly side?: "left" | "right"; readonly band?: string };
 
-/** A channel or jack number: ASCII digits, leading zeros allowed (C6, C12); the model's list decides the rest. */
-const NUMBER = /^[0-9]+$/;
+/**
+ * A channel or jack number: ASCII digits, leading zeros allowed (C6, C12),
+ * that is exactly a safe integer, so the target a result shows is the number
+ * given; the model's list decides the rest. Undefined for any other text.
+ */
+function numberOf(text: string | true | undefined): number | undefined {
+  if (typeof text !== "string" || !/^[0-9]+$/.test(text)) return undefined;
+  const number = Number(text);
+  return Number.isSafeInteger(number) ? number : undefined;
+}
 
 /** `a, b or c`. */
 const alternatives = (words: readonly string[]): string => (words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} or ${words[words.length - 1]}`);
@@ -63,9 +71,9 @@ const alternatives = (words: readonly string[]): string => (words.length < 2 ? w
 function targetOf(request: SettingRequest): Target | ResultError {
   const { binding } = request;
   if (binding.target === "input") {
-    const input = request.arguments.get("input");
-    if (typeof input !== "string" || !NUMBER.test(input)) return { code: "invalid_input", message: "--input takes an input jack number." };
-    return { input: Number(input) };
+    const input = numberOf(request.arguments.get("input"));
+    if (input === undefined) return { code: "invalid_input", message: "--input takes an input jack number." };
+    return { input };
   }
   if (binding.target === "source") {
     // A closed list of tokens (F03-G): one no model has is refused here; one the model lacks, by urx-device.
@@ -74,19 +82,19 @@ function targetOf(request: SettingRequest): Target | ResultError {
     if (typeof source !== "string" || !tokens.includes(source)) return { code: "invalid_input", message: `--source takes ${alternatives(tokens)}.` };
     return { source };
   }
-  const channel = request.arguments.get("channel");
-  if (typeof channel !== "string" || !NUMBER.test(channel)) return { code: "invalid_input", message: "--channel takes a channel number." };
+  const channel = numberOf(request.arguments.get("channel"));
+  if (channel === undefined) return { code: "invalid_input", message: "--channel takes a channel number." };
   // A band setting names exactly one of its bands (C12); the command accepts --band only then.
   const bands = bandsOf(binding.setting);
   if (bands !== undefined) {
     const band = request.arguments.get("band");
     if (typeof band !== "string" || !bands.includes(band)) return { code: "invalid_input", message: `--band takes ${alternatives(bands)}.` };
-    return { channel: Number(channel), band };
+    return { channel, band };
   }
   const side = request.arguments.get("side");
-  if (side === undefined) return { channel: Number(channel) };
+  if (side === undefined) return { channel };
   if (side !== "left" && side !== "right") return { code: "invalid_input", message: "--side takes left or right." };
-  return { channel: Number(channel), side };
+  return { channel, side };
 }
 
 /** The source tokens of a source setting's shared rule, in its order (F03-G). */
