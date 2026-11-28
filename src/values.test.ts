@@ -429,9 +429,13 @@ describe("the routing source help against urx-device (F07-R-A, F08-M-A)", () => 
         for (const model of models) {
           for (const side of ["left", "right"] as const) {
             for (const token of own.known) {
-              // The help names a write as a token in a group that names this model or every model.
-              const group = writes.split("; ").find((each) => new RegExp(`(^|, | and )${token.replace(/[-]/g, "\\-")}(,| and | on )`).test(each));
-              const named = group !== undefined && (group.includes("on every model") || new RegExp(`\\b${model}\\b(?!V)`).test(group));
+              // The help names a write as a token in a group that names this model or every model: "a, b and c on M1 and M2".
+              const named = writes.split("; ").some((group) => {
+                const at = group.lastIndexOf(" on ");
+                const tokens = group.slice(0, at).split(/, | and /);
+                const on = group.slice(at + " on ".length).replace(/; another.*$/, "").split(/, | and /);
+                return tokens.includes(token) && (on.includes("every model") || on.includes(model));
+              });
               let accepted = true;
               try {
                 previewSetting(model, setting as never, { [key]: address, side } as never, token as never);
