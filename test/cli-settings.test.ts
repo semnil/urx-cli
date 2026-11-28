@@ -815,6 +815,13 @@ describe("the FX return parameters (F06-F, F06-V)", () => {
       ["send", "pan", "set", "--source", "channel-1", "--destination", "fx-1", "--value", "abc"],
       ["send", "on", "set", "--source", "mix-1", "--destination", "fx-1", "--value", "maybe"],
       ["bus", "pan-link", "set", "--bus", "stereo", "--value", "maybe"],
+      // A target every model reads but none writes (F03-G): a send tap to FX, a MIX color, FX 2's send to MIX 2.
+      ["send", "tap", "set", "--source", "channel-1", "--destination", "fx-1", "--value", "maybe"],
+      ["send", "tap", "set", "--source", "channel-1", "--destination", "fx-1", "--value", "maybe", "--dry-run"],
+      ["bus", "color", "set", "--bus", "mix-1", "--value", "maybe"],
+      ["send", "on", "set", "--source", "fx-2", "--destination", "mix-2", "--value", "maybe"],
+      // URX22's CH 3/4 is written to MIX 1 only; on URX44 and URX44V, CH 3 is mono and its send to a MIX is not written.
+      ["send", "on", "set", "--source", "channel-3", "--destination", "mix-2", "--value", "maybe"],
     ]) {
       const result = JSON.parse((await urx([...args, "--json"], at.listPort)).stdout);
       expect(result.error.code, args.join(" ")).toBe("unsupported_operation");
@@ -827,6 +834,12 @@ describe("the FX return parameters (F06-F, F06-V)", () => {
       [...reverb, "set", "--bus", "fx-1", "--effect", "rev-x-hall", "--parameter", "hpf", "--value", "thru"],
       ["send", "pan", "set", "--source", "channel-1", "--destination", "mix-1", "--value", "abc"],
       ["bus", "pan-link", "set", "--bus", "mix-1", "--value", "maybe"],
+      // A write some model has: URX22's MIX on, a tap to a MIX, FX 1's color; and AUX's gain, whose value urx-device checks
+      // before its unbound write (F03-G).
+      ["bus", "on", "set", "--bus", "mix-1", "--value", "maybe"],
+      ["send", "tap", "set", "--source", "channel-1", "--destination", "mix-1", "--value", "maybe"],
+      ["bus", "color", "set", "--bus", "fx-1", "--value", "maybe"],
+      ["source", "gain", "set", "--source", "aux", "--value", "abc"],
     ]) {
       expect(JSON.parse((await urx([...args, "--json"], at.listPort)).stdout).error.code, args.join(" ")).toBe("invalid_input");
     }

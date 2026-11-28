@@ -3,7 +3,7 @@
 // device, urx-device's operation for the setting, and one result. A write runs
 // under the Console Lock guard (F20-L-A); a dry run sends no write.
 
-import { settingDefinitions } from "@urx/device-control/catalog";
+import { channelIndex, MODELS, settingDefinitions, type Model } from "@urx/device-control/catalog";
 import {
   ConsoleLockGuard,
   dryRunSetting,
@@ -185,7 +185,7 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
     if (requested === undefined && fx && !isSupported(rule)) requested = fxOtherValue(binding, effect, parameter, text);
     // A target the shared rule has on no model takes any value to urx-device as given, which refuses the
     // target as unsupported before it reads the value: the refusal does not depend on the value.
-    if (requested === undefined && target !== null && lacksEverywhere(binding, target)) {
+    if (requested === undefined && target !== null && (lacksEverywhere(binding, target) || writesNowhere(binding, target))) {
       requested = text;
       unread = true;
     }
@@ -393,6 +393,49 @@ function lacksEverywhere(binding: SettingBinding, target: Target): boolean {
       !Object.hasOwn(effect.selector, target.bus) ||
       !Object.hasOwn(effect.parameters, target.parameter)
     );
+  }
+  return false;
+}
+
+/** A write gate of the shared rule: every model, none, some models, or a send's measured instances by model. */
+type WriteGate = boolean | readonly string[] | Readonly<Record<string, readonly (readonly [number, number])[]>>;
+
+/** Whether `gate` defines a write on `model`, for a send's instance `y` to destination `number` where it lists instances. */
+function writesOn(gate: WriteGate | null | undefined, model: Model, y?: number, number?: number): boolean {
+  if (gate === true) return true;
+  if (gate === false || gate === null || gate === undefined) return false;
+  if (Array.isArray(gate)) return gate.includes(model);
+  const pairs = (gate as Readonly<Record<string, readonly (readonly [number, number])[]>>)[model] ?? [];
+  return pairs.some(([each, at]) => each === y && at === number);
+}
+
+/**
+ * Whether the shared rule defines a write of the target on no model, though
+ * it has the target: a bus whose address has no write, or a send no model's
+ * route writes (F03-G), which urx-device refuses before it reads the value.
+ * A write any model has is not one; nor is a source gain's, whose value
+ * urx-device checks before its unbound write.
+ */
+function writesNowhere(binding: SettingBinding, target: Target): boolean {
+  const rule = settingDefinitions[binding.setting].rule as {
+    readonly address?: Readonly<Record<string, { readonly write?: WriteGate } | undefined>>;
+    readonly routes?: readonly { readonly from: string; readonly to: string; readonly write: WriteGate }[];
+  };
+  if (binding.target === "bus" && "bus" in target) {
+    const gate = rule.address?.[target.bus]?.write;
+    return MODELS.every((model) => !writesOn(gate, model));
+  }
+  if (binding.target === "send" && "destination" in target) {
+    const to = target.destination.startsWith("fx-") ? "fx" : "mix";
+    const number = Number(target.destination.slice(-1));
+    return MODELS.every((model) => {
+      // The source's kind and index on this model: a channel by its list, an FX return by its number.
+      const channel = target.source.startsWith("channel-") ? channelIndex(model, Number(target.source.slice("channel-".length))) : undefined;
+      const from = target.source.startsWith("fx-") ? "fx" : channel?.kind;
+      const y = target.source.startsWith("fx-") ? Number(target.source.slice("fx-".length)) - 1 : channel?.index;
+      const route = (rule.routes ?? []).find((each) => each.from === from && each.to === to);
+      return route === undefined || !writesOn(route.write, model, y, number);
+    });
   }
   return false;
 }
