@@ -34,17 +34,21 @@ export function writeWithDeadline(
   deadlineMs = OUTPUT_DEADLINE_MS,
   now: () => number = () => performance.now(),
 ): Promise<OutputFailure | null> {
+  return writeBy(stream, text, now() + deadlineMs, now);
+}
+
+/** One write that must complete before `deadline`, a `now()` time. */
+function writeBy(stream: OutputStream, text: string, deadline: number, now: () => number): Promise<OutputFailure | null> {
   return new Promise((resolve) => {
     let settled = false;
-    // One deadline for the operation, used both here and by a stepwise output.
-    const deadline = now() + deadlineMs;
     const settle = (failure: OutputFailure | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       resolve(now() >= deadline ? "output_timeout" : failure);
     };
-    const timer = setTimeout(() => settle("output_timeout"), deadlineMs);
+    // Whole milliseconds, rounded up: the timer never fires before the deadline.
+    const timer = setTimeout(() => settle("output_timeout"), Math.max(0, Math.ceil(deadline - now())));
     const done = (error?: Error | null) => settle(error ? "output_error" : null);
     try {
       if (stream.writeBefore === undefined) stream.write(text, done);
@@ -53,6 +57,72 @@ export function writeWithDeadline(
       settle("output_error");
     }
   });
+}
+
+/** The most UTF-8 bytes the CLI hands an output in one write (F18-Z-A). */
+export const CHUNK_BYTES = 64 * 1024;
+
+/**
+ * Writes `pieces` as one output operation (O7, F18-Z-A): gathered into writes
+ * of at most `CHUNK_BYTES` UTF-8 bytes, each submitted once the one before it
+ * completed, all under the one deadline that starts here. A piece is split
+ * only between code points. The first failure ends the operation, and nothing
+ * after it is written.
+ */
+export async function writeChunksWithDeadline(
+  stream: OutputStream,
+  pieces: Iterable<string>,
+  deadlineMs = OUTPUT_DEADLINE_MS,
+  now: () => number = () => performance.now(),
+): Promise<OutputFailure | null> {
+  const deadline = now() + deadlineMs;
+  let held = "";
+  let bytes = 0;
+  const flush = async (): Promise<OutputFailure | null> => {
+    if (held === "") return null;
+    const text = held;
+    held = "";
+    bytes = 0;
+    return writeBy(stream, text, deadline, now);
+  };
+  try {
+    for (const piece of pieces) {
+      for (const part of withinChunks(piece)) {
+        const size = Buffer.byteLength(part, "utf8");
+        if (bytes + size > CHUNK_BYTES) {
+          const failure = await flush();
+          if (failure !== null) return failure;
+        }
+        held += part;
+        bytes += size;
+      }
+    }
+  } catch {
+    // A piece that cannot be produced is the operation's failure; what is held is not written.
+    return "output_error";
+  }
+  return flush();
+}
+
+/** A piece as parts of at most `CHUNK_BYTES` UTF-8 bytes, cut between code points. */
+function* withinChunks(piece: string): Generator<string> {
+  if (Buffer.byteLength(piece, "utf8") <= CHUNK_BYTES) {
+    yield piece;
+    return;
+  }
+  let part = "";
+  let size = 0;
+  for (const point of piece) {
+    const width = Buffer.byteLength(point, "utf8");
+    if (size + width > CHUNK_BYTES) {
+      yield part;
+      part = "";
+      size = 0;
+    }
+    part += point;
+    size += width;
+  }
+  if (part !== "") yield part;
 }
 
 export interface FileOutputOptions {

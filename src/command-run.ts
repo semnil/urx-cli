@@ -7,8 +7,8 @@ import type { Diagnostics, Stage } from "./diagnostics.js";
 import { ABANDONED, type CommandInterruption } from "./interrupts.js";
 import { operationFailureOf, type OperationFailure } from "@urx/device-control/operations";
 import { failure, failureLine, operationFailure, stderrFailure, stdoutFailure as stdoutFailureOf } from "./messages.js";
-import { writeWithDeadline, type OutputFailure, type OutputStream } from "./output.js";
-import { baseExitCode, EXIT, jsonLine, type CauseCode, type ResultError } from "./result.js";
+import { writeChunksWithDeadline, type OutputFailure, type OutputStream } from "./output.js";
+import { baseExitCode, EXIT, jsonLinePieces, type CauseCode, type ResultError } from "./result.js";
 
 /** The command's first stopping cause and the failures found after it (E3). */
 class Stops {
@@ -33,11 +33,12 @@ class Stops {
 
 /**
  * What a decided result contributes: its record's data, and its human-readable
- * text, which a failed result can have too, such as a write's outcome.
+ * text, which a failed result can have too, such as a write's outcome. A long
+ * text can come in pieces, written as they are produced (F18-Z-A).
  */
 export interface Outcome {
   readonly data: Readonly<Record<string, unknown>> | null;
-  readonly human: string | null;
+  readonly human: string | Iterable<string> | null;
 }
 
 export class CommandRun {
@@ -145,8 +146,10 @@ export class CommandRun {
     // JSON carries a failure in its record; human-readable output reports it on standard error,
     // beside whatever the result still has to show. Once standard output has failed, nothing is written to it.
     const broken = this.#stdoutBroken;
-    const text = broken !== null ? null : json ? jsonLine(record) : outcome.human;
-    const written = text === null ? null : await interruption.race(writeWithDeadline(stdout, text));
+    // The record is written as it is encoded, in bounded writes under one deadline (O7, F18-Z-A).
+    const human = outcome.human;
+    const text = broken !== null ? null : json ? jsonLinePieces(record) : typeof human === "string" ? [human] : human;
+    const written = text === null ? null : await interruption.race(writeChunksWithDeadline(stdout, text));
     if (written === ABANDONED) return EXIT.interrupted;
     // A failed write of the result stops the command where the CLI detects it, after any earlier stop.
     const stdoutFailure: { readonly failure: OutputFailure; readonly error: ResultError } | null =
