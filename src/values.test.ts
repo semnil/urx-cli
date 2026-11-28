@@ -316,10 +316,10 @@ describe("the sends and buses (F05-S, F05-B)", () => {
 describe("the Insert-FX and FX return types (F06-I, F06-F)", () => {
   it("list a target's own effects with the catalog limits, and each FX bus's own menu", () => {
     expect(settingValueHelp("channel.insert-fx.type").value).toBe(
-      "none, clean, crunch, lead, drive, pitch-fix, compander-h or compander-s; limits from the definitions, not checked before a write: clean, crunch, lead and drive up to 96 kHz, mono only, in the input amp slot; pitch-fix up to 48 kHz, mono only, in the input pitch slot; compander-h and compander-s up to 96 kHz, in the input compander slot",
+      "none, clean, crunch, lead, drive, pitch-fix, compander-h or compander-s; limits from the definitions, not checked before a write: clean, crunch, lead and drive up to 96 kHz, not on a stereo-linked pair, sharing the device-wide input amp slot; pitch-fix up to 48 kHz, not on a stereo-linked pair, sharing the device-wide input pitch slot; compander-h and compander-s up to 96 kHz, sharing the device-wide input compander slot",
     );
     expect(settingValueHelp("bus.insert-fx.type").value).toBe(
-      "none, compander-h, compander-s or multi-band-comp; limits from the definitions, not checked before a write: compander-h, compander-s and multi-band-comp up to 96 kHz, in the output dynamics slot",
+      "none, compander-h, compander-s or multi-band-comp; limits from the definitions, not checked before a write: compander-h, compander-s and multi-band-comp up to 96 kHz, sharing the device-wide output dynamics slot",
     );
     expect(settingValueHelp("bus.fx.type")).toEqual({
       value:

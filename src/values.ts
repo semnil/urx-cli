@@ -294,15 +294,16 @@ interface Limit {
 /**
  * A selector's catalog limits for help, tokens with the same limits together:
  * `; limits from the definitions, not checked before a write: a and b up to 96
- * kHz, mono only, in the input amp slot`. Empty where no choice has one.
+ * kHz, not on a stereo-linked pair, sharing the device-wide input amp slot`.
+ * Empty where no choice has one.
  */
 function limitsHelp(rule: Selector): string {
   const limits = (rule as { readonly limits?: Readonly<Record<string, Limit>> }).limits ?? {};
   const text = (limit: Limit) =>
     [
       ...(limit.maxRateHz === null ? [] : [`up to ${decimalText(limit.maxRateHz / 1000)} kHz`]),
-      ...(limit.monoOnly ? ["mono only"] : []),
-      ...(limit.slot === null ? [] : [`in the ${limit.slot.replace(/-/g, " ")} slot`]),
+      ...(limit.monoOnly ? ["not on a stereo-linked pair"] : []),
+      ...(limit.slot === null ? [] : [`sharing the device-wide ${limit.slot.replace(/-/g, " ")} slot`]),
     ].join(", ");
   const groups: { readonly text: string; readonly tokens: string[] }[] = [];
   for (const token of rule.choices.map((choice) => choice.token)) {
