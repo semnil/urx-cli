@@ -1,9 +1,9 @@
-import { BASIC_RULES, decimalValue } from "@urx/device-control/catalog";
+import { BASIC_RULES, decimalValue, settingDefinitions, type SettingId } from "@urx/device-control/catalog";
 import { describe, expect, it } from "vitest";
 import { renderHelp } from "./cli/help.js";
 import { parse } from "./cli/parse.js";
-import { settingCommandOf } from "./cli/settings.js";
-import { isSupported, parseValue, sameValue, valueJson, valueText } from "./values.js";
+import { SETTING_BINDINGS, settingCommandOf } from "./cli/settings.js";
+import { isSupported, isSupportedSetting, parseValue, sameValue, settingValueHelp, valueJson, valueRuleOf, valueText } from "./values.js";
 
 const rule = (id: keyof typeof BASIC_RULES) => {
   const value = (BASIC_RULES[id] as { value: unknown }).value;
@@ -87,5 +87,95 @@ describe("the setting commands (K35, F03-H)", () => {
     expect(help).toContain("5 (CH 5/6)");
     expect(help).toContain("3 (CH 3/4)");
     expect(renderHelp(["channel", "pan", "set"], "one-shot")).toContain("PAN/BAL mode");
+  });
+});
+
+/** A setting's supported value rule, at `band` for a band setting. */
+const ruleAt = (id: SettingId, band?: string) => {
+  const value = valueRuleOf(id, band);
+  if (!isSupported(value)) throw new Error(`${id} is not supported`);
+  return value;
+};
+
+describe("the channel processing values (F04)", () => {
+  it("read a stopped value as decimal text and its named value exactly, and show it with its unit", () => {
+    const ratio = ruleAt("channel.comp.ratio");
+    expect([parseValue(ratio, "4"), parseValue(ratio, "inf")]).toEqual([{ decimal: "4" }, "inf"]);
+    for (const text of ["Infinity", "INF", "4:1", "", "-inf"]) expect(parseValue(ratio, text), text).toBeUndefined();
+    // O6 (F04-D-B): an infinite ratio is null with its state; a finite one a number; people read N:1 and inf.
+    expect(valueJson(ratio, "inf")).toEqual({ value: null, state: "positive_infinity", unit: "ratio" });
+    expect(JSON.stringify(valueJson(ratio, decimalValue("4")))).toBe('{"value":4,"state":"finite","unit":"ratio"}');
+    expect([valueText(ratio, 4), valueText(ratio, "inf")]).toEqual(["4:1", "inf"]);
+    const attack = ruleAt("channel.gate.attack");
+    expect([valueJson(attack, 0.092), valueText(attack, 0.092)]).toEqual([{ value: 0.092, state: "finite", unit: "ms" }, "0.092 ms"]);
+    expect(valueText(ruleAt("channel.eq.one-knob.level"), 50)).toBe("50%");
+    // A grid's named value keeps its unit for people, as before.
+    expect(valueText(ruleAt("channel.gate.range"), "-inf")).toBe("-inf dB");
+  });
+
+  it("read a preset number as decimal text for urx-device to take as a whole number, and show it with no unit", () => {
+    const preset = ruleAt("channel.ssmcs.preset");
+    expect([parseValue(preset, "7"), parseValue(preset, "07"), parseValue(preset, "7.5")]).toEqual([{ decimal: "7" }, { decimal: "7" }, { decimal: "7.5" }]);
+    expect(parseValue(preset, "01 AK Bass")).toBeUndefined();
+    expect([valueJson(preset, 7), valueText(preset, 7)]).toEqual([{ value: 7, state: "finite", unit: null }, "7"]);
+  });
+
+  it("pass a routing-source token as it is, for urx-device to tell an unknown one from one the model lacks", () => {
+    const key = ruleAt("channel.ducker.key-source");
+    expect([parseValue(key, "mix-1"), parseValue(key, "channel-12"), parseValue(key, "bogus")]).toEqual(["mix-1", "channel-12", "bogus"]);
+    expect([valueJson(key, "none"), valueText(key, "stereo")]).toEqual(["none", "stereo"]);
+  });
+
+  it("take each band's rule of a band setting, and none at a band without the setting", () => {
+    expect(ruleAt("channel.eq.band.type", "low")).toEqual({ kind: "choice", choices: ["peaking", "shelving", "hpf"] });
+    expect(ruleAt("channel.eq.band.type", "high")).toEqual({ kind: "choice", choices: ["peaking", "shelving", "lpf"] });
+    for (const band of ["low-mid", "high-mid", "mid", undefined]) expect(valueRuleOf("channel.eq.band.type", band), String(band)).toBeUndefined();
+    // A setting with one rule for every band takes it whatever the band.
+    expect(valueRuleOf("channel.eq.band.gain", "low-mid")).toBe(valueRuleOf("channel.eq.band.gain"));
+    expect([isSupportedSetting("channel.eq.band.type"), isSupportedSetting("channel.ssmcs.internal-threshold")]).toEqual([true, false]);
+  });
+
+  it("bind every channel processing setting but SSMCS's internal Threshold and Makeup (F04-M-A)", () => {
+    const processing = (Object.keys(settingDefinitions) as SettingId[]).filter((id) => /^channel\.(processing-mode|hpf|gate|comp|eq|ssmcs|ducker)(\.|$)/.test(id));
+    const bound = new Set(SETTING_BINDINGS.map((each) => each.setting));
+    expect(processing.filter((id) => !bound.has(id)).sort()).toEqual(["channel.ssmcs.internal-makeup", "channel.ssmcs.internal-threshold"]);
+    expect(processing.filter((id) => bound.has(id))).toHaveLength(53);
+  });
+
+  it("write each value's help from its rule: its range, step or steps, named value and each band's", () => {
+    expect(settingValueHelp("channel.comp.ratio")).toEqual({
+      value: "A ratio (the N of N:1) from 1 to 500, set to the nearest of its 120 steps (a tie goes to the lower value), or inf",
+      placeholder: "<N>|inf",
+    });
+    // HPF's write window, narrower than what a read takes (F04-S-A).
+    expect(settingValueHelp("channel.hpf.frequency").value).toBe("A value from 40 Hz to 120 Hz, set to the nearest of its 20 steps (a tie goes to the lower value)");
+    expect(settingValueHelp("channel.gate.range")).toEqual({
+      value: "A value from -72 dB to 0 dB, set to the nearest 0.01 dB (a tie goes to the lower value), or -inf",
+      placeholder: "<dB>|-inf",
+    });
+    expect(settingValueHelp("channel.ssmcs.comp-drive").value).toBe("A value from 0 to 10, set to the nearest 0.05 (a tie goes to the lower value)");
+    expect(settingValueHelp("channel.ducker.threshold").value).toBe("A value from -60 dB to 0 dB, set to the nearest 1 dB (a tie goes to the lower value)");
+    expect(settingValueHelp("channel.eq.band.type")).toEqual({
+      value: "On the low band, peaking, shelving or hpf; on the high band, peaking, shelving or lpf. The low-mid and high-mid bands have none",
+      placeholder: "peaking|shelving|hpf|lpf",
+    });
+    expect(settingValueHelp("channel.ssmcs.preset").value).toMatch(/^A preset number from 1 to 34: 1 01 Basic, 2 02 Color, .*, 7 01 AK Bass, /);
+    expect(settingValueHelp("channel.ducker.key-source").value).toBe(
+      "none, stereo, mix-1, mix-2 or channel-N, where N is a channel: 1, 2, 3, 5, 7, 9 on URX22; 1, 2, 3, 4, 5, 7, 9, 11 on URX44; 1, 2, 3, 4, 5, 7, 9, 11 on URX44V",
+    );
+  });
+
+  it("take --band only on a band setting, as one of its bands, and name the channels a setting has", () => {
+    expect(parse(["channel", "eq", "band", "gain", "get", "--channel", "1", "--band", "high-mid"], "one-shot").kind).toBe("command");
+    expect(parse(["channel", "eq", "band", "gain", "get", "--channel", "1"], "one-shot").kind).toBe("error");
+    expect(parse(["channel", "eq", "on", "get", "--channel", "1", "--band", "low"], "one-shot").kind).toBe("error");
+    expect(parse(["channel", "comp", "ratio", "get", "--channel", "1", "--side", "left"], "one-shot").kind).toBe("error");
+    expect(renderHelp(["channel", "ssmcs", "eq", "band", "q", "set"], "one-shot")).toContain("--band low|mid|high");
+    expect(renderHelp(["channel", "comp", "on", "get"], "one-shot")).toContain("The channel number of a mono channel: 1, 2 on URX22; 1, 2, 3, 4 on URX44; 1, 2, 3, 4 on URX44V. A stereo channel does not have this setting");
+    expect(renderHelp(["channel", "ducker", "on", "get"], "one-shot")).toContain("The channel number of a stereo channel: 3 (CH 3/4), 5 (CH 5/6), 7 (CH 7/8), 9 (CH 9/10) on URX22;");
+    // A setting both kinds have keeps the whole list.
+    expect(renderHelp(["channel", "eq", "on", "get"], "one-shot")).toContain("The channel number: 1, 2 mono and 3 (CH 3/4)");
+    // SSMCS's internal fields have no command (F04-M-A).
+    expect(parse(["channel", "ssmcs", "internal-threshold", "get", "--channel", "1"], "one-shot").kind).toBe("error");
   });
 });
