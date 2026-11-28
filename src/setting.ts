@@ -54,7 +54,11 @@ type Target =
   | { readonly channel: number; readonly side?: "left" | "right"; readonly band?: string }
   | { readonly source: string; readonly destination: string }
   | { readonly bus: string }
-  | { readonly bus: string; readonly effect: string; readonly parameter: string };
+  | { readonly bus: string; readonly side: "left" | "right" }
+  | { readonly bus: string; readonly band: string }
+  | { readonly bus: string; readonly effect: string; readonly parameter: string }
+  | { readonly output: string }
+  | Readonly<Record<string, never>>;
 
 /**
  * A channel or jack number: ASCII digits, leading zeros allowed (C6, C12),
@@ -101,11 +105,30 @@ function targetOf(request: SettingRequest): Target | ResultError {
     if (typeof parameter !== "string" || !parameters.includes(parameter)) return { code: "invalid_input", message: `--parameter takes ${alternatives(parameters)}.` };
     return { bus, effect, parameter };
   }
-  if (binding.target === "bus") {
+  if (binding.target === "device") return {};
+  if (binding.target === "output") {
+    // A closed list of tokens (F08-M): one no rule names is refused here; an output without the setting, by urx-device.
+    const known = (settingDefinitions[binding.setting].rule as { readonly known?: readonly string[] }).known ?? [];
+    const output = request.arguments.get("output");
+    if (typeof output !== "string" || !known.includes(output)) return { code: "invalid_input", message: `--output takes ${alternatives(known)}.` };
+    return { output };
+  }
+  if (binding.target === "bus" || binding.target === "bus-side" || binding.target === "bus-band") {
     // A closed list of tokens (F05-B): one no rule names is refused here; a bus without the setting, by urx-device.
     const known = (settingDefinitions[binding.setting].rule as { readonly known?: readonly string[] }).known ?? [];
     const bus = request.arguments.get("bus");
     if (typeof bus !== "string" || !known.includes(bus)) return { code: "invalid_input", message: `--bus takes ${alternatives(known)}.` };
+    if (binding.target === "bus-side") {
+      const side = request.arguments.get("side");
+      if (side !== "left" && side !== "right") return { code: "invalid_input", message: "--side takes left or right." };
+      return { bus, side };
+    }
+    if (binding.target === "bus-band") {
+      const bands = bandsOf(binding.setting) ?? [];
+      const band = request.arguments.get("band");
+      if (typeof band !== "string" || !bands.includes(band)) return { code: "invalid_input", message: `--band takes ${alternatives(bands)}.` };
+      return { bus, band };
+    }
     return { bus };
   }
   if (binding.target === "source") {
@@ -139,7 +162,8 @@ function targetText(target: Target): string {
   if ("input" in target) return `input ${target.input}`;
   if ("destination" in target) return `send ${target.source} to ${target.destination}`;
   if ("parameter" in target) return `bus ${target.bus} ${target.effect} ${target.parameter}`;
-  if ("bus" in target) return `bus ${target.bus}`;
+  if ("bus" in target) return `bus ${target.bus}${"side" in target ? ` ${target.side}` : ""}${"band" in target ? ` band ${target.band}` : ""}`;
+  if ("output" in target) return `output ${target.output}`;
   if ("source" in target) return `source ${target.source}`;
   return `channel ${target.channel}${target.side === undefined ? "" : ` ${target.side}`}${target.band === undefined ? "" : ` band ${target.band}`}`;
 }
@@ -268,7 +292,8 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
   }
 
   const deviceJson = device === null ? null : { id: device.id, model: device.model };
-  const where = target === null ? command : targetText(target);
+  // A device-wide setting has no target to name: its command path names it.
+  const where = target === null ? command : Object.keys(target).length === 0 ? binding.path.join(" ") : targetText(target);
   const present = (value: unknown) => (value === undefined || value === null || !isSupported(rule) ? null : valueJson(rule, value));
   // A requested value shown even where the named band gives no rule: as every band rule that reads it shows it.
   const givenValue = request.arguments.get("value") as string;
@@ -376,7 +401,12 @@ function lacksEverywhere(binding: SettingBinding, target: Target): boolean {
     readonly address?: Readonly<Record<string, unknown>>;
     readonly routes?: readonly { readonly from: string; readonly to: string }[];
   };
-  if (binding.target === "bus" && "bus" in target) return !Object.hasOwn(rule.address ?? {}, target.bus);
+  if ((binding.target === "bus" || binding.target === "bus-side") && "bus" in target) return !Object.hasOwn(rule.address ?? {}, target.bus);
+  if (binding.target === "bus-band" && "bus" in target && "band" in target) {
+    const bands = Object.hasOwn(rule.address ?? {}, target.bus) ? (rule.address?.[target.bus] as Readonly<Record<string, unknown>>) : undefined;
+    return bands === undefined || !Object.hasOwn(bands, target.band);
+  }
+  if (binding.target === "output" && "output" in target) return !Object.hasOwn(rule.address ?? {}, target.output);
   if (binding.target === "send" && "destination" in target) {
     if (!SEND_SOURCE.test(target.source) || !SEND_DESTINATION.test(target.destination)) return true;
     const from = target.source.startsWith("fx-") ? ["fx"] : ["mono", "stereo"];
@@ -421,9 +451,18 @@ function writesNowhere(binding: SettingBinding, target: Target): boolean {
     readonly address?: Readonly<Record<string, { readonly write?: WriteGate } | undefined>>;
     readonly routes?: readonly { readonly from: string; readonly to: string; readonly write: WriteGate }[];
   };
-  if (binding.target === "bus" && "bus" in target) {
+  if ((binding.target === "bus" || binding.target === "bus-side") && "bus" in target) {
     const gate = rule.address?.[target.bus]?.write;
     return MODELS.every((model) => !writesOn(gate, model));
+  }
+  if (binding.target === "bus-band" && "bus" in target && "band" in target) {
+    const gate = (rule.address?.[target.bus] as Readonly<Record<string, { readonly write?: WriteGate } | undefined>> | undefined)?.[target.band]?.write;
+    return MODELS.every((model) => !writesOn(gate, model));
+  }
+  if (binding.target === "output" && "output" in target) {
+    // An output address without a gate is written on every model.
+    const entry = rule.address?.[target.output];
+    return entry !== undefined && Object.hasOwn(entry, "write") && MODELS.every((model) => !writesOn(entry.write, model));
   }
   if (binding.target === "send" && "destination" in target) {
     const to = target.destination.startsWith("fx-") ? "fx" : "mix";

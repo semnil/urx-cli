@@ -368,3 +368,28 @@ describe("the FX return parameters (F06-F, F06-V)", () => {
     }
   });
 });
+
+describe("the output EQ, delay, MONITOR, PHONES and CUE settings (F07, F08)", () => {
+  it("write the --bus help from each band's write gate, the --output help, and no target for a device-wide setting", () => {
+    expect(renderHelp(["bus", "peq", "band", "gain", "set"], "one-shot")).toContain(
+      "The bus, one this setting has: stereo, mix-1 or mix-2; another bus is refused as unsupported. A write is defined for stereo on every model; mix-1 and mix-2 on URX22 (at one band or more);",
+    );
+    expect(renderHelp(["output", "level", "set"], "one-shot")).toContain(
+      "--output <output>     The output, one this setting has: phones-1 or phones-2; another output is refused as unsupported. A write is defined for phones-1 and phones-2 on every model;",
+    );
+    expect(renderHelp(["cue", "mode", "set"], "one-shot")).toContain("Usage: urx cue mode set --value mix|last [--device <device-id>]");
+    expect(parse(["cue", "mode", "get"], "one-shot").kind).toBe("command");
+    expect(parse(["bus", "geq", "on", "get", "--bus", "stereo"], "one-shot").kind).toBe("error");
+    expect(settingCommandOf(["bus", "eq", "type", "set"])).toBeUndefined();
+  });
+
+  it("say on a GEQ write, and only there, that the bus's EQ type is read first and must be flex12-geq (F07-G-A)", () => {
+    for (const path of [["bus", "geq", "on"], ["bus", "geq", "link"], ["bus", "geq", "limit"]]) {
+      expect(renderHelp([...path, "set"], "one-shot"), path.join(" ")).toContain(
+        "A write, and its dry run, first reads the bus's EQ type and is refused (precondition_failed) unless it is flex12-geq; `bus eq type get --bus <bus>` reads it",
+      );
+      expect(renderHelp([...path, "get"], "one-shot"), path.join(" ")).not.toContain("flex12-geq");
+    }
+    expect(renderHelp(["bus", "eq", "on", "set"], "one-shot")).not.toContain("flex12-geq");
+  });
+});

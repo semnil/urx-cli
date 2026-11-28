@@ -11,6 +11,7 @@ import {
   fxParameterHelp,
   inputHelp,
   isWritable,
+  outputHelp,
   pairHelp,
   sendDestinationHelp,
   sendSourceHelp,
@@ -104,6 +105,17 @@ function targetArguments(setting: SettingBinding, verb: SettingVerb): ArgumentSp
     ];
   }
   if (setting.target === "bus") return [{ name: "bus", kind: "value", placeholder: "<bus>", description: busHelp(setting.setting, verb), required: true }];
+  if (setting.target === "device") return [];
+  if (setting.target === "output") return [{ name: "output", kind: "value", placeholder: "<output>", description: outputHelp(setting.setting, verb), required: true }];
+  if (setting.target === "bus-side" || setting.target === "bus-band") {
+    const target: ArgumentSpec[] = [{ name: "bus", kind: "value", placeholder: "<bus>", description: busHelp(setting.setting, verb), required: true }];
+    if (setting.target === "bus-side") target.push({ name: "side", kind: "value", placeholder: "left|right", description: "The side of the bus", required: true });
+    else {
+      const bands = bandsOf(setting.setting) ?? [];
+      target.push({ name: "band", kind: "value", placeholder: bands.join("|"), description: `The band: ${bands.slice(0, -1).join(", ")} or ${bands[bands.length - 1]}`, required: true });
+    }
+    return target;
+  }
   if (setting.target === "fx-parameter") {
     return [
       { name: "bus", kind: "value", placeholder: "fx-1|fx-2", description: fxBusHelp(setting.setting), required: true },

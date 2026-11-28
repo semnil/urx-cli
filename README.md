@@ -4,7 +4,7 @@
 
 The `urx` command: operate a connected YAMAHA URX22, URX44 or URX44V and inspect its current state from a terminal or a script. Device definitions and the Device Center transport come from [urx-device](https://github.com/semnil/urx-device), pinned as a Git submodule at `vendor/urx-device`.
 
-**Status:** initial development toward `0.1.0`. The command shows its help and its version, lists the online devices (`urx device list`), and reads and writes one setting at a time (`get`, and `set` with `--dry-run`) for the physical inputs, the input source gains, the channel settings, the sends, the buses and the effects bound so far. Watch commands, command files, the console and settings-file import are not available yet.
+**Status:** initial development toward `0.1.0`. The command shows its help and its version, lists the online devices (`urx device list`), and reads and writes one setting at a time (`get`, and `set` with `--dry-run`) for the physical inputs, the input source gains, the channel settings, the sends, the buses, the effects and the outputs bound so far. Watch commands, command files, the console and settings-file import are not available yet.
 
 ## Layout
 

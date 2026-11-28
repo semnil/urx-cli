@@ -11,10 +11,25 @@ export type SettingVerb = "get" | "set";
  * The target arguments a setting takes: a physical jack (F02-B), a digital
  * input source (F03-G), a mono pair by its first channel (F03-J), a channel
  * (C12) with its side or one of its bands where the setting has one, a send
- * by its source and destination (F05-S), a bus (F05-B), or an FX return's
- * parameter by its bus, expected effect and name (F06-F).
+ * by its source and destination (F05-S), a bus (F05-B) with its side or one
+ * of its bands where the setting has one (F07), an FX return's parameter by
+ * its bus, expected effect and name (F06-F), an output (F08-M), or the
+ * device as a whole (F08-C).
  */
-export type TargetSyntax = "input" | "source" | "pair" | "channel" | "channel-side" | "channel-band" | "send" | "bus" | "fx-parameter";
+export type TargetSyntax =
+  | "input"
+  | "source"
+  | "pair"
+  | "channel"
+  | "channel-side"
+  | "channel-band"
+  | "send"
+  | "bus"
+  | "bus-side"
+  | "bus-band"
+  | "fx-parameter"
+  | "output"
+  | "device";
 
 export interface SettingBinding {
   /** The command path before its verb, such as `channel fader`. */
@@ -40,10 +55,17 @@ const binding = (spec: SettingBinding): SettingBinding => {
  * step or steps, choices, special value and, for a band setting, each band's),
  * so the help cannot drift from what urx-device takes.
  */
-const ruled = (path: readonly string[], setting: SettingId, target: TargetSyntax, summary: string): SettingBinding =>
-  binding({ path, setting, target, summary, ...settingValueHelp(setting) });
+const ruled = (path: readonly string[], setting: SettingId, target: TargetSyntax, summary: string, writeNote?: string): SettingBinding => {
+  const help = settingValueHelp(setting);
+  // A condition only a write has goes with --value, which only set takes.
+  return binding({ path, setting, target, summary, value: writeNote === undefined ? help.value : `${help.value}. ${writeNote}`, placeholder: help.placeholder });
+};
 
-/** Every bound setting, in the order help lists them (F02-B, F03-G, F03-H to F03-K, F03-R, F04, F05, then F06). */
+/** What a GEQ write needs (F07-G-A): urx-device reads the bus's EQ type first. */
+const GEQ_WRITE =
+  "A write, and its dry run, first reads the bus's EQ type and is refused (precondition_failed) unless it is flex12-geq; `bus eq type get --bus <bus>` reads it";
+
+/** Every bound setting, in the order help lists them (F02-B, F03-G, F03-H to F03-K, F03-R, F04, F05, F06, then F07 and F08). */
 export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
   // The physical MIC/LINE jacks (F02-B): the jack, not a channel routed from it.
   ruled(["input", "gain"], "input.gain", "input", "The gain of a physical input jack; turning HI-Z or Clip Safe on can change it on the device"),
@@ -177,6 +199,32 @@ export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
   ruled(["bus", "fx", "type"], "bus.fx.type", "bus", "The effect type of an FX bus; selecting one, the same one included, sets its parameters to the type's defaults on the device"),
   // An FX return's effect parameters (F06-F-A, F06-V-B): the bus's type is read first and must be the expected effect.
   ruled(["bus", "fx", "parameter"], "bus.fx.parameter", "fx-parameter", "A parameter of an FX bus's effect, once one read of the bus's type finds the expected effect"),
+  // Output EQ and GEQ (F07-G-A): a GEQ write, and its dry run, reads the bus's EQ type first; nothing else does.
+  ruled(["bus", "eq", "type"], "bus.eq.type", "bus", "The type of a bus's output EQ, PEQ or Flex12 GEQ"),
+  ruled(["bus", "eq", "on"], "bus.eq.on", "bus", "A bus's output EQ on or off"),
+  ruled(["bus", "geq", "on"], "bus.geq.on", "bus-side", "One side's GEQ of a bus on or off", GEQ_WRITE),
+  ruled(["bus", "geq", "link"], "bus.geq.link", "bus", "How the two sides of a bus's GEQ are linked; linking can copy one side's settings to the other on the device", GEQ_WRITE),
+  ruled(["bus", "geq", "limit"], "bus.geq.limit", "bus-side", "The gain range (Limit) of one side's GEQ of a bus", GEQ_WRITE),
+  // Output PEQ (F07-P-A): no EQ type, 1-knob or band state is read first.
+  ruled(["bus", "peq", "band", "on"], "bus.peq.band.on", "bus-band", "One band of a bus's output PEQ on or off"),
+  ruled(["bus", "peq", "band", "type"], "bus.peq.band.type", "bus-band", "The filter type of the low or high band of a bus's output PEQ; the low-mid and high-mid bands are fixed peaking"),
+  ruled(["bus", "peq", "band", "q"], "bus.peq.band.q", "bus-band", "The Q of one band of a bus's output PEQ"),
+  ruled(["bus", "peq", "band", "frequency"], "bus.peq.band.frequency", "bus-band", "The frequency of one band of a bus's output PEQ"),
+  ruled(["bus", "peq", "band", "gain"], "bus.peq.band.gain", "bus-band", "The gain of one band of a bus's output PEQ"),
+  ruled(["bus", "peq", "one-knob", "on"], "bus.peq.one-knob.on", "bus", "A bus's PEQ 1-knob on or off; turning it on can reset its type on the device"),
+  ruled(["bus", "peq", "one-knob", "type"], "bus.peq.one-knob.type", "bus", "The type of a bus's PEQ 1-knob, which can reset its level on the device"),
+  ruled(["bus", "peq", "one-knob", "level"], "bus.peq.one-knob.level", "bus", "The level of a bus's PEQ 1-knob"),
+  // The STREAMING delay (F07-D-A): time in milliseconds only; the frame rate is a separate display setting.
+  ruled(["bus", "delay", "on"], "bus.delay.on", "bus", "The STREAMING delay on or off"),
+  ruled(["bus", "delay", "time"], "bus.delay.time", "bus", "The STREAMING delay time"),
+  ruled(["bus", "delay", "frame-rate"], "bus.delay.frame-rate", "bus", "The frame rate the device shows the STREAMING delay in; a change leaves the delay time as it is"),
+  // MONITOR and PHONES (F08-M-A), and CUE (F08-C-A).
+  ruled(["bus", "mono"], "bus.mono", "bus", "A MONITOR bus's mono on or off"),
+  ruled(["bus", "cue-interrupt"], "bus.cue-interrupt", "bus", "Whether CUE interrupts a MONITOR bus, on or off"),
+  ruled(["output", "level"], "output.level", "output", "The level of a PHONES output"),
+  ruled(["channel", "cue"], "channel.cue", "channel", "The channel's CUE on or off"),
+  ruled(["bus", "cue"], "bus.cue", "bus", "A bus's CUE on or off"),
+  ruled(["cue", "mode"], "cue.mode", "device", "The device's CUE mode"),
 ]);
 
 /** Whether a setting can be written: a read-only one has no `set` command. */
@@ -346,13 +394,38 @@ export function busHelp(setting: SettingId, verb: SettingVerb): string {
   const buses = Object.keys(address);
   const has = `The bus, one this setting has: ${alternativesOf(buses)}; another bus is refused as unsupported`;
   if (verb === "get") return has;
+  // A band setting's bus holds a gate for each band: the bus is written on a model where one of its bands is.
+  const gates = (entry: unknown): readonly (boolean | readonly Model[] | undefined)[] => {
+    const own = entry as { readonly write?: boolean | readonly Model[] } | undefined;
+    if (own === undefined || Object.hasOwn(own, "write")) return [own?.write];
+    return Object.values(own as Readonly<Record<string, { readonly write?: boolean | readonly Model[] }>>).map((band) => band?.write);
+  };
   const entries = buses.flatMap((bus) => {
-    const write = address[bus]?.write;
-    const models = write === true ? MODELS : Array.isArray(write) ? (write as readonly Model[]) : [];
+    const models = MODELS.filter((model) => gates(address[bus]).some((write) => write === true || (Array.isArray(write) && write.includes(model))));
     return models.length === 0 ? [] : [[bus, models] as const];
   });
   const writes = entries.length === 0 ? "A write is defined for no bus" : `A write is defined for ${tokensByModels(entries)}`;
-  return `${has}. ${writes}; a write to another bus, or on another model, is refused as unsupported`;
+  const banded = Object.values(address).some((entry) => entry !== undefined && !Object.hasOwn(entry, "write"));
+  return `${has}. ${writes}${banded ? " (at one band or more)" : ""}; a write to another bus, or on another model, is refused as unsupported`;
+}
+
+/**
+ * The help text of `--output`, from the shared rule (F08-M): the outputs the
+ * setting has, and for `set` the outputs and models a write is defined for.
+ */
+export function outputHelp(setting: SettingId, verb: SettingVerb): string {
+  const address = (settingDefinitions[setting].rule as unknown as { readonly address: Readonly<Record<string, { readonly write?: boolean | readonly Model[] }>> }).address;
+  const outputs = Object.keys(address);
+  const has = `The output, one this setting has: ${alternativesOf(outputs)}; another output is refused as unsupported`;
+  if (verb === "get") return has;
+  const entries = outputs.flatMap((output) => {
+    // An address without a write gate is written on every model.
+    const write = address[output]?.write ?? true;
+    const models = write === true ? MODELS : Array.isArray(write) ? (write as readonly Model[]) : [];
+    return models.length === 0 ? [] : [[output, models] as const];
+  });
+  const writes = entries.length === 0 ? "A write is defined for no output" : `A write is defined for ${tokensByModels(entries)}`;
+  return `${has}. ${writes}; a write to another output, or on another model, is refused as unsupported`;
 }
 
 /** `a, b or c`. */
