@@ -2,6 +2,7 @@
 // named arguments it accepts. The parser and help read this table and nothing
 // else, so a command or argument exists in both or in neither.
 
+import { LEVEL_TAPS, METER_BUSES, METER_PROCESSORS } from "@urx/device-control/catalog";
 import { bandsOf } from "../values.js";
 import {
   bandHelp,
@@ -204,6 +205,59 @@ function settingCommands(setting: SettingBinding): CommandSpec[] {
   ];
 }
 
+/**
+ * The meter watches (F10-M-A, M6): one point each, in the shell and the console
+ * only. Which arguments go together is checked when the command runs; the
+ * tokens come from urx-device's meter catalog.
+ */
+function meterCommands(): CommandSpec[] {
+  const modes: Mode[] = ["one-shot", "console"];
+  const tail = [SETTING_DEVICE, WATCH_JSON, VERBOSE_FLAG];
+  const channel: ArgumentSpec = {
+    name: "channel",
+    kind: "value",
+    placeholder: "<n>",
+    description: "A channel, numbered as the setting commands number it: a stereo channel by its first number",
+  };
+  const taps = (family: keyof typeof LEVEL_TAPS) => Object.keys(LEVEL_TAPS[family]).join(", ");
+  return [
+    command({
+      path: ["meter", "level", "watch"],
+      summary: "Watch the level at one meter point: each reading the device sends, at most 10 rows a second, until Ctrl+C",
+      modes,
+      arguments: [
+        { ...channel, description: `${channel.description}; with --tap` },
+        { name: "bus", kind: "value", placeholder: "<bus>", description: `A bus, with --tap: ${METER_BUSES.join(", ")}` },
+        {
+          name: "tap",
+          kind: "value",
+          placeholder: "<tap>",
+          description: `Where on the channel or bus: a mono channel's ${taps("mono")}; a stereo channel's ${taps("stereo")}; stereo's ${taps("stereoBus")}; a MIX bus's ${taps("mix")}; an FX bus's ${taps("fx")}; stream's ${taps("stream")}; a MONITOR's ${taps("monitor")}`,
+        },
+        { name: "point", kind: "value", placeholder: "cue|oscillator", description: "A point with no channel, bus or tap" },
+        ...tail,
+      ],
+    }),
+    command({
+      path: ["meter", "reduction", "watch"],
+      summary: "Watch the gain reduction at one meter point: each reading the device sends, at most 10 rows a second, until Ctrl+C",
+      modes,
+      arguments: [
+        { ...channel, description: `${channel.description}; with --processor` },
+        { name: "processor", kind: "value", placeholder: METER_PROCESSORS.join("|"), description: "The channel's processor: gate or comp on a mono channel, ducker on a stereo one" },
+        {
+          name: "engine",
+          kind: "value",
+          placeholder: "input-insert|output-insert",
+          description: "A shared Insert-FX engine, whichever channel or bus holds it: input-insert, or output-insert with --band",
+        },
+        { name: "band", kind: "value", placeholder: "1|2|3", description: "The output engine's measurement position: 1 for a single-band effect; 1, 2 and 3 for Multi-band Comp's low, mid and high" },
+        ...tail,
+      ],
+    }),
+  ];
+}
+
 const lowerFirst = (text: string) => text.charAt(0).toLowerCase() + text.slice(1);
 
 /** Every command, in the order help lists them. */
@@ -258,6 +312,7 @@ export const COMMANDS: readonly CommandSpec[] = Object.freeze([
     },
   }),
   ...SETTING_BINDINGS.flatMap(settingCommands),
+  ...meterCommands(),
 ]);
 
 /** Whether an argument is accepted in a mode: the command's modes, narrowed by the argument's own. */

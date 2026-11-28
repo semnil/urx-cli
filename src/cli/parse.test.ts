@@ -157,6 +157,8 @@ describe("modes", () => {
       "device use": ["device", "use", "--id", "x"],
       exit: ["exit"],
       run: ["run", "f"],
+      "meter level watch": ["meter", "level", "watch", "--point", "cue"],
+      "meter reduction watch": ["meter", "reduction", "watch", "--engine", "input-insert"],
     };
     // Each setting command, with its required target (a band setting's band too) and value; a
     // read-only setting has no set, and every setting has a watch.

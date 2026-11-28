@@ -18,7 +18,8 @@ import {
   type TransportRequest,
   type TransportSubscription,
 } from "@urx/device-control/operations";
-import type { NotificationRouter, Route } from "./notifications.js";
+import type { MeterAddress } from "@urx/device-control/catalog";
+import type { Deliver, NotificationRouter, Route } from "./notifications.js";
 
 /** The addon's per-operation owner (K37). */
 export interface NativeOperation {
@@ -280,12 +281,25 @@ export class AddonTransport implements Transport {
     operation: TransportOperation,
     deliver: (notification: TransportNotification) => void,
   ): TransportSubscription {
+    const native = addresses.map((address) => ({ family: "parameter", paramId: address.paramId, x: address.x, y: address.y }) as const);
+    return this.#subscribe(native, operation, (routed) => deliver(routed.notification));
+  }
+
+  /**
+   * Admits a subscription to meter `addresses` (F10-M, K11), the CLI's own:
+   * urx-device's Transport subscribes to parameters only. Each reading comes
+   * with its PC receipt time, which is its observation time (O5).
+   */
+  prepareMeterSubscription(addresses: readonly MeterAddress[], operation: TransportOperation, deliver: Deliver): TransportSubscription {
+    const native = addresses.map((address) => ({ family: "meter", meterId: address.meterId, x: address.x }) as const);
+    return this.#subscribe(native, operation, deliver);
+  }
+
+  #subscribe(addresses: readonly NativeSubscriptionAddress[], operation: TransportOperation, deliver: Deliver): TransportSubscription {
     if (!(operation instanceof AdapterOperation) || !this.#operations.has(operation)) throw untrusted("admission");
     let record: unknown;
     try {
-      record = this.#connection.prepareSubscription(
-        addresses.map((address) => ({ family: "parameter", paramId: address.paramId, x: address.x, y: address.y })),
-      );
+      record = this.#connection.prepareSubscription(addresses);
     } catch {
       throw untrusted("admission");
     }
@@ -295,7 +309,7 @@ export class AddonTransport implements Transport {
     const native = outcome.value;
     let route: Route;
     try {
-      route = this.#notifications.route(native.token, (routed) => deliver(routed.notification));
+      route = this.#notifications.route(native.token, deliver);
     } catch {
       // A token the router already knows cannot be told apart: give this one up.
       try {

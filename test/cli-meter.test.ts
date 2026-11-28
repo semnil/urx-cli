@@ -1,0 +1,344 @@
+// Meter watches through the built CLI, the addon and the production Rust
+// transport, against a controlled local peer (K30) that pushes meter readings:
+// the selection checked before discovery, the point from urx-device's catalog,
+// rows once every side has a new reading and no faster than the interval (M7),
+// omissions per side (O15), the reception deadlines (M8) and the release of
+// the subscription. Needs `pnpm build` and `pnpm build:native`.
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { startPeer, type Peer, type PeerUnit } from "./device-center-peer.js";
+
+const dist = new URL("../dist/", import.meta.url);
+
+let peer: Peer | undefined;
+afterEach(async () => {
+  await peer?.close();
+  peer = undefined;
+});
+
+function interrupts() {
+  const handlers = new Set<(count: number) => void>();
+  let count = 0;
+  return {
+    value: { subscribe: (handler: (count: number) => void) => (handlers.add(handler), () => handlers.delete(handler)) },
+    send: () => {
+      count += 1;
+      for (const handler of [...handlers]) handler(count);
+    },
+  };
+}
+
+/** Standard output whose writes a test can hold by index, each with the time it started. */
+function output() {
+  const chunks: string[] = [];
+  const started: number[] = [];
+  const held = new Map<number, () => void>();
+  const control = {
+    chunks,
+    started,
+    hold: new Set<number>(),
+    release(index: number) {
+      held.get(index)?.();
+      held.delete(index);
+    },
+    stream: {
+      write: (chunk: string, done: (error?: Error | null) => void) => {
+        const index = started.length;
+        started.push(performance.now());
+        const finish = () => {
+          chunks.push(chunk);
+          done(null);
+        };
+        if (control.hold.has(index)) held.set(index, finish);
+        else finish();
+        return true;
+      },
+    },
+  };
+  return control;
+}
+
+interface Options {
+  readonly interrupts?: ReturnType<typeof interrupts>;
+  readonly stdout?: ReturnType<typeof output>;
+  /** The row interval and reception deadline; 5 ms and 300 ms unless a test measures the real ones. */
+  readonly timing?: { readonly intervalMs: number; readonly deadlineMs: number } | null;
+}
+
+async function urx(args: string[], listPort: number, options: Options = {}) {
+  const { main } = (await import(new URL("main.js", dist).href)) as typeof import("../src/main.js");
+  const { BUILD_INFO } = (await import(new URL("build-info.js", dist).href)) as typeof import("../src/build-info.js");
+  const stdout = options.stdout ?? output();
+  const stderr: string[] = [];
+  const exit = await main(args, {
+    stdout: stdout.stream,
+    stderr: { write: (chunk: string, done: (error?: Error | null) => void) => (stderr.push(chunk), done(null), true) },
+    build: BUILD_INFO,
+    runtime: { version: process.versions.node, platform: process.platform, arch: process.arch },
+    device: {
+      interrupts: options.interrupts?.value ?? { subscribe: () => () => {} },
+      now: () => performance.now(),
+      listPort,
+      ...(options.timing === null ? {} : { meterTiming: options.timing ?? { intervalMs: 5, deadlineMs: 300 } }),
+    },
+  });
+  return { exit, stdout: stdout.chunks.join(""), stderr: stderr.join("") };
+}
+
+const UNIT = { id: "<id-a>", model: "URX44", firmware: "1.5.0.1" };
+const records = (text: string) => text.split("\n").filter((line) => line !== "").map((line) => JSON.parse(line) as Record<string, any>);
+const until = (check: () => void) => vi.waitFor(check, { timeout: 5000 });
+
+async function unit(settings: Partial<PeerUnit> = {}) {
+  peer = await startPeer([{ ...UNIT, ...settings }]);
+  return peer;
+}
+
+/** The registration requests of meter `uri`. */
+const registered = (at: Peer, uri: string) => at.requests.filter((line) => line.startsWith(`<id-a> post ${uri}?operation=`)).map((line) => line.slice(line.indexOf("=") + 1));
+const rows = (stdout: ReturnType<typeof output>) => stdout.chunks.length;
+
+describe("a meter watch (F10-M-A, M6–M8, O15)", () => {
+  it("show each new reading of a mono point, over included, and end on Ctrl+C, releasing the subscription", async () => {
+    const at = await unit();
+    const interrupt = interrupts();
+    const stdout = output();
+    const pending = urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--json"], at.listPort, { interrupts: interrupt, stdout });
+    await until(() => expect(registered(at, "/vd/meters/115:0")).toEqual(["regist"]));
+    at.notify("<id-a>", "/vd/meters/115:0", -125);
+    await until(() => expect(rows(stdout)).toBe(1));
+    at.notify("<id-a>", "/vd/meters/115:0", 32767);
+    await until(() => expect(rows(stdout)).toBe(2));
+    // An unchanged reading, newly received, is a row too.
+    at.notify("<id-a>", "/vd/meters/115:0", 32767);
+    await until(() => expect(rows(stdout)).toBe(3));
+    interrupt.send();
+    const result = await pending;
+    expect(result.exit).toBe(130);
+    const lines = records(result.stdout);
+    expect(lines.map((line) => line.type)).toEqual(["observation", "observation", "observation", "result"]);
+    expect(lines[0]).toEqual({
+      type: "observation",
+      command: "meter level watch",
+      data: {
+        mode: "execute",
+        device: { id: "<id-a>", model: "URX44" },
+        target: { channel: 1, tap: "post" },
+        reading: { value: -12.5, state: "finite", unit: "dBFS", observed_at: expect.any(String) },
+        omitted_total: { value: 0 },
+      },
+      error: null,
+    });
+    expect(lines[1]?.data.reading).toMatchObject({ value: null, state: "over", unit: "dBFS" });
+    expect(lines[3]).toMatchObject({ type: "result", data: { reading: null, omitted_total: { value: 0 } }, error: { code: "interrupted" } });
+    expect(registered(at, "/vd/meters/115:0")).toEqual(["regist", "unregist"]);
+    // No setting is read or written.
+    expect(at.requests.filter((line) => line.includes("/vd/parameters/"))).toEqual([]);
+  });
+
+  it("start a stereo point once both sides have a reading, then write a row only once both have a new one, a lone new side omitted at the end", async () => {
+    const at = await unit();
+    const interrupt = interrupts();
+    const stdout = output();
+    const pending = urx(["meter", "level", "watch", "--bus", "stereo", "--tap", "post", "--json"], at.listPort, { interrupts: interrupt, stdout });
+    await until(() => expect(registered(at, "/vd/meters/125:1")).toEqual(["regist"]));
+    at.notify("<id-a>", "/vd/meters/125:0", -100);
+    at.notify("<id-a>", "/vd/meters/125:0", -110); // replaces the left reading no row showed
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(rows(stdout)).toBe(0);
+    at.notify("<id-a>", "/vd/meters/125:1", -200);
+    await until(() => expect(rows(stdout)).toBe(1));
+    at.notify("<id-a>", "/vd/meters/125:1", -210); // the right side alone: no row
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(rows(stdout)).toBe(1);
+    interrupt.send();
+    const result = await pending;
+    const lines = records(result.stdout);
+    expect(lines[0]?.data.reading.components).toEqual({
+      left: { value: -11, state: "finite", unit: "dBFS", observed_at: expect.any(String) },
+      right: { value: -20, state: "finite", unit: "dBFS", observed_at: expect.any(String) },
+    });
+    expect(lines[0]?.data.omitted_total).toEqual({ left: 1, right: 0 });
+    expect(lines[1]).toMatchObject({ type: "result", data: { omitted_total: { left: 1, right: 1 } } });
+    expect(registered(at, "/vd/meters/125:0")).toEqual(["regist", "unregist"]);
+  });
+
+  it("keep only each side's latest reading while a row is being written, counting the ones replaced", async () => {
+    const at = await unit();
+    const interrupt = interrupts();
+    const stdout = output();
+    stdout.hold.add(0);
+    const pending = urx(["meter", "reduction", "watch", "--channel", "1", "--processor", "comp", "--json"], at.listPort, { interrupts: interrupt, stdout });
+    await until(() => expect(registered(at, "/vd/meters/110:0")).toEqual(["regist"]));
+    at.notify("<id-a>", "/vd/meters/110:0", -10);
+    await until(() => expect(stdout.started).toHaveLength(1));
+    for (const value of [-20, -30, -40]) at.notify("<id-a>", "/vd/meters/110:0", value);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    stdout.release(0);
+    await until(() => expect(rows(stdout)).toBe(2));
+    // No reduction reported (32767) is 0 dB, never over.
+    at.notify("<id-a>", "/vd/meters/110:0", 32767);
+    await until(() => expect(rows(stdout)).toBe(3));
+    interrupt.send();
+    const lines = records((await pending).stdout);
+    expect(lines.map((line) => [line.data.reading?.value ?? null, line.data.omitted_total.value])).toEqual([
+      [-1, 0],
+      [-4, 2],
+      [0, 2],
+      [null, 2],
+    ]);
+    expect(lines[2]?.data.reading).toMatchObject({ state: "finite", unit: "dB" });
+  });
+
+  it("end with meter_timeout when the first readings, or any side's next one, do not arrive in time (M8)", async () => {
+    const at = await unit();
+    const first = await urx(["meter", "level", "watch", "--point", "oscillator", "--json"], at.listPort);
+    expect(first.exit).toBe(1);
+    expect(records(first.stdout)).toEqual([
+      expect.objectContaining({ type: "result", data: expect.objectContaining({ target: { point: "oscillator" }, reading: null, omitted_total: { value: 0 } }), error: expect.objectContaining({ code: "meter_timeout" }) }),
+    ]);
+    expect(registered(at, "/vd/meters/135:0")).toEqual(["regist", "unregist"]);
+    // The right side stops while the left goes on, and another point's readings refresh nothing.
+    const stdout = output();
+    const pending = urx(["meter", "level", "watch", "--point", "cue", "--json"], at.listPort, { stdout });
+    await until(() => expect(registered(at, "/vd/meters/128:1")).toEqual(["regist"]));
+    at.notify("<id-a>", "/vd/meters/128:0", -300);
+    at.notify("<id-a>", "/vd/meters/128:1", -300);
+    await until(() => expect(rows(stdout)).toBe(1));
+    const timer = setInterval(() => {
+      at.notify("<id-a>", "/vd/meters/128:0", -301);
+      at.notify("<id-a>", "/vd/meters/135:0", -301);
+    }, 50);
+    const gap = await pending;
+    clearInterval(timer);
+    expect(gap.exit).toBe(1);
+    expect(records(gap.stdout).at(-1)).toMatchObject({ type: "result", error: { code: "meter_timeout" } });
+  });
+
+  it("keep a watch going past the deadline while each side keeps sending (M8)", async () => {
+    const at = await unit();
+    const interrupt = interrupts();
+    const pending = urx(["meter", "level", "watch", "--channel", "3", "--tap", "pre-eq", "--json"], at.listPort, { interrupts: interrupt });
+    await until(() => expect(registered(at, "/vd/meters/111:2")).toEqual(["regist"]));
+    // Silence at the floor, sent again and again, is reception: 700 ms of it outlasts the 300 ms deadline.
+    for (let i = 0; i < 14; i += 1) {
+      at.notify("<id-a>", "/vd/meters/111:2", -1280);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    interrupt.send();
+    const result = await pending;
+    expect(result.exit).toBe(130);
+    expect(records(result.stdout)[0]?.data.reading).toMatchObject({ value: -128, state: "finite" });
+  });
+
+  it("end with invalid_response on a reading outside the meter's codes", async () => {
+    const at = await unit();
+    const pending = urx(["meter", "level", "watch", "--channel", "1", "--tap", "input", "--json"], at.listPort);
+    await until(() => expect(registered(at, "/vd/meters/100:0")).toEqual(["regist"]));
+    at.notify("<id-a>", "/vd/meters/100:0", 5);
+    const result = await pending;
+    expect(result.exit).toBe(1);
+    expect(records(result.stdout)).toEqual([expect.objectContaining({ type: "result", error: expect.objectContaining({ code: "invalid_response" }) })]);
+    expect(registered(at, "/vd/meters/100:0")).toEqual(["regist", "unregist"]);
+  });
+
+  it("write rows no faster than every 100 ms, with only new readings (M7)", async () => {
+    const at = await unit();
+    const interrupt = interrupts();
+    const stdout = output();
+    const pending = urx(["meter", "level", "watch", "--channel", "2", "--tap", "post", "--json"], at.listPort, { interrupts: interrupt, stdout, timing: null });
+    await until(() => expect(registered(at, "/vd/meters/115:1")).toEqual(["regist"]));
+    for (let i = 0; i < 30; i += 1) {
+      at.notify("<id-a>", "/vd/meters/115:1", -100 - i);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    interrupt.send();
+    const result = await pending;
+    expect(result.exit).toBe(130);
+    const gaps = stdout.started.slice(1).map((time, i) => time - (stdout.started[i] as number));
+    // The last write is the terminal result, which no interval holds.
+    for (const gap of gaps.slice(0, -1)) expect(gap).toBeGreaterThanOrEqual(99);
+    const lines = records(result.stdout);
+    expect(lines.length).toBeLessThan(8);
+    expect(lines.at(-2)?.data.reading.value).toBe(-12.9);
+  });
+
+  it("show the readings to a person, a stereo point's sides each with its time", async () => {
+    const at = await unit();
+    const interrupt = interrupts();
+    const stdout = output();
+    const pending = urx(["meter", "level", "watch", "--channel", "5", "--tap", "post"], at.listPort, { interrupts: interrupt, stdout });
+    await until(() => expect(registered(at, "/vd/meters/120:1")).toEqual(["regist"]));
+    at.notify("<id-a>", "/vd/meters/120:0", -60);
+    at.notify("<id-a>", "/vd/meters/120:1", 32767);
+    await until(() => expect(rows(stdout)).toBe(1));
+    interrupt.send();
+    const result = await pending;
+    expect(result.stdout).toMatch(/^channel 5 post: left -6 dBFS \(observed [^)]+\), right over \(observed [^)]+\); omitted so far: left 0, right 0\nchannel 5 post: watch ended; omitted in total: left 0, right 0\n$/);
+  });
+
+  it("refuse a selection before looking for a device, and a point the model lacks before registering", async () => {
+    const at = await unit();
+    for (const args of [
+      ["meter", "level", "watch"],
+      ["meter", "level", "watch", "--channel", "1", "--bus", "stereo", "--tap", "post"],
+      ["meter", "level", "watch", "--channel", "1"],
+      ["meter", "level", "watch", "--point", "cue", "--tap", "post"],
+      ["meter", "level", "watch", "--channel", "1", "--tap", "after"],
+      ["meter", "level", "watch", "--bus", "line", "--tap", "post"],
+      ["meter", "level", "watch", "--point", "phones"],
+      ["meter", "level", "watch", "--channel", "x", "--tap", "post"],
+      ["meter", "reduction", "watch", "--channel", "1"],
+      ["meter", "reduction", "watch", "--channel", "1", "--processor", "gate", "--band", "1"],
+      ["meter", "reduction", "watch", "--engine", "output-insert"],
+      ["meter", "reduction", "watch", "--engine", "input-insert", "--band", "1"],
+      ["meter", "reduction", "watch", "--engine", "output-insert", "--band", "4"],
+      ["meter", "reduction", "watch", "--engine", "output-insert", "--band", "1", "--processor", "comp"],
+    ]) {
+      const result = await urx([...args, "--json"], at.listPort);
+      expect(result.exit, args.join(" ")).toBe(2);
+      expect(records(result.stdout), args.join(" ")).toEqual([expect.objectContaining({ data: expect.objectContaining({ device: null, reading: null }), error: expect.objectContaining({ code: "invalid_input" }) })]);
+    }
+    expect(at.requests).toEqual([]);
+    for (const args of [
+      ["meter", "level", "watch", "--channel", "5", "--tap", "pre-gate"],
+      ["meter", "level", "watch", "--bus", "stream", "--tap", "pre-eq"],
+      ["meter", "reduction", "watch", "--channel", "5", "--processor", "comp"],
+      ["meter", "reduction", "watch", "--channel", "1", "--processor", "ducker"],
+    ]) {
+      const result = await urx([...args, "--json"], at.listPort);
+      expect(records(result.stdout)[0]?.error.code, args.join(" ")).toBe("unsupported_operation");
+    }
+    expect(at.requests.filter((line) => line.includes("/vd/meters/"))).toEqual([]);
+  });
+
+  it("report a refused release of the subscription beside the watch's own end", async () => {
+    const at = await unit({ registrationResponses: { "/vd/meters/115:0?operation=unregist": 404 } });
+    const interrupt = interrupts();
+    const stdout = output();
+    const pending = urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--json"], at.listPort, { interrupts: interrupt, stdout });
+    await until(() => expect(registered(at, "/vd/meters/115:0")).toEqual(["regist"]));
+    at.notify("<id-a>", "/vd/meters/115:0", -125);
+    await until(() => expect(rows(stdout)).toBe(1));
+    interrupt.send();
+    const result = await pending;
+    expect(result.exit).toBe(130);
+    expect(records(result.stdout).at(-1)).toMatchObject({ type: "result", error: { code: "interrupted" } });
+    // The watch releases its own subscription before the connection closes, and reports that release's refusal.
+    expect(result.stderr).toContain("urx: also: device_rejected: The device rejected the request while its response was awaited.\n");
+  });
+
+  it("watch a shared Insert-FX engine by its engine and band alone", async () => {
+    const at = await unit();
+    const interrupt = interrupts();
+    const stdout = output();
+    const pending = urx(["meter", "reduction", "watch", "--engine", "output-insert", "--band", "2", "--json"], at.listPort, { interrupts: interrupt, stdout });
+    await until(() => expect(registered(at, "/vd/meters/133:1")).toEqual(["regist"]));
+    at.notify("<id-a>", "/vd/meters/133:1", -55);
+    await until(() => expect(rows(stdout)).toBe(1));
+    interrupt.send();
+    const lines = records((await pending).stdout);
+    expect(lines[0]?.data).toMatchObject({ target: { engine: "output-insert", band: 2 }, reading: { value: -5.5, state: "finite", unit: "dB" } });
+  });
+});

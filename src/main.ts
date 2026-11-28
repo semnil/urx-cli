@@ -26,6 +26,8 @@ export interface DeviceIo {
   readonly listPort?: number;
   /** The wait between a watch's reads, for tests; 1 second when absent (M4). */
   readonly watchIntervalMs?: number;
+  /** A meter watch's row interval and reception deadline, for tests; 100 ms and 3 seconds when absent (M7, M8). */
+  readonly meterTiming?: { readonly intervalMs: number; readonly deadlineMs: number };
 }
 
 export interface Io {
@@ -65,7 +67,8 @@ export async function main(args: readonly string[], io: Io): Promise<number> {
     case "command": {
       const path = parsed.command.path.join(" ");
       const setting = settingCommandOf(parsed.command.path);
-      if (path === "device list" || setting !== undefined) {
+      const meter = path === "meter level watch" ? "level" : path === "meter reduction watch" ? "reduction" : undefined;
+      if (path === "device list" || setting !== undefined || meter !== undefined) {
         const device = io.device ?? { interrupts: processInterrupts(), now: () => performance.now() };
         // From here until the result is written, Ctrl+C belongs to the command.
         const interruption = new CommandInterruption(device.interrupts);
@@ -74,12 +77,13 @@ export async function main(args: readonly string[], io: Io): Promise<number> {
             { stderr: io.stderr, verbose: parsed.arguments.has("verbose"), build: io.build, runtime: io.runtime, now: device.now, interruption },
             path,
           );
-          const modules = await interruption.race(Promise.all([import("./device-list.js"), import("./setting.js"), import("./native/addon.js")]));
+          const modules = await interruption.race(Promise.all([import("./device-list.js"), import("./setting.js"), import("./meter.js"), import("./native/addon.js")]));
           if (modules === ABANDONED) return EXIT.interrupted;
-          const [{ runDeviceList }, { runSetting }, { expectedIdentity, openAddon }] = modules;
+          const [{ runDeviceList }, { runSetting }, { runMeter }, { expectedIdentity, openAddon }] = modules;
           const addon = device.addon ?? (() => openAddon(expectedIdentity(io.build)));
           const json = parsed.arguments.has("json");
           const shared = { stdout: io.stdout, diagnostics, addon, interruption, listPort: device.listPort };
+          if (meter !== undefined) return await runMeter({ ...shared, meterTiming: device.meterTiming }, { kind: meter, arguments: parsed.arguments }, json);
           if (setting === undefined) return await runDeviceList(shared, json);
           return await runSetting({ ...shared, watchIntervalMs: device.watchIntervalMs }, { binding: setting.binding, verb: setting.verb, arguments: parsed.arguments }, json);
         } finally {
