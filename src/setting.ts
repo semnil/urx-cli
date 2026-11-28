@@ -47,11 +47,13 @@ export interface SettingRequest {
   readonly arguments: ReadonlyMap<string, string | true>;
 }
 
-/** A setting's target as urx-device takes it: a jack, an input source, or a channel with its side or band. */
+/** A setting's target as urx-device takes it: a jack, an input source, a channel with its side or band, a send or a bus. */
 type Target =
   | { readonly input: number }
   | { readonly source: string }
-  | { readonly channel: number; readonly side?: "left" | "right"; readonly band?: string };
+  | { readonly channel: number; readonly side?: "left" | "right"; readonly band?: string }
+  | { readonly source: string; readonly destination: string }
+  | { readonly bus: string };
 
 /**
  * A channel or jack number: ASCII digits, leading zeros allowed (C6, C12),
@@ -74,6 +76,22 @@ function targetOf(request: SettingRequest): Target | ResultError {
     const input = numberOf(request.arguments.get("input"));
     if (input === undefined) return { code: "invalid_input", message: "--input takes an input jack number." };
     return { input };
+  }
+  if (binding.target === "send") {
+    // Closed lists of tokens (F05-S): one no rule names is refused here; a pair without a send, by urx-device.
+    const rule = settingDefinitions[binding.setting].rule as { readonly knownSources?: readonly string[]; readonly knownDestinations?: readonly string[] };
+    const source = request.arguments.get("source");
+    const destination = request.arguments.get("destination");
+    if (typeof source !== "string" || !(rule.knownSources ?? []).includes(source)) return { code: "invalid_input", message: "--source takes channel-N, fx-1 or fx-2." };
+    if (typeof destination !== "string" || !(rule.knownDestinations ?? []).includes(destination)) return { code: "invalid_input", message: "--destination takes mix-1, mix-2, fx-1 or fx-2." };
+    return { source, destination };
+  }
+  if (binding.target === "bus") {
+    // A closed list of tokens (F05-B): one no rule names is refused here; a bus without the setting, by urx-device.
+    const known = (settingDefinitions[binding.setting].rule as { readonly known?: readonly string[] }).known ?? [];
+    const bus = request.arguments.get("bus");
+    if (typeof bus !== "string" || !known.includes(bus)) return { code: "invalid_input", message: `--bus takes ${alternatives(known)}.` };
+    return { bus };
   }
   if (binding.target === "source") {
     // A closed list of tokens (F03-G): one no model has is refused here; one the model lacks, by urx-device.
@@ -101,9 +119,11 @@ function targetOf(request: SettingRequest): Target | ResultError {
 const sourceTokensOf = (setting: SettingBinding["setting"]): readonly string[] =>
   Object.keys((settingDefinitions[setting].rule as { readonly sources?: Readonly<Record<string, unknown>> }).sources ?? {});
 
-/** How a person reads a target: `input 1`, `source aux`, `channel 5 left`, `channel 1 band low`. */
+/** How a person reads a target: `input 1`, `source aux`, `channel 5 left`, `channel 1 band low`, `send channel-1 to mix-1`, `bus fx-1`. */
 function targetText(target: Target): string {
   if ("input" in target) return `input ${target.input}`;
+  if ("destination" in target) return `send ${target.source} to ${target.destination}`;
+  if ("bus" in target) return `bus ${target.bus}`;
   if ("source" in target) return `source ${target.source}`;
   return `channel ${target.channel}${target.side === undefined ? "" : ` ${target.side}`}${target.band === undefined ? "" : ` band ${target.band}`}`;
 }

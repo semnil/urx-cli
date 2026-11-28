@@ -9,10 +9,11 @@ export type SettingVerb = "get" | "set";
 
 /**
  * The target arguments a setting takes: a physical jack (F02-B), a digital
- * input source (F03-G), a mono pair by its first channel (F03-J), or a
- * channel (C12) with its side or one of its bands where the setting has one.
+ * input source (F03-G), a mono pair by its first channel (F03-J), a channel
+ * (C12) with its side or one of its bands where the setting has one, a send
+ * by its source and destination (F05-S), or a bus (F05-B).
  */
-export type TargetSyntax = "input" | "source" | "pair" | "channel" | "channel-side" | "channel-band";
+export type TargetSyntax = "input" | "source" | "pair" | "channel" | "channel-side" | "channel-band" | "send" | "bus";
 
 export interface SettingBinding {
   /** The command path before its verb, such as `channel fader`. */
@@ -41,7 +42,7 @@ const binding = (spec: SettingBinding): SettingBinding => {
 const ruled = (path: readonly string[], setting: SettingId, target: TargetSyntax, summary: string): SettingBinding =>
   binding({ path, setting, target, summary, ...settingValueHelp(setting) });
 
-/** Every bound setting, in the order help lists them (F02-B, F03-G, F03-H to F03-K, F03-R, then F04). */
+/** Every bound setting, in the order help lists them (F02-B, F03-G, F03-H to F03-K, F03-R, F04, then F05). */
 export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
   // The physical MIC/LINE jacks (F02-B): the jack, not a channel routed from it.
   ruled(["input", "gain"], "input.gain", "input", "The gain of a physical input jack; turning HI-Z or Clip Safe on can change it on the device"),
@@ -151,6 +152,21 @@ export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
   ruled(["channel", "ducker", "attack"], "channel.ducker.attack", "channel", "The channel's DUCKER attack time"),
   ruled(["channel", "ducker", "decay"], "channel.ducker.decay", "channel", "The channel's DUCKER decay time"),
   ruled(["channel", "ducker", "key-source"], "channel.ducker.key-source", "channel", "The key source of the channel's DUCKER; none selects no key source"),
+  // Sends (F05-S-A): one existing send, by its source and destination; no BUS Type, Pan Link or PAN/BAL is read first.
+  ruled(["send", "on"], "send.on", "send", "A send on or off"),
+  ruled(["send", "level"], "send.level", "send", "A send's level; while the destination MIX's type is fixed, a level can be stored without changing what is heard"),
+  ruled(["send", "pan"], "send.pan", "send", "A send's pan; with Pan Link on, a change can move the source's own pan or balance on the device"),
+  ruled(["send", "tap"], "send.tap", "send", "Whether a send is taken before or after the source's fader"),
+  // Buses (F05-B-A) and a channel's STEREO assignment.
+  ruled(["bus", "on"], "bus.on", "bus", "A bus master on or off, apart from its effect's bypass and its STEREO assignment"),
+  ruled(["bus", "fader"], "bus.fader", "bus", "A bus master fader level"),
+  ruled(["bus", "balance"], "bus.balance", "bus", "A bus master balance, left to right"),
+  ruled(["bus", "type"], "bus.type", "bus", "The type of a MIX bus, vari or fixed"),
+  ruled(["bus", "pan-link"], "bus.pan-link", "bus", "Pan Link of a MIX bus on or off; turning it on can move its send pans to the sources' pan or balance on the device"),
+  ruled(["bus", "stereo-assign"], "bus.stereo-assign", "bus", "Whether a MIX or FX bus is assigned to STEREO, apart from its master on switch"),
+  ruled(["bus", "name"], "bus.name", "bus", "A bus's name, a display value that never renames its --bus token"),
+  ruled(["bus", "color"], "bus.color", "bus", "A bus's color"),
+  ruled(["channel", "stereo-assign"], "channel.stereo-assign", "channel", "Whether the channel is assigned to STEREO, apart from its on switch, fader and pan"),
 ]);
 
 /** Whether a setting can be written: a read-only one has no `set` command. */
@@ -241,6 +257,96 @@ export function pairHelp(setting: SettingId): string {
   const primaries = (settingDefinitions[setting].rule as { readonly primaries: Readonly<Record<string, readonly number[]>> }).primaries;
   return `The first channel of a mono pair: ${byModel((model) => (primaries[model] ?? []).map((first) => `${first} (CH ${first}/${first + 1})`))}. The pair's second channel, and a stereo channel, do not have this setting`;
 }
+
+/** A send route of the shared rule (F05-S): its source kind, destination kind and write gate. */
+interface SendRoute {
+  readonly from: "mono" | "stereo" | "fx";
+  readonly to: "mix" | "fx";
+  readonly write: boolean | readonly Model[] | Readonly<Record<string, readonly (readonly [number, number])[]>>;
+}
+
+/** A send setting's shared rule: the tokens it reads, and its routes. */
+interface SendRule {
+  readonly knownSources: readonly string[];
+  readonly knownDestinations: readonly string[];
+  readonly routes: readonly SendRoute[];
+}
+
+const sendRuleOf = (setting: SettingId): SendRule => settingDefinitions[setting].rule as unknown as SendRule;
+
+const FROM: Readonly<Record<SendRoute["from"], string>> = { mono: "a mono channel", stereo: "a stereo channel", fx: "fx-1 or fx-2" };
+const TO: Readonly<Record<SendRoute["to"], string>> = { mix: "mix-1 or mix-2", fx: "fx-1 or fx-2" };
+
+/**
+ * The help text of a send's `--source`, from the shared channel lists (C12):
+ * each model's channels as `channel-N`, and the FX returns.
+ */
+export function sendSourceHelp(): string {
+  const channels = byModel((model) => [...(MONO_CHANNELS[model] as readonly number[]), ...(STEREO_CHANNELS[model] as readonly number[])].sort((a, b) => a - b));
+  return `The send's source: channel-N, a channel by its number (a stereo channel by its first): N is ${channels}; or fx-1 or fx-2, an FX return`;
+}
+
+/**
+ * The help text of a send's `--destination`, from the shared routes (F05-S):
+ * the sends the setting has, and for `set` the sends and models a write is
+ * defined for; another is refused as unsupported.
+ */
+export function sendDestinationHelp(setting: SettingId, verb: SettingVerb): string {
+  const { routes } = sendRuleOf(setting);
+  const has = `The send's destination, mix-1, mix-2, fx-1 or fx-2. This setting has the sends from ${all(routes.map((route) => `${FROM[route.from]} to ${TO[route.to]}`))}; another send is refused as unsupported`;
+  if (verb === "get") return has;
+  const everywhere: string[] = [];
+  const some = new Map<string, string[]>();
+  const add = (models: readonly Model[], phrase: string) => {
+    if (models.length === MODELS.length) everywhere.push(phrase);
+    else {
+      const key = all(MODELS.filter((model) => models.includes(model)));
+      some.set(key, [...(some.get(key) ?? []), phrase]);
+    }
+  };
+  for (const route of routes) {
+    if (route.write === true) add(MODELS, `${FROM[route.from]} to ${TO[route.to]}`);
+    else if (Array.isArray(route.write)) add(route.write as readonly Model[], `${FROM[route.from]} to ${TO[route.to]}`);
+    else if (typeof route.write === "object") {
+      for (const model of MODELS) {
+        const pairs = (route.write as Readonly<Record<string, readonly (readonly [number, number])[]>>)[model] ?? [];
+        // The source's index on the model: a mono or stereo channel's place in its list, or an FX return's number less one.
+        const source = (y: number) =>
+          route.from === "fx" ? `fx-${y + 1}` : `channel-${(route.from === "mono" ? MONO_CHANNELS : STEREO_CHANNELS)[model][y] as number}`;
+        const bySource = new Map<string, string[]>();
+        for (const [y, number] of pairs) bySource.set(source(y), [...(bySource.get(source(y)) ?? []), `${route.to}-${number}`]);
+        for (const [from, destinations] of bySource) add([model], `${from} to ${all(destinations)}`);
+      }
+    }
+  }
+  const written = [...(everywhere.length === 0 ? [] : [`${all(everywhere)} on every model`]), ...[...some].map(([models, phrases]) => `${all(phrases)} on ${models}`)];
+  const writes = written.length === 0 ? "A write is defined for no send" : `A write is defined for ${written.join("; ")}`;
+  return `${has}. ${writes}; a write to another send, or on another model, is refused as unsupported`;
+}
+
+/** A bus setting's shared rule: the buses it has, each with its write gate. */
+type BusAddresses = Readonly<Record<string, { readonly write: boolean | readonly Model[] }>>;
+
+/**
+ * The help text of `--bus`, from the shared rule (F05-B): the buses the
+ * setting has, and for `set` the buses and models a write is defined for.
+ */
+export function busHelp(setting: SettingId, verb: SettingVerb): string {
+  const address = (settingDefinitions[setting].rule as unknown as { readonly address: BusAddresses }).address;
+  const buses = Object.keys(address);
+  const has = `The bus, one this setting has: ${alternativesOf(buses)}; another bus is refused as unsupported`;
+  if (verb === "get") return has;
+  const entries = buses.flatMap((bus) => {
+    const write = address[bus]?.write;
+    const models = write === true ? MODELS : Array.isArray(write) ? (write as readonly Model[]) : [];
+    return models.length === 0 ? [] : [[bus, models] as const];
+  });
+  const writes = entries.length === 0 ? "A write is defined for no bus" : `A write is defined for ${tokensByModels(entries)}`;
+  return `${has}. ${writes}; a write to another bus, or on another model, is refused as unsupported`;
+}
+
+/** `a, b or c`. */
+const alternativesOf = (words: readonly string[]): string => (words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} or ${words[words.length - 1]}`);
 
 /** The kinds of channel a setting has an address on, at any of its bands. */
 function channelKindsOf(setting: SettingId): { readonly mono: boolean; readonly stereo: boolean } {

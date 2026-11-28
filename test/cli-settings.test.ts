@@ -571,6 +571,111 @@ describe("the channel source, pair, name, color and Rec Point settings (F03-I, F
   });
 });
 
+describe("the sends and buses (F05-S, F05-B)", () => {
+  const value = (uri: string) => `<id-a> post /vd/parameters/${uri}?operation=value`;
+  const parameterRequests = (requests: readonly string[]) => requests.filter((line) => line.includes("/vd/parameters/"));
+
+  it("write a channel's send to FX at the send's own address, and read it back with the send as its target (F05-S-A)", async () => {
+    const at = await unit({ parameters: { "198:0:2": 0 } });
+    const set = await urx(["send", "level", "set", "--source", "channel-3", "--destination", "fx-2", "--value=-12.005", "--json"], at.listPort);
+    expect(JSON.parse(set.stdout).data).toMatchObject({
+      target: { source: "channel-3", destination: "fx-2" },
+      requested: { value: -12.005, state: "finite", unit: "dB" },
+      planned: { value: -12.01, state: "finite", unit: "dB" },
+      outcome: "accepted",
+    });
+    expect(at.requests).toEqual([...CONNECT, ...guarded(value("198:0:2"))]);
+    expect((await urx(["send", "level", "get", "--source", "channel-3", "--destination", "fx-2"], at.listPort)).stdout).toMatch(/^send channel-3 to fx-2: -12.01 dB \(observed/);
+  });
+
+  it("read a send to a MIX, and write it only where its write is defined (F05-S-A)", async () => {
+    const at = await unit({ parameters: { "158:0:0": -32768, "151:0:0": 1 } });
+    expect((await urx(["send", "level", "get", "--source", "channel-1", "--destination", "mix-2"], at.listPort)).stdout).toMatch(/^send channel-1 to mix-2: -inf dB \(observed/);
+    expect((await urx(["send", "tap", "get", "--source", "channel-1", "--destination", "mix-1"], at.listPort)).stdout).toMatch(/^send channel-1 to mix-1: pre \(observed/);
+    const before = at.requests.length;
+    // On URX44 a send's write to a MIX is not established; a send from a channel to FX has no pan, and its tap has no write.
+    for (const args of [
+      ["send", "level", "set", "--source", "channel-1", "--destination", "mix-2", "--value", "0"],
+      ["send", "pan", "get", "--source", "channel-1", "--destination", "fx-1"],
+      ["send", "tap", "set", "--source", "channel-1", "--destination", "fx-1", "--value", "post"],
+      // A bus that is no send's source or destination.
+      ["send", "on", "get", "--source", "mix-1", "--destination", "fx-1"],
+      ["send", "on", "get", "--source", "channel-1", "--destination", "stereo"],
+    ]) {
+      const result = await urx([...args, "--json"], at.listPort);
+      expect(JSON.parse(result.stdout).error.code, args.join(" ")).toBe("unsupported_operation");
+    }
+    expect(parameterRequests(at.requests.slice(before))).toEqual([]);
+    await at.close();
+    peer = undefined;
+    const small = await unit({ model: "URX22", parameters: { "148:0:0": 0 } });
+    expect((await urx(["send", "on", "set", "--source", "channel-1", "--destination", "mix-1", "--value", "on"], small.listPort)).stdout).toBe("send channel-1 to mix-1: on accepted\n");
+    expect(small.requests).toEqual([...CONNECT, ...guarded(value("148:0:0"))]);
+    // A channel this model lacks.
+    const lacking = await urx(["send", "on", "get", "--source", "channel-11", "--destination", "fx-1", "--json"], small.listPort);
+    expect(JSON.parse(lacking.stdout).error.code).toBe("unsupported_operation");
+    expect(parameterRequests(small.requests)).toEqual(parameterRequests(guarded(value("148:0:0"))));
+  });
+
+  it("refuse a send token no rule names before looking for a device (F05-S-A)", async () => {
+    const at = await unit();
+    for (const [args, message] of [
+      [["--source", "channel-13", "--destination", "mix-1"], "--source takes channel-N, fx-1 or fx-2."],
+      [["--source", "input-1", "--destination", "mix-1"], "--source takes channel-N, fx-1 or fx-2."],
+      // A stereo channel's second number is no alias (C12).
+      [["--source", "channel-6", "--destination", "mix-1"], "--source takes channel-N, fx-1 or fx-2."],
+      [["--source", "channel-1", "--destination", "mix-3"], "--destination takes mix-1, mix-2, fx-1 or fx-2."],
+      [["--source", "fx-1", "--destination", "MIX-1"], "--destination takes mix-1, mix-2, fx-1 or fx-2."],
+    ] as const) {
+      const result = JSON.parse((await urx(["send", "on", "set", ...args, "--value", "on", "--json"], at.listPort)).stdout);
+      expect(result.error, args.join(" ")).toEqual({ code: "invalid_input", message });
+      expect(result.data, args.join(" ")).toMatchObject({ target: null, requested: true, outcome: "not_sent" });
+    }
+    expect(at.requests).toEqual([]);
+  });
+
+  it("write and read a bus master fader and a MONITOR's on switch, at each bus's own address (F05-B-A, F08-M)", async () => {
+    const at = await unit({ parameters: { "581:0:0": -32768, "723:0:1": 1 } });
+    expect((await urx(["bus", "fader", "get", "--bus", "stereo"], at.listPort)).stdout).toMatch(/^bus stereo: -inf dB \(observed/);
+    const set = await urx(["bus", "fader", "set", "--bus", "stereo", "--value=-6", "--json"], at.listPort);
+    expect(JSON.parse(set.stdout).data).toMatchObject({ target: { bus: "stereo" }, planned: { value: -6, state: "finite", unit: "dB" }, outcome: "accepted" });
+    expect(at.requests.slice(-4)).toEqual(guarded(value("581:0:0")));
+    expect((await urx(["bus", "on", "set", "--bus", "monitor-2", "--value", "off"], at.listPort)).stdout).toBe("bus monitor-2: off accepted\n");
+    expect(at.requests.slice(-4)).toEqual(guarded(value("723:0:1")));
+  });
+
+  it("read a MIX type, which has no set, and write a bus name only where its write is defined (F05-B-A)", async () => {
+    const at = await unit({ parameters: { "587:0:2": 1, "333:0:0": "FX1" } });
+    expect((await urx(["bus", "type", "get", "--bus", "mix-2"], at.listPort)).stdout).toMatch(/^bus mix-2: fixed \(observed/);
+    expect((await urx(["bus", "type", "set", "--bus", "mix-2", "--value", "vari", "--json"], at.listPort)).exit).toBe(2);
+    const name = await urx(["bus", "name", "set", "--bus", "fx-1", "--value", "Reverb", "--json"], at.listPort);
+    expect(JSON.parse(name.stdout).data).toMatchObject({ target: { bus: "fx-1" }, planned: "Reverb", outcome: "accepted" });
+    expect(at.requests.slice(-4)).toEqual(guarded(value("333:0:0")));
+    expect((await urx(["bus", "name", "get", "--bus", "fx-1"], at.listPort)).stdout).toMatch(/^bus fx-1: "Reverb" \(observed/);
+    const before = at.requests.length;
+    for (const args of [
+      // MIX 1/2 names have no write (K36 phase 10), STREAM's is defined on URX22 only, and STEREO has no Pan Link or type.
+      ["bus", "name", "set", "--bus", "mix-1", "--value", "Mon"],
+      ["bus", "color", "set", "--bus", "stream", "--value", "red"],
+      ["bus", "pan-link", "get", "--bus", "stereo"],
+      ["bus", "type", "get", "--bus", "fx-1"],
+    ]) {
+      const result = await urx([...args, "--json"], at.listPort);
+      expect(JSON.parse(result.stdout).error.code, args.join(" ")).toBe("unsupported_operation");
+    }
+    expect(parameterRequests(at.requests.slice(before))).toEqual([]);
+  });
+
+  it("refuse a bus token no rule names before looking for a device, and assign a channel to STEREO (F05-B-A)", async () => {
+    const at = await unit({ parameters: { "269:0:0": 0 } });
+    const unknown = JSON.parse((await urx(["bus", "on", "get", "--bus", "aux", "--json"], at.listPort)).stdout);
+    expect(unknown.error).toEqual({ code: "invalid_input", message: "--bus takes stereo, mix-1, mix-2, fx-1, fx-2, stream, monitor-1 or monitor-2." });
+    expect(at.requests).toEqual([]);
+    expect((await urx(["channel", "stereo-assign", "set", "--channel", "5", "--value", "on"], at.listPort)).stdout).toBe("channel 5: on accepted\n");
+    expect(at.requests).toEqual([...CONNECT, ...guarded(value("269:0:0"))]);
+  });
+});
+
 describe("the channel processing settings (F04)", () => {
   const value = (uri: string) => `<id-a> post /vd/parameters/${uri}?operation=value`;
 

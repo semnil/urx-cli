@@ -274,3 +274,41 @@ describe("the channel source, pair, name, color and Rec Point settings (F03-I, F
     expect(parse(["channel", "source", "get", "--channel", "5", "--side", "left"], "one-shot").kind).toBe("command");
   });
 });
+
+describe("the sends and buses (F05-S, F05-B)", () => {
+  it("write the --source and --destination help of a send from the shared channel lists and routes (F05-S-A)", () => {
+    expect(renderHelp(["send", "on", "get"], "one-shot")).toContain(
+      "The send's source: channel-N, a channel by its number (a stereo channel by its first): N is 1, 2, 3, 5, 7, 9 on URX22; 1, 2, 3, 4, 5, 7, 9, 11 on URX44 and URX44V; or fx-1 or fx-2, an FX return\n",
+    );
+    // The routes a setting has: a send pan has none to FX.
+    expect(renderHelp(["send", "pan", "get"], "one-shot")).toContain(
+      "This setting has the sends from a mono channel to mix-1 or mix-2, a stereo channel to mix-1 or mix-2 and fx-1 or fx-2 to mix-1 or mix-2; another send is refused as unsupported\n",
+    );
+    // A write list from each route's gate: every model, or the measured sends of one model.
+    expect(renderHelp(["send", "level", "set"], "one-shot")).toContain(
+      "A write is defined for a mono channel to fx-1 or fx-2 and a stereo channel to fx-1 or fx-2 on every model; channel-1 to mix-1 and mix-2, channel-2 to mix-1, channel-3 to mix-1 and mix-2, fx-1 to mix-1 and mix-2 and fx-2 to mix-1 on URX22; a write to another send, or on another model, is refused as unsupported\n",
+    );
+    expect(renderHelp(["send", "tap", "set"], "one-shot")).toContain(
+      "A write is defined for a mono channel to mix-1 or mix-2, a stereo channel to mix-1 or mix-2 and fx-1 or fx-2 to mix-1 or mix-2 on every model;",
+    );
+  });
+
+  it("write the --bus help from the buses a setting has and the buses its write is defined for (F05-B-A)", () => {
+    expect(renderHelp(["bus", "on", "get"], "one-shot")).toContain(
+      "--bus <bus>           The bus, one this setting has: stereo, mix-1, mix-2, fx-1, fx-2, monitor-1 or monitor-2; another bus is refused as unsupported\n",
+    );
+    expect(renderHelp(["bus", "name", "set"], "one-shot")).toContain(
+      "The bus, one this setting has: stereo, mix-1, mix-2, fx-1, fx-2 or stream; another bus is refused as unsupported. A write is defined for stereo, fx-1 and fx-2 on every model; stream on URX22; a write to another bus, or on another model, is refused as unsupported\n",
+    );
+    expect(renderHelp(["bus", "pan-link", "get"], "one-shot")).toContain("one this setting has: mix-1 or mix-2;");
+  });
+
+  it("give the MIX type a get command only, and take --bus and the send's pair only on their settings", () => {
+    expect(settingCommandOf(["bus", "type", "set"])).toBeUndefined();
+    expect(settingCommandOf(["bus", "type", "get"])?.verb).toBe("get");
+    expect(parse(["send", "on", "get", "--source", "channel-1", "--destination", "mix-1"], "one-shot").kind).toBe("command");
+    expect(parse(["send", "on", "get", "--source", "channel-1"], "one-shot").kind).toBe("error");
+    expect(parse(["bus", "on", "get", "--bus", "stereo", "--side", "left"], "one-shot").kind).toBe("error");
+    expect(parse(["channel", "stereo-assign", "get", "--channel", "1"], "one-shot").kind).toBe("command");
+  });
+});
