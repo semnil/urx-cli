@@ -31,6 +31,7 @@ import type { RoutedNotification } from "./native/notifications.js";
 import { AddonTransport } from "./native/transport.js";
 import { writeWithDeadline, type OutputStream } from "./output.js";
 import { jsonLine, type ResultError } from "./result.js";
+import { alternatives, numberOf } from "./setting.js";
 
 /** The fixed least time between two rows (M7). */
 export const METER_INTERVAL_MS = 100;
@@ -82,14 +83,6 @@ const POINTS = ["cue", "oscillator"] as const;
 const ENGINES = ["input-insert", "output-insert"] as const;
 const BANDS = ["1", "2", "3"] as const;
 
-/** A channel number: ASCII digits that are exactly a safe integer (C12). */
-function numberOf(text: string | true | undefined): number | undefined {
-  if (typeof text !== "string" || !/^[0-9]+$/.test(text)) return undefined;
-  const value = Number(text);
-  return Number.isSafeInteger(value) ? value : undefined;
-}
-
-const alternatives = (words: readonly string[]): string => (words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} or ${words[words.length - 1]}`);
 const refused = (message: string): ResultError => ({ code: "invalid_input", message });
 
 /** The selection the arguments make, checked before discovery: one target, its tokens from the closed lists. */
