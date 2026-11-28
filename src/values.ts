@@ -8,10 +8,13 @@ import {
   isDecimalValue,
   MODELS,
   settingDefinitions,
+  type ChannelName,
   type DecimalValue,
+  type Model,
   type SettingId,
   type ValueRule,
 } from "@urx/device-control/catalog";
+import { escapeForDisplay } from "./escape.js";
 
 /** The O6 state a named special value stands for. */
 const SENTINEL_STATES: Readonly<Record<string, string>> = {
@@ -21,16 +24,24 @@ const SENTINEL_STATES: Readonly<Record<string, string>> = {
 };
 
 /** The rule kinds this CLI reads and shows; others are bound with their settings. */
-type Supported = Extract<ValueRule, { kind: "switch" | "choice" | "grid" | "stops" | "text-index" | "port-choice" }>;
+type Supported = Extract<ValueRule, { kind: "switch" | "choice" | "grid" | "stops" | "text-index" | "port-choice" | "selector" | "name" }>;
 
-const SUPPORTED: ReadonlySet<string> = new Set(["switch", "choice", "grid", "stops", "text-index", "port-choice"]);
+type Selector = Extract<ValueRule, { kind: "selector" }>;
+
+const SUPPORTED: ReadonlySet<string> = new Set(["switch", "choice", "grid", "stops", "text-index", "port-choice", "selector", "name"]);
 
 export function isSupported(rule: ValueRule | undefined): rule is Supported {
   return rule !== undefined && SUPPORTED.has(rule.kind);
 }
 
-/** A setting's value rule as its definition holds it: one rule, or one for each band that has the setting. */
-type DefinedRule = ValueRule | { readonly kind: "by-band"; readonly rules: { readonly [band: string]: ValueRule | undefined } };
+/**
+ * A setting's value rule as its definition holds it: one rule, one for each
+ * band that has the setting, or one for each kind of channel (mono, stereo).
+ */
+type DefinedRule =
+  | ValueRule
+  | { readonly kind: "by-band"; readonly rules: { readonly [band: string]: ValueRule | undefined } }
+  | { readonly kind: "by-kind"; readonly rules: { readonly [kind: string]: ValueRule | undefined } };
 
 const definedRuleOf = (setting: SettingId): DefinedRule | undefined => (settingDefinitions[setting].rule as { readonly value?: DefinedRule }).value;
 
@@ -46,13 +57,30 @@ export function bandsOf(setting: SettingId): readonly string[] | undefined {
  */
 export function valueRuleOf(setting: SettingId, band?: string): ValueRule | undefined {
   const rule = definedRuleOf(setting);
+  if (rule?.kind === "by-kind") return kindsSelector(rule.rules);
   if (rule?.kind !== "by-band") return rule;
   return band === undefined || !Object.hasOwn(rule.rules, band) ? undefined : rule.rules[band];
 }
 
-/** Whether the CLI reads and shows every value a setting takes, at each of its bands. */
+/**
+ * The value rule the CLI reads and shows a by-kind setting's values with: one
+ * selector of every token either kind of channel takes, each once, as the
+ * channel's kind depends on the model. urx-device takes or refuses a token at
+ * the channel itself; this rule is never sent to it. Undefined unless every
+ * kind's rule is a selector.
+ */
+function kindsSelector(rules: { readonly [kind: string]: ValueRule | undefined }): Selector | undefined {
+  const selectors = Object.values(rules);
+  if (selectors.length === 0 || !selectors.every((each): each is Selector => each?.kind === "selector")) return undefined;
+  const known = [...new Set(selectors.flatMap((each) => each.known))];
+  const choices = known.map((token) => selectors.flatMap((each) => each.choices).find((choice) => choice.token === token) as Selector["choices"][number]);
+  return { kind: "selector", known, choices };
+}
+
+/** Whether the CLI reads and shows every value a setting takes, at each of its bands or kinds of channel. */
 export function isSupportedSetting(setting: SettingId): boolean {
   const rule = definedRuleOf(setting);
+  if (rule?.kind === "by-kind") return Object.values(rule.rules).every(isSupported) && isSupported(kindsSelector(rule.rules));
   if (rule?.kind !== "by-band") return isSupported(rule);
   const rules = Object.values(rule.rules).filter((each) => each !== undefined);
   return rules.length > 0 && rules.every(isSupported);
@@ -76,6 +104,12 @@ export function parseValue(rule: Supported, text: string): unknown {
     case "port-choice":
       // A token some model has, or none: urx-device then tells one this model lacks (unsupported).
       return text === rule.none.value || rule.known.includes(text) ? text : undefined;
+    case "selector":
+      // A token the rule names on some model or kind of channel: urx-device then refuses one this model or channel lacks.
+      return text === rule.none?.value || rule.known.includes(text) ? text : undefined;
+    case "name":
+      // The exact text, an empty one included: urx-device checks its length and characters and never changes it (F03-K).
+      return text;
     case "text-index":
       return decimalValue(text);
     case "grid":
@@ -102,11 +136,13 @@ export interface NumericJson {
 }
 
 /**
- * `value` as JSON: a boolean for on/off, a string for a choice or a routing
- * source, O6 numbers otherwise (a preset number with no unit).
+ * `value` as JSON: a boolean for on/off, a string for a choice, a routing
+ * source, an input port or a name given, a name read with its kind (F03-K),
+ * O6 numbers otherwise (a preset number with no unit).
  */
 export function valueJson(rule: Supported, value: unknown): unknown {
-  if (rule.kind === "switch" || rule.kind === "choice" || rule.kind === "port-choice") return value;
+  if (rule.kind === "switch" || rule.kind === "choice" || rule.kind === "port-choice" || rule.kind === "selector") return value;
+  if (rule.kind === "name") return typeof value === "string" ? value : nameReadingJson(value as ChannelName);
   if (typeof value === "string") return { value: null, state: SENTINEL_STATES[value] ?? value, unit: rule.unit } satisfies NumericJson;
   if (isDecimalValue(value)) return { value: rawNumber(value.decimal), state: "finite", unit: rule.unit } satisfies NumericJson;
   return { value: value as number, state: "finite", unit: rule.unit } satisfies NumericJson;
@@ -123,10 +159,28 @@ function withUnit(number: string, unit: string | null): string {
   return `${number} ${unit}`;
 }
 
-/** `value` for a person: on/off, the choice or source, or the number with its unit; a special value as its name. */
+/**
+ * A name read (F03-K, O10): the text as `value`, or a preset name as its
+ * index, whose label is not known; `name_kind` tells the two apart.
+ */
+const nameReadingJson = (name: ChannelName): { readonly value: string | null; readonly name_kind: "text" | "preset"; readonly preset_index: string | null } =>
+  name.kind === "text" ? { value: name.text, name_kind: "text", preset_index: null } : { value: null, name_kind: "preset", preset_index: name.presetIndex };
+
+/**
+ * A name for a person: quoted, so an empty name and its spaces show, with a
+ * quote and a backslash escaped and control characters written as `\xHH`.
+ */
+const quoted = (text: string): string => `"${escapeForDisplay(text.replace(/["\\]/g, (character) => `\\${character}`))}"`;
+
+/** `value` for a person: on/off, the choice or source, a quoted name, or the number with its unit; a special value as its name. */
 export function valueText(rule: Supported, value: unknown): string {
   if (rule.kind === "switch") return value === true ? "on" : "off";
-  if (rule.kind === "choice" || rule.kind === "port-choice") return String(value);
+  if (rule.kind === "choice" || rule.kind === "port-choice" || rule.kind === "selector") return String(value);
+  if (rule.kind === "name") {
+    if (typeof value === "string") return quoted(value);
+    const name = value as ChannelName;
+    return name.kind === "text" ? quoted(name.text) : `Preset name (index ${name.presetIndex})`;
+  }
   // A special value with its unit (-inf dB), but an infinite ratio as inf alone (F04-D-B).
   if (typeof value === "string") return rule.kind === "stops" && rule.unit === "ratio" ? value : withUnit(value, rule.kind === "text-index" ? null : rule.unit);
   return rule.kind === "text-index" ? numberText(value) : withUnit(numberText(value), rule.unit);
@@ -150,7 +204,7 @@ export function ruleHelp(rule: Supported): { readonly value: string; readonly pl
     case "switch":
       return { value: "on or off", placeholder: "on|off" };
     case "choice":
-      return { value: alternatives(rule.choices), placeholder: rule.choices.join("|") };
+      return { value: alternatives(rule.choices), placeholder: tokensPlaceholder(rule.choices) };
     case "grid": {
       const step = rule.step ?? 1 / rule.scale;
       const range = `from ${withUnit(decimalText(rule.min), rule.unit === "ratio" ? null : rule.unit)} to ${withUnit(decimalText(rule.max), rule.unit === "ratio" ? null : rule.unit)}`;
@@ -178,6 +232,13 @@ export function ruleHelp(rule: Supported): { readonly value: string; readonly pl
         value: `A preset number from ${rule.min} to ${rule.max}: ${rule.labels.map((label, i) => `${rule.min + i} ${label}`).join(", ")}`,
         placeholder: `<${rule.min}-${rule.max}>`,
       };
+    case "selector":
+      return { value: selectorHelp(rule), placeholder: tokensPlaceholder(rule.known) };
+    case "name":
+      return {
+        value: `A name of up to ${rule.maxCodePoints} characters (Unicode code points), sent exactly as given, its spaces included; an empty value sets an empty name, and a control character is refused`,
+        placeholder: "<name>",
+      };
     case "port-choice": {
       const named = rule.known.filter((token) => !/^channel-[0-9]+$/.test(token));
       const byModel = MODELS.map((model) => {
@@ -192,9 +253,42 @@ export function ruleHelp(rule: Supported): { readonly value: string; readonly pl
   }
 }
 
-/** The help of a setting's value: one rule's, or each band's with the bands that lack it named. */
+/** A usage placeholder of tokens: `a|b|c`, or `<value>` where that is too long for a usage line. */
+const tokensPlaceholder = (tokens: readonly string[]): string => (tokens.join("|").length <= 32 ? tokens.join("|") : "<value>");
+
+/** `a, b and c`. */
+const all = (words: readonly string[]): string => (words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`);
+
+/**
+ * A selector's tokens for help: `a, b or c`, or where a token is on some
+ * models only, the tokens of each set of models: `One of a and b on every
+ * model; c on URX44 and URX44V`.
+ */
+function selectorHelp(rule: Selector): string {
+  const modelsOf = (token: string): readonly Model[] => (rule.choices.find((choice) => choice.token === token)?.models ?? MODELS) as readonly Model[];
+  if (rule.known.every((token) => modelsOf(token).length === MODELS.length)) return alternatives(rule.known);
+  const groups: { readonly models: readonly Model[]; readonly tokens: string[] }[] = [];
+  for (const token of rule.known) {
+    const models = modelsOf(token);
+    const group = groups.find((each) => each.models.length === models.length && each.models.every((model) => models.includes(model)));
+    if (group === undefined) groups.push({ models, tokens: [token] });
+    else group.tokens.push(token);
+  }
+  return `One of ${groups.map(({ models, tokens }) => `${all(tokens)} on ${models.length === MODELS.length ? "every model" : all(MODELS.filter((model) => models.includes(model)))}`).join("; ")}`;
+}
+
+/** The help of a setting's value: one rule's, each band's with the bands that lack it named, or each kind of channel's. */
 export function settingValueHelp(setting: SettingId): { readonly value: string; readonly placeholder: string } {
   const rule = definedRuleOf(setting);
+  if (rule?.kind === "by-kind") {
+    const kinds = Object.entries(rule.rules).filter((entry): entry is [string, Supported] => isSupported(entry[1]));
+    const merged = kindsSelector(rule.rules);
+    if (kinds.length !== Object.keys(rule.rules).length || merged === undefined) throw new Error(`the value of ${setting} is not one this CLI reads`);
+    return {
+      value: upperFirst(kinds.map(([kind, kindRule]) => `on a ${kind} channel, ${lowerFirst(ruleHelp(kindRule).value)}`).join("; ")),
+      placeholder: ruleHelp(merged).placeholder,
+    };
+  }
   if (rule?.kind !== "by-band") {
     if (!isSupported(rule)) throw new Error(`the value of ${setting} is not one this CLI reads`);
     return ruleHelp(rule);

@@ -9,10 +9,10 @@ export type SettingVerb = "get" | "set";
 
 /**
  * The target arguments a setting takes: a physical jack (F02-B), a digital
- * input source (F03-G), or a channel (C12) with its side or one of its bands
- * where the setting has one.
+ * input source (F03-G), a mono pair by its first channel (F03-J), or a
+ * channel (C12) with its side or one of its bands where the setting has one.
  */
-export type TargetSyntax = "input" | "source" | "channel" | "channel-side" | "channel-band";
+export type TargetSyntax = "input" | "source" | "pair" | "channel" | "channel-side" | "channel-band";
 
 export interface SettingBinding {
   /** The command path before its verb, such as `channel fader`. */
@@ -41,7 +41,7 @@ const binding = (spec: SettingBinding): SettingBinding => {
 const ruled = (path: readonly string[], setting: SettingId, target: TargetSyntax, summary: string): SettingBinding =>
   binding({ path, setting, target, summary, ...settingValueHelp(setting) });
 
-/** Every bound setting, in the order help lists them (F02-B, F03-G, F03-H, then F04). */
+/** Every bound setting, in the order help lists them (F02-B, F03-G, F03-H to F03-K, F03-R, then F04). */
 export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
   // The physical MIC/LINE jacks (F02-B): the jack, not a channel routed from it.
   ruled(["input", "gain"], "input.gain", "input", "The gain of a physical input jack; turning HI-Z or Clip Safe on can change it on the device"),
@@ -83,6 +83,16 @@ export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
     value: "normal or inverted",
     placeholder: "normal|inverted",
   }),
+  // The input port that feeds a channel (F03-I-A): one side of a stereo channel at a time.
+  ruled(["channel", "source"], "channel.source", "channel-side", "The input port that feeds the channel, or one side of a stereo channel"),
+  // A mono pair, by its first channel (F03-J-B). Its link is read only while its write is not established (F03-G).
+  ruled(["channel", "stereo-link"], "channel.stereo-link", "pair", "Whether a mono pair is linked as one stereo channel"),
+  ruled(["channel", "pan-mode"], "channel.pan-mode", "pair", "Whether the pan control of a mono pair works as PAN or as balance; a change can change other settings of the pair on the device"),
+  // Names and colors (F03-K-A): a stereo channel has one of each.
+  ruled(["channel", "name"], "channel.name", "channel", "The channel's name; a stereo channel has one name for both sides"),
+  ruled(["channel", "color"], "channel.color", "channel", "The channel's color; a stereo channel has one color for both sides"),
+  // The point of the channel's processing the recorder takes it from (F03-R).
+  ruled(["channel", "rec-point"], "channel.rec-point", "channel", "The point of the channel's processing that the recorder takes the channel from"),
   // Processing mode and section switches (F04-S-A): each path names its processing bank.
   ruled(["channel", "processing-mode"], "channel.processing-mode", "channel", "The channel's processing mode: the COMP and EQ bank, or SSMCS"),
   ruled(["channel", "hpf", "on"], "channel.hpf.on", "channel", "The channel's high-pass filter on or off"),
@@ -221,6 +231,15 @@ export function sourceHelp(setting: SettingId, verb: SettingVerb): string {
     return [[token, on === true ? entry.models : entry.models.filter((model) => on.includes(model))] as const];
   });
   return `${present}. A write is defined for ${tokensByModels(written)}; a write to another source, or on another model, is refused as unsupported`;
+}
+
+/**
+ * The help text of `--channel` for a mono pair setting (F03-J-B), from the
+ * shared pair lists: each model's first channels, with the pair each names.
+ */
+export function pairHelp(setting: SettingId): string {
+  const primaries = (settingDefinitions[setting].rule as { readonly primaries: Readonly<Record<string, readonly number[]>> }).primaries;
+  return `The first channel of a mono pair: ${byModel((model) => (primaries[model] ?? []).map((first) => `${first} (CH ${first}/${first + 1})`))}. The pair's second channel, and a stereo channel, do not have this setting`;
 }
 
 /** The kinds of channel a setting has an address on, at any of its bands. */

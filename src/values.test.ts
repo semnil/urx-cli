@@ -216,3 +216,61 @@ describe("the physical inputs and source gain (F02-B, F03-G)", () => {
     expect(parse(["source", "gain", "get", "--input", "1"], "one-shot").kind).toBe("error");
   });
 });
+
+describe("the channel source, pair, name, color and Rec Point settings (F03-I, F03-J, F03-K, F03-R)", () => {
+  it("read and show a selector's token, refusing a token the rule does not name", () => {
+    const source = valueRuleOf("channel.source") as Parameters<typeof parseValue>[0];
+    expect(parseValue(source, "usb-daw-12")).toBe("usb-daw-12");
+    expect(parseValue(source, "none")).toBe("none");
+    for (const text of ["aux", "usb-daw-13", "", "None"]) expect(parseValue(source, text), text).toBeUndefined();
+    expect(valueJson(source, "hdmi-left")).toBe("hdmi-left");
+    expect(valueText(source, "hdmi-left")).toBe("hdmi-left");
+  });
+
+  it("take a name's text as it is, and show a name read as text or as a preset (F03-K-A)", () => {
+    const name = valueRuleOf("channel.name") as Parameters<typeof parseValue>[0];
+    for (const text of ["", " Lead ", "123456789", "a\u0001"]) expect(parseValue(name, text), JSON.stringify(text)).toBe(text);
+    expect(valueJson(name, "Lead ")).toBe("Lead ");
+    expect(valueJson(name, { kind: "text", text: "" })).toEqual({ value: "", name_kind: "text", preset_index: null });
+    expect(valueJson(name, { kind: "preset", presetIndex: "9223372036854775807" })).toEqual({ value: null, name_kind: "preset", preset_index: "9223372036854775807" });
+    expect(valueText(name, "")).toBe('""');
+    expect(valueText(name, { kind: "text", text: 'a "b" \\ \u001b\u0085' })).toBe('"a \\"b\\" \\\\ \\x1b\\x85"');
+    expect(valueText(name, { kind: "preset", presetIndex: "3" })).toBe("Preset name (index 3)");
+  });
+
+  it("read a Rec Point with every token either kind of channel takes, and write each kind's help (F03-R)", () => {
+    const point = valueRuleOf("channel.rec-point") as Parameters<typeof parseValue>[0];
+    for (const text of ["pre-gate", "pre-eq", "pre-fader"]) expect(parseValue(point, text), text).toBe(text);
+    expect(parseValue(point, "post-fader")).toBeUndefined();
+    expect(settingValueHelp("channel.rec-point")).toEqual({
+      value: "On a mono channel, pre-gate, pre-comp, pre-eq, pre-insert-fx or pre-fader; on a stereo channel, pre-eq or pre-fader",
+      placeholder: "<value>",
+    });
+  });
+
+  it("write the help of the input ports, names, colors and pairs from the shared definitions", () => {
+    expect(settingValueHelp("channel.source").value).toBe(
+      "One of none, input-1, input-2, aux-left, aux-right, usb-main-a-left, usb-main-a-right, usb-main-b-left, usb-main-b-right, usb-main-c-left, usb-main-c-right, usb-sub-left, usb-sub-right, usb-daw-1, usb-daw-2, usb-daw-3, usb-daw-4, usb-daw-5, usb-daw-6, usb-daw-7, usb-daw-8, usb-daw-9 and usb-daw-10 on every model; input-3, input-4, sd-playback-left, sd-playback-right, usb-daw-11 and usb-daw-12 on URX44 and URX44V; hdmi-left and hdmi-right on URX44V",
+    );
+    expect(settingValueHelp("channel.name")).toEqual({
+      value: "A name of up to 8 characters (Unicode code points), sent exactly as given, its spaces included; an empty value sets an empty name, and a control character is refused",
+      placeholder: "<name>",
+    });
+    expect(settingValueHelp("channel.color")).toEqual({ value: "blue, orange, yellow, purple, cyan, magenta, red, green, light-green, white or off", placeholder: "<value>" });
+    expect(renderHelp(["channel", "pan-mode", "set"], "one-shot")).toContain(
+      "The first channel of a mono pair: 1 (CH 1/2) on URX22; 1 (CH 1/2), 3 (CH 3/4) on URX44 and URX44V. The pair's second channel, and a stereo channel, do not have this setting\n",
+    );
+    // A side setting names both kinds of channel (F03-I-A, and the polarity of F03-H).
+    for (const path of [["channel", "source", "get"], ["channel", "polarity", "get"]]) {
+      expect(renderHelp(path, "one-shot"), path.join(" ")).toContain("--channel <n>         The channel number: 1, 2 mono and 3 (CH 3/4)");
+    }
+  });
+
+  it("give the pair link a get command only, and refuse a side on a pair (F03-J-B)", () => {
+    expect(settingCommandOf(["channel", "stereo-link", "get"])?.verb).toBe("get");
+    expect(settingCommandOf(["channel", "stereo-link", "set"])).toBeUndefined();
+    expect(settingCommandOf(["channel", "pan-mode", "set"])?.verb).toBe("set");
+    expect(parse(["channel", "pan-mode", "get", "--channel", "1", "--side", "left"], "one-shot").kind).toBe("error");
+    expect(parse(["channel", "source", "get", "--channel", "5", "--side", "left"], "one-shot").kind).toBe("command");
+  });
+});

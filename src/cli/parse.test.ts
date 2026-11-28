@@ -163,6 +163,7 @@ describe("modes", () => {
     const targets: Record<string, string[]> = {
       input: ["--input", "1"],
       source: ["--source", "aux"],
+      pair: ["--channel", "1"],
       channel: ["--channel", "1"],
       "channel-side": ["--channel", "1"],
       "channel-band": ["--channel", "1", "--band", "low"],
