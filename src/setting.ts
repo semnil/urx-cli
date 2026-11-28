@@ -3,6 +3,7 @@
 // device, urx-device's operation for the setting, and one result. A write runs
 // under the Console Lock guard (F20-L-A); a dry run sends no write.
 
+import { settingDefinitions } from "@urx/device-control/catalog";
 import {
   ConsoleLockGuard,
   dryRunSetting,
@@ -46,29 +47,65 @@ export interface SettingRequest {
   readonly arguments: ReadonlyMap<string, string | true>;
 }
 
-type Target = { readonly channel: number; readonly side?: "left" | "right"; readonly band?: string };
+/** A setting's target as urx-device takes it: a jack, an input source, or a channel with its side or band. */
+type Target =
+  | { readonly input: number }
+  | { readonly source: string }
+  | { readonly channel: number; readonly side?: "left" | "right"; readonly band?: string };
 
-/** A channel number: ASCII digits, leading zeros allowed (C6, C12); the model's list decides the rest. */
-const CHANNEL = /^[0-9]+$/;
+/**
+ * A channel or jack number: ASCII digits, leading zeros allowed (C6, C12),
+ * that is exactly a safe integer, so the target a result shows is the number
+ * given; the model's list decides the rest. Undefined for any other text.
+ */
+function numberOf(text: string | true | undefined): number | undefined {
+  if (typeof text !== "string" || !/^[0-9]+$/.test(text)) return undefined;
+  const number = Number(text);
+  return Number.isSafeInteger(number) ? number : undefined;
+}
 
 /** `a, b or c`. */
 const alternatives = (words: readonly string[]): string => (words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} or ${words[words.length - 1]}`);
 
 /** The target the arguments name, or the refusal of the argument that names none. */
 function targetOf(request: SettingRequest): Target | ResultError {
-  const channel = request.arguments.get("channel");
-  if (typeof channel !== "string" || !CHANNEL.test(channel)) return { code: "invalid_input", message: "--channel takes a channel number." };
+  const { binding } = request;
+  if (binding.target === "input") {
+    const input = numberOf(request.arguments.get("input"));
+    if (input === undefined) return { code: "invalid_input", message: "--input takes an input jack number." };
+    return { input };
+  }
+  if (binding.target === "source") {
+    // A closed list of tokens (F03-G): one no model has is refused here; one the model lacks, by urx-device.
+    const tokens = sourceTokensOf(binding.setting);
+    const source = request.arguments.get("source");
+    if (typeof source !== "string" || !tokens.includes(source)) return { code: "invalid_input", message: `--source takes ${alternatives(tokens)}.` };
+    return { source };
+  }
+  const channel = numberOf(request.arguments.get("channel"));
+  if (channel === undefined) return { code: "invalid_input", message: "--channel takes a channel number." };
   // A band setting names exactly one of its bands (C12); the command accepts --band only then.
-  const bands = bandsOf(request.binding.setting);
+  const bands = bandsOf(binding.setting);
   if (bands !== undefined) {
     const band = request.arguments.get("band");
     if (typeof band !== "string" || !bands.includes(band)) return { code: "invalid_input", message: `--band takes ${alternatives(bands)}.` };
-    return { channel: Number(channel), band };
+    return { channel, band };
   }
   const side = request.arguments.get("side");
-  if (side === undefined) return { channel: Number(channel) };
+  if (side === undefined) return { channel };
   if (side !== "left" && side !== "right") return { code: "invalid_input", message: "--side takes left or right." };
-  return { channel: Number(channel), side };
+  return { channel, side };
+}
+
+/** The source tokens of a source setting's shared rule, in its order (F03-G). */
+const sourceTokensOf = (setting: SettingBinding["setting"]): readonly string[] =>
+  Object.keys((settingDefinitions[setting].rule as { readonly sources?: Readonly<Record<string, unknown>> }).sources ?? {});
+
+/** How a person reads a target: `input 1`, `source aux`, `channel 5 left`, `channel 1 band low`. */
+function targetText(target: Target): string {
+  if ("input" in target) return `input ${target.input}`;
+  if ("source" in target) return `source ${target.source}`;
+  return `channel ${target.channel}${target.side === undefined ? "" : ` ${target.side}`}${target.band === undefined ? "" : ` band ${target.band}`}`;
 }
 
 /** The explanation of a condition a dry run leaves unverified. */
@@ -179,10 +216,7 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
   }
 
   const deviceJson = device === null ? null : { id: device.id, model: device.model };
-  const where =
-    target === null
-      ? command
-      : `${binding.path[0]} ${target.channel}${target.side === undefined ? "" : ` ${target.side}`}${target.band === undefined ? "" : ` band ${target.band}`}`;
+  const where = target === null ? command : targetText(target);
   const present = (value: unknown) => (value === undefined || value === null || !isSupported(rule) ? null : valueJson(rule, value));
   // A requested value shown even where the named band gives no rule: as every band rule that reads it shows it.
   const shownRequested = (value: unknown) =>

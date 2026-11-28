@@ -181,3 +181,38 @@ describe("the channel processing values (F04)", () => {
     expect(parse(["channel", "ssmcs", "internal-threshold", "get", "--channel", "1"], "one-shot").kind).toBe("error");
   });
 });
+
+describe("the physical inputs and source gain (F02-B, F03-G)", () => {
+  it("write the value and target help from the shared rules: the range, the jacks and the sources", () => {
+    expect(settingValueHelp("input.gain")).toEqual({ value: "A value from -8 dB to 70 dB, set to the nearest 1 dB (a tie goes to the lower value)", placeholder: "<dB>" });
+    expect(settingValueHelp("source.gain").value).toBe("A value from -24 dB to 24 dB, set to the nearest 1 dB (a tie goes to the lower value)");
+    expect(renderHelp(["input", "gain", "set"], "one-shot")).toContain("--input <n>           The number of a physical MIC/LINE input jack: 1, 2 on URX22; 1, 2, 3, 4 on URX44 and URX44V\n");
+    // HI-Z names only the jacks that have it (F02-B).
+    expect(renderHelp(["input", "hi-z", "get"], "one-shot")).toContain(
+      "The number of a physical MIC/LINE input jack that has this setting: 2 on URX22; 3, 4 on URX44 and URX44V. Another jack does not have it\n",
+    );
+    const sources =
+      "The input source: aux, usb-daw-1-2, usb-daw-3-4, usb-daw-5-6, usb-daw-7-8, usb-daw-9-10, usb-main-a, usb-main-b, usb-main-c and usb-sub on every model; sd-playback and usb-daw-11-12 on URX44 and URX44V; hdmi on URX44V";
+    expect(renderHelp(["source", "gain", "get"], "one-shot")).toContain(`--source <source>     ${sources}\n`);
+    // A write names the sources and models its write is defined for (F03-G).
+    expect(renderHelp(["source", "gain", "set"], "one-shot")).toContain(
+      `--source <source>     ${sources}. A write is defined for usb-daw-1-2, usb-daw-3-4, usb-daw-5-6, usb-daw-7-8 and usb-daw-9-10 on every model; usb-daw-11-12 on URX44 and URX44V; usb-main-a and usb-sub on URX22; a write to another source, or on another model, is refused as unsupported\n`,
+    );
+  });
+
+  it("give a read-only setting a get command and no set (F02-B)", () => {
+    expect(settingCommandOf(["input", "clip-safe-active", "get"])?.verb).toBe("get");
+    expect(settingCommandOf(["input", "clip-safe-active", "set"])).toBeUndefined();
+    expect(parse(["input", "clip-safe-active", "set", "--input", "1", "--value", "on"], "one-shot").kind).toBe("error");
+    expect(renderHelp(["input"], "one-shot")).not.toContain("clip-safe-active set");
+    // A writable one keeps both.
+    expect(settingCommandOf(["input", "clip-safe", "set"])?.verb).toBe("set");
+  });
+
+  it("take --input on a jack setting and --source on a source setting, and no channel", () => {
+    expect(parse(["input", "gain", "get", "--input", "1"], "one-shot").kind).toBe("command");
+    expect(parse(["input", "gain", "get", "--channel", "1"], "one-shot").kind).toBe("error");
+    expect(parse(["source", "gain", "get", "--source", "aux"], "one-shot").kind).toBe("command");
+    expect(parse(["source", "gain", "get", "--input", "1"], "one-shot").kind).toBe("error");
+  });
+});

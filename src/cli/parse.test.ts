@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { COMMANDS, MODES, type Mode } from "./commands.js";
-import { SETTING_BINDINGS } from "./settings.js";
+import { isWritable, SETTING_BINDINGS } from "./settings.js";
 import { parse, type ParseResult } from "./parse.js";
 
 const shell = (line: string) => parse(line === "" ? [] : line.split(" "), "one-shot");
@@ -158,11 +158,19 @@ describe("modes", () => {
       exit: ["exit"],
       run: ["run", "f"],
     };
-    // Each setting command, with its required target (a band setting's band too) and value.
-    for (const { path, target } of SETTING_BINDINGS) {
-      const named = target === "channel-band" ? ["--channel", "1", "--band", "low"] : ["--channel", "1"];
+    // Each setting command, with its required target (a band setting's band too) and value; a
+    // read-only setting has no set.
+    const targets: Record<string, string[]> = {
+      input: ["--input", "1"],
+      source: ["--source", "aux"],
+      channel: ["--channel", "1"],
+      "channel-side": ["--channel", "1"],
+      "channel-band": ["--channel", "1", "--band", "low"],
+    };
+    for (const { path, setting, target } of SETTING_BINDINGS) {
+      const named = targets[target] as string[];
       sample[[...path, "get"].join(" ")] = [...path, "get", ...named];
-      sample[[...path, "set"].join(" ")] = [...path, "set", ...named, "--value", "1"];
+      if (isWritable(setting)) sample[[...path, "set"].join(" ")] = [...path, "set", ...named, "--value", "1"];
     }
     expect(Object.keys(sample).sort()).toEqual(COMMANDS.map((command) => command.path.join(" ")).sort());
     for (const command of COMMANDS) {
