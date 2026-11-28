@@ -420,7 +420,7 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
  * steps in order (O11), the failure on the step it stopped at. Strings from
  * the device are quoted and escaped for a person.
  */
-function knobResult(
+export function knobResult(
   base: Record<string, unknown>,
   verb: SettingVerb,
   dryRun: boolean,
@@ -442,10 +442,13 @@ function knobResult(
   const steps = written?.steps ?? [];
   // A dry run that stopped before its verified plan, as at a locked Console Lock, could not have started a step.
   const previewed = dryRun && (error === null || verified);
-  // The step the failure stopped at: one the device refused or left uncertain, with that write's own failure, or else,
-  // for a failure that kept the first unsent step from starting and is no interruption, that step (O11). A failure
-  // once every step is accepted, or once a dry run's prerequisites passed, is no step's.
-  const failed = error === null || dryRun ? -1 : steps.findIndex((step) => step.outcome === "rejected" || step.outcome === "uncertain");
+  // The step the failure stopped at: one the device refused or left uncertain, or one whose write failed of its own before
+  // it was sent, such as at a lost connection, each with that write's own failure, even after a Ctrl+C; or else, for a
+  // failure that kept the first unsent step from starting and is no interruption, that step (O11). A write a Ctrl+C
+  // cancelled, a failure once every step is accepted, and one once a dry run's prerequisites passed, are no step's.
+  const sent = error === null || dryRun ? -1 : steps.findIndex((step) => step.outcome === "rejected" || step.outcome === "uncertain");
+  const unsent = sent < 0 && error !== null && !dryRun && stepError !== null && stepError.code !== "interrupted";
+  const failed = unsent ? steps.findIndex((step) => step.outcome === "not_sent") : sent;
   const stopped = failed >= 0 || error === null || previewed || error.code === "interrupted" ? failed : steps.findIndex((step) => step.outcome === "not_sent");
   const items = steps.map((step, i) => ({
     setting: "knob.assignment",
