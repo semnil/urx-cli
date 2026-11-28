@@ -395,7 +395,9 @@ export function settingValueHelp(setting: SettingId): { readonly value: string; 
     for (const [key, entry] of Object.entries(keys)) {
       const own = entry.value ?? single;
       if (!isSupported(own)) throw new Error(`the value of ${setting} at ${key} is not one this CLI reads`);
-      const help = ruleHelp(own);
+      // A routing source's tokens on the models the output or bus is on (F07-R-A).
+      const on = (entry as { readonly models?: readonly Model[] }).models ?? MODELS;
+      const help = own.kind === "port-choice" && own.writes !== undefined ? { value: routingHelp(own, on), placeholder: "<source>" } : ruleHelp(own);
       const group = groups.find((each) => each.text === help.value);
       if (group === undefined) groups.push({ text: help.value, keys: [key], placeholder: help.placeholder });
       else group.keys.push(key);
@@ -498,18 +500,21 @@ export function fxValueHelp(setting: SettingId): { readonly value: string; reado
  * model, and the ones a write takes; another known one is refused as
  * unsupported.
  */
-function routingHelp(rule: Extract<ValueRule, { kind: "port-choice" }>): string {
-  const tokens = [rule.none.value, ...rule.known.filter((token) => token !== rule.none.value)];
+export function routingHelp(rule: Extract<ValueRule, { kind: "port-choice" }>, on: readonly Model[] = MODELS): string {
+  // A token's models: the models whose sources include it, of the models the output or bus is on.
   const modelsOf = (token: string): readonly Model[] =>
-    token === rule.none.value ? MODELS : MODELS.filter((model) => (rule.byModel[model] ?? []).some((each) => each.token === token));
-  const groups: { readonly models: readonly Model[]; readonly tokens: string[] }[] = [];
-  for (const token of tokens) {
-    const models = modelsOf(token);
-    if (models.length === 0) continue;
-    const group = groups.find((each) => each.models.length === models.length && each.models.every((model) => models.includes(model)));
-    if (group === undefined) groups.push({ models, tokens: [token] });
-    else group.tokens.push(token);
-  }
-  const reads = groups.map(({ models, tokens }) => `${all(tokens)} on ${models.length === MODELS.length ? "every model" : all(MODELS.filter((model) => models.includes(model)))}`).join("; ");
-  return `One of ${reads}. A write takes only ${all(rule.writes ?? [])}; another of these is refused as unsupported`;
+    on.filter((model) => token === rule.none.value || (rule.byModel[model] ?? []).some((each) => each.token === token));
+  const grouped = (tokens: readonly string[]): string => {
+    const groups: { readonly models: readonly Model[]; readonly tokens: string[] }[] = [];
+    for (const token of tokens) {
+      const models = modelsOf(token);
+      if (models.length === 0) continue;
+      const group = groups.find((each) => each.models.length === models.length && each.models.every((model) => models.includes(model)));
+      if (group === undefined) groups.push({ models, tokens: [token] });
+      else group.tokens.push(token);
+    }
+    return groups.map(({ models, tokens }) => `${all(tokens)} on ${models.length === MODELS.length ? "every model" : all(MODELS.filter((model) => models.includes(model)))}`).join("; ");
+  };
+  const reads = grouped([rule.none.value, ...rule.known.filter((token) => token !== rule.none.value)]);
+  return `One of ${reads}. A write takes only ${grouped(rule.writes ?? [])}; another of these is refused as unsupported`;
 }
