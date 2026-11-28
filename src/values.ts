@@ -226,7 +226,7 @@ const nameReadingJson = (name: ChannelName): { readonly value: string | null; re
  * A name for a person: quoted, so an empty name and its spaces show, with a
  * quote and a backslash escaped and control characters written as `\xHH`.
  */
-const quoted = (text: string): string => `"${escapeForDisplay(text.replace(/["\\]/g, (character) => `\\${character}`))}"`;
+export const quoted = (text: string): string => `"${escapeForDisplay(text.replace(/["\\]/g, (character) => `\\${character}`))}"`;
 
 /** `value` for a person: on/off, the choice or source, a quoted name, or the number with its unit; a special value as its name. */
 export function valueText(rule: Supported, value: unknown): string {

@@ -24,7 +24,6 @@ import {
 } from "@urx/device-control/operations";
 import { sideOptional, type SettingBinding, type SettingVerb } from "./cli/settings.js";
 import { CommandRun } from "./command-run.js";
-import { escapeForDisplay } from "./escape.js";
 import { connect, disconnect, type VerifiedDevice } from "./connect.js";
 import type { Diagnostics } from "./diagnostics.js";
 import { ABANDONED, type CommandInterruption } from "./interrupts.js";
@@ -33,7 +32,7 @@ import type { AddonCheck } from "./native/addon.js";
 import { AddonTransport } from "./native/transport.js";
 import type { OutputStream } from "./output.js";
 import { baseExitCode, EXIT, type CauseCode, type ResultError } from "./result.js";
-import { addressRuleOf, bandsOf, fxCandidateRules, fxRuleOfSetting, fxValueRuleOf, isSupported, parseValue, sameValue, valueJson, valueRuleOf, valueText } from "./values.js";
+import { addressRuleOf, bandsOf, fxCandidateRules, fxRuleOfSetting, fxValueRuleOf, isSupported, parseValue, quoted, sameValue, valueJson, valueRuleOf, valueText } from "./values.js";
 
 export interface SettingIo {
   readonly stdout: OutputStream;
@@ -411,11 +410,10 @@ function knobResult(
   unverified: readonly string[],
   where: string,
 ): { data: Readonly<Record<string, unknown>>; human: string | null } {
-  const quote = (text: unknown) => `"${escapeForDisplay(String(text).replace(/["\\]/g, (character) => `\\${character}`))}"`;
   if (verb === "get") {
     const value = reading?.value as Readonly<Record<string, { readonly value: string; readonly observedAt: string }>> | undefined;
     const components = value === undefined ? null : Object.fromEntries(Object.entries(value).map(([name, each]) => [name, { value: each.value, observed_at: each.observedAt }]));
-    const human = value === undefined ? null : Object.entries(value).map(([name, each]) => `${where} ${name}: ${quote(each.value)} (observed ${each.observedAt})\n`).join("");
+    const human = value === undefined ? null : Object.entries(value).map(([name, each]) => `${where} ${name}: ${quoted(each.value)} (observed ${each.observedAt})\n`).join("");
     return { data: { ...base, reading: components === null ? null : { components }, failed_component: failedComponent }, human };
   }
   const steps = written?.steps ?? [];
@@ -435,7 +433,7 @@ function knobResult(
   const data = { ...base, steps: items, ...(dryRun ? { unverified: unverified.map((code) => ({ code, message: UNVERIFIED, step: null })) } : {}) };
   const said = (outcome: string) =>
     dryRun ? "would be sent; nothing was sent (dry run)" : outcome === "accepted" ? "accepted" : outcome === "rejected" ? "rejected by the device" : outcome === "uncertain" ? "whether the device received and accepted it is unknown" : "not sent";
-  const human = items.length === 0 ? null : items.map((item) => `${where} ${item.component}: ${quote(item.planned)} ${said(item.outcome)}\n`).join("");
+  const human = items.length === 0 ? null : items.map((item) => `${where} ${item.component}: ${quoted(String(item.planned))} ${said(item.outcome)}\n`).join("");
   return { data, human };
 }
 
