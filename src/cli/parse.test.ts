@@ -174,6 +174,7 @@ describe("modes", () => {
       "bus-side-band": ["--bus", "stereo", "--side", "left", "--band", "20"],
       device: [],
       track: ["--track", "1"],
+      knob: ["--bank", "1", "--knob", "a"],
       channel: ["--channel", "1"],
       "channel-side": ["--channel", "1"],
       "channel-band": ["--channel", "1", "--band", "low"],
@@ -181,7 +182,8 @@ describe("modes", () => {
     for (const { path, setting, target } of SETTING_BINDINGS) {
       const named = targets[target] as string[];
       sample[[...path, "get"].join(" ")] = [...path, "get", ...named];
-      if (isWritable(setting)) sample[[...path, "set"].join(" ")] = [...path, "set", ...named, "--value", "1"];
+      const values = target === "knob" ? ["--function", "No Assign", "--parameter1=", "--parameter2="] : ["--value", "1"];
+      if (isWritable(setting)) sample[[...path, "set"].join(" ")] = [...path, "set", ...named, ...values];
     }
     expect(Object.keys(sample).sort()).toEqual(COMMANDS.map((command) => command.path.join(" ")).sort());
     for (const command of COMMANDS) {

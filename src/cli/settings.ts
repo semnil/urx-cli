@@ -32,6 +32,7 @@ export type TargetSyntax =
   | "output"
   | "output-side"
   | "track"
+  | "knob"
   | "device";
 
 export interface SettingBinding {
@@ -53,7 +54,8 @@ const binding = (spec: SettingBinding): SettingBinding => {
   // The target syntax is the shared definition's, so the two cannot drift apart; and a
   // setting is bound only once the CLI reads and shows its kind of value.
   if (settingDefinitions[spec.setting].rule.target !== spec.target) throw new Error(`the target syntax of ${spec.setting} is not its definition's`);
-  if (!isSupportedSetting(spec.setting)) throw new Error(`the value of ${spec.setting} is not one this CLI reads`);
+  // A knob assignment is three strings, each its own component (F12-K-A), read and shown apart from the value rules.
+  if (spec.target !== "knob" && !isSupportedSetting(spec.setting)) throw new Error(`the value of ${spec.setting} is not one this CLI reads`);
   return Object.freeze({ ...spec, path: Object.freeze([...spec.path]) });
 };
 
@@ -338,6 +340,15 @@ export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
   ruled(["recorder", "card-present"], "recorder.card-present", "device", "Whether a card is in the recorder"),
   ruled(["recorder", "track-count"], "recorder.track-count", "device", "The recorder's track count"),
   ruled(["recorder", "source"], "recorder.source", "track", "The source a recorder track records; a write does not change the track count", undefined, { effects: RECORDER_SOURCE_EFFECTS }),
+  // A knob's assignment (F12-K-A): three strings, read and written in their order.
+  binding({
+    path: ["knob", "assignment"],
+    setting: "knob.assignment",
+    target: "knob",
+    summary: "The function a panel knob of a bank is assigned, with its two parameters",
+    value: knobTriplesHelp(),
+    placeholder: "",
+  }),
 ]);
 
 /** Whether a setting can be written: a read-only one has no `set` command. */
@@ -441,6 +452,30 @@ export function bandHelp(setting: SettingId, bands: readonly string[], verb: Set
     entry?.writableBands !== undefined && entry.writableBands.length < bands.length ? [`on ${bus}, a write is defined at ${all(entry.writableBands)} only`] : [],
   );
   return `The band: ${bands.slice(0, -1).join(", ")} or ${bands[bands.length - 1]}${partial.length === 0 ? "" : `; ${partial.join("; ")}, another band being refused as unsupported`}`;
+}
+
+/** The knob assignment's rule (F12-K): its banks, knobs, components and the triples a write takes. */
+interface KnobRule {
+  readonly banks: number;
+  readonly knobs: readonly string[];
+  readonly components: readonly { readonly name: string }[];
+  readonly triples: readonly (readonly [string, string, string])[];
+}
+
+function knobRule(): KnobRule {
+  return settingDefinitions["knob.assignment"].rule as unknown as KnobRule;
+}
+
+/** The triples a knob assignment write takes (F12-K-A), each as its three exact strings. */
+export function knobTriplesHelp(): string {
+  const triples = knobRule().triples.map((triple) => triple.map((each) => JSON.stringify(each)).join(", "));
+  return `Exactly one of these function, parameter1 and parameter2 triples, written in that order, an empty parameter given as "": ${triples.join("; ")}`;
+}
+
+/** The help text of `--bank` and `--knob` (F12-K-A). */
+export function knobTargetHelp(): { readonly bank: string; readonly knob: string } {
+  const rule = knobRule();
+  return { bank: `The knob bank: 1 to ${rule.banks}, not the bank the panel shows`, knob: `The knob: ${alternativesOf([...rule.knobs])} (panel ${rule.knobs.map((each) => each.toUpperCase()).join(", ")})` };
 }
 
 /** The help text of `--track` (F16-R): the recorder's tracks. */
