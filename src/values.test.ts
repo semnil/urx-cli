@@ -312,3 +312,30 @@ describe("the sends and buses (F05-S, F05-B)", () => {
     expect(parse(["channel", "stereo-assign", "get", "--channel", "1"], "one-shot").kind).toBe("command");
   });
 });
+
+describe("the Insert-FX and FX return types (F06-I, F06-F)", () => {
+  it("list a target's own effects with the catalog limits, and each FX bus's own menu", () => {
+    expect(settingValueHelp("channel.insert-fx.type").value).toBe(
+      "none, clean, crunch, lead, drive, pitch-fix, compander-h or compander-s; limits from the definitions, not checked before a write: clean, crunch, lead and drive up to 96 kHz, not on a stereo-linked pair, sharing the device-wide input amp slot; pitch-fix up to 48 kHz, not on a stereo-linked pair, sharing the device-wide input pitch slot; compander-h and compander-s up to 96 kHz, sharing the device-wide input compander slot",
+    );
+    expect(settingValueHelp("bus.insert-fx.type").value).toBe(
+      "none, compander-h, compander-s or multi-band-comp; limits from the definitions, not checked before a write: compander-h, compander-s and multi-band-comp up to 96 kHz, sharing the device-wide output dynamics slot",
+    );
+    expect(settingValueHelp("bus.fx.type")).toEqual({
+      value:
+        "On fx-1, rev-x-hall, rev-x-room, rev-x-plate, mono-delay or ping-pong; on fx-2, rev-r3-hall, rev-r3-room, rev-r3-plate, mono-delay or ping-pong; limits from the definitions, not checked before a write: rev-r3-hall, rev-r3-room, rev-r3-plate, mono-delay and ping-pong up to 96 kHz",
+      placeholder: "<value>",
+    });
+    // A selector without limits keeps its list alone.
+    expect(settingValueHelp("channel.rec-point").value).not.toContain("limits");
+  });
+
+  it("read every effect either FX bus has, and no none (F06-F-A)", () => {
+    const type = valueRuleOf("bus.fx.type") as Parameters<typeof parseValue>[0];
+    for (const text of ["rev-x-hall", "rev-r3-hall", "ping-pong"]) expect(parseValue(type, text), text).toBe(text);
+    expect(parseValue(type, "none")).toBeUndefined();
+    const insert = valueRuleOf("channel.insert-fx.type") as Parameters<typeof parseValue>[0];
+    expect(parseValue(insert, "none")).toBe("none");
+    expect(parseValue(insert, "multi-band-comp")).toBe("multi-band-comp");
+  });
+});

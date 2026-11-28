@@ -42,7 +42,7 @@ const binding = (spec: SettingBinding): SettingBinding => {
 const ruled = (path: readonly string[], setting: SettingId, target: TargetSyntax, summary: string): SettingBinding =>
   binding({ path, setting, target, summary, ...settingValueHelp(setting) });
 
-/** Every bound setting, in the order help lists them (F02-B, F03-G, F03-H to F03-K, F03-R, F04, then F05). */
+/** Every bound setting, in the order help lists them (F02-B, F03-G, F03-H to F03-K, F03-R, F04, F05, then F06). */
 export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
   // The physical MIC/LINE jacks (F02-B): the jack, not a channel routed from it.
   ruled(["input", "gain"], "input.gain", "input", "The gain of a physical input jack; turning HI-Z or Clip Safe on can change it on the device"),
@@ -167,6 +167,13 @@ export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
   ruled(["bus", "name"], "bus.name", "bus", "A bus's name, a display value that never renames its --bus token"),
   ruled(["bus", "color"], "bus.color", "bus", "A bus's color"),
   ruled(["channel", "stereo-assign"], "channel.stereo-assign", "channel", "Whether the channel is assigned to STEREO, apart from its on switch, fader and pan"),
+  // Insert-FX selection and on (F06-I-A): no rate, link or other holder is read first, and nothing else is changed.
+  ruled(["channel", "insert-fx", "type"], "channel.insert-fx.type", "channel", "The Insert-FX effect of a mono channel; selecting one can set its parameters to their defaults and turn it on, on the device"),
+  ruled(["channel", "insert-fx", "on"], "channel.insert-fx.on", "channel", "The Insert-FX of a mono channel on (engaged) or off (bypassed)"),
+  ruled(["bus", "insert-fx", "type"], "bus.insert-fx.type", "bus", "The Insert-FX effect of a bus; selecting one can set its parameters to their defaults and turn it on, on the device"),
+  ruled(["bus", "insert-fx", "on"], "bus.insert-fx.on", "bus", "The Insert-FX of a bus on (engaged) or off (bypassed)"),
+  // An FX return's effect type (F06-F-A): each FX bus has its own menu.
+  ruled(["bus", "fx", "type"], "bus.fx.type", "bus", "The effect type of an FX bus; selecting one, the same one included, sets its parameters to the type's defaults on the device"),
 ]);
 
 /** Whether a setting can be written: a read-only one has no `set` command. */

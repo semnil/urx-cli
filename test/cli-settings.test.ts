@@ -676,6 +676,74 @@ describe("the sends and buses (F05-S, F05-B)", () => {
   });
 });
 
+describe("the Insert-FX and FX return types (F06-I, F06-F)", () => {
+  const value = (uri: string) => `<id-a> post /vd/parameters/${uri}?operation=value`;
+  const parameterRequests = (requests: readonly string[]) => requests.filter((line) => line.includes("/vd/parameters/"));
+
+  it("write and read a mono channel's Insert-FX effect and on switch at their own addresses, none included (F06-I-A)", async () => {
+    const at = await unit({ parameters: { "135:0:0": 4294967295, "134:0:1": 1 } });
+    expect((await urx(["channel", "insert-fx", "type", "get", "--channel", "1"], at.listPort)).stdout).toMatch(/^channel 1: none \(observed/);
+    const set = await urx(["channel", "insert-fx", "type", "set", "--channel", "1", "--value", "pitch-fix", "--json"], at.listPort);
+    expect(JSON.parse(set.stdout).data).toMatchObject({ target: { channel: 1 }, requested: "pitch-fix", planned: "pitch-fix", outcome: "accepted" });
+    expect(at.requests.slice(-8)).toEqual([...CONNECT, ...guarded(value("135:0:0"))]);
+    expect((await urx(["channel", "insert-fx", "type", "get", "--channel", "1"], at.listPort)).stdout).toMatch(/^channel 1: pitch-fix \(observed/);
+    expect((await urx(["channel", "insert-fx", "on", "set", "--channel", "2", "--value", "off"], at.listPort)).stdout).toBe("channel 2: off accepted\n");
+    expect(at.requests.slice(-4)).toEqual(guarded(value("134:0:1")));
+  });
+
+  it("refuse an effect a target lacks, a stereo channel and a bus without the setting as unsupported, and an unknown effect before any request (F06-I-A)", async () => {
+    const at = await unit();
+    for (const args of [
+      ["channel", "insert-fx", "type", "set", "--channel", "1", "--value", "multi-band-comp"],
+      ["channel", "insert-fx", "type", "get", "--channel", "5"],
+      ["bus", "insert-fx", "type", "set", "--bus", "stereo", "--value", "clean"],
+      ["bus", "insert-fx", "type", "get", "--bus", "fx-1"],
+      // A MIX bus's selection and on have no write on URX44 (F03-G).
+      ["bus", "insert-fx", "type", "set", "--bus", "mix-1", "--value", "compander-h"],
+      ["bus", "insert-fx", "on", "set", "--bus", "mix-2", "--value", "on"],
+    ]) {
+      const result = await urx([...args, "--json"], at.listPort);
+      expect(JSON.parse(result.stdout).error.code, args.join(" ")).toBe("unsupported_operation");
+    }
+    expect(parameterRequests(at.requests)).toEqual([]);
+    const before = at.requests.length;
+    for (const text of ["reverb", "Clean", "", "1793"]) {
+      const result = await urx(["channel", "insert-fx", "type", "set", "--channel", "1", "--value", text, "--json"], at.listPort);
+      expect(JSON.parse(result.stdout).error.code, text).toBe("invalid_input");
+    }
+    expect(at.requests.slice(before)).toEqual([]);
+  });
+
+  it("write and read a bus's Insert-FX effect (F06-I-A)", async () => {
+    const at = await unit({ parameters: { "578:0:0": 1793 } });
+    expect((await urx(["bus", "insert-fx", "type", "get", "--bus", "stereo"], at.listPort)).stdout).toMatch(/^bus stereo: compander-h \(observed/);
+    expect((await urx(["bus", "insert-fx", "type", "set", "--bus", "stereo", "--value", "multi-band-comp"], at.listPort)).stdout).toBe("bus stereo: multi-band-comp accepted\n");
+    expect(at.requests.slice(-4)).toEqual(guarded(value("578:0:0")));
+  });
+
+  it("write and read an FX bus's effect type from its own menu, refusing the other bus's (F06-F-A)", async () => {
+    const at = await unit({ parameters: { "679:0:0": 1025, "683:0:0": 1024 } });
+    expect((await urx(["bus", "fx", "type", "get", "--bus", "fx-1"], at.listPort)).stdout).toMatch(/^bus fx-1: ping-pong \(observed/);
+    expect((await urx(["bus", "fx", "type", "set", "--bus", "fx-2", "--value", "rev-r3-room"], at.listPort)).stdout).toBe("bus fx-2: rev-r3-room accepted\n");
+    expect(at.requests.slice(-4)).toEqual(guarded(value("683:0:0")));
+    expect((await urx(["bus", "fx", "type", "get", "--bus", "fx-2"], at.listPort)).stdout).toMatch(/^bus fx-2: rev-r3-room \(observed/);
+    const before = at.requests.length;
+    for (const args of [
+      ["bus", "fx", "type", "set", "--bus", "fx-2", "--value", "rev-x-hall"],
+      ["bus", "fx", "type", "set", "--bus", "fx-1", "--value", "rev-r3-plate"],
+      ["bus", "fx", "type", "get", "--bus", "stereo"],
+    ]) {
+      const result = await urx([...args, "--json"], at.listPort);
+      expect(JSON.parse(result.stdout).error.code, args.join(" ")).toBe("unsupported_operation");
+    }
+    expect(parameterRequests(at.requests.slice(before))).toEqual([]);
+    // An FX menu has no none.
+    const none = at.requests.length;
+    expect(JSON.parse((await urx(["bus", "fx", "type", "set", "--bus", "fx-1", "--value", "none", "--json"], at.listPort)).stdout).error.code).toBe("invalid_input");
+    expect(at.requests.slice(none)).toEqual([]);
+  });
+});
+
 describe("the channel processing settings (F04)", () => {
   const value = (uri: string) => `<id-a> post /vd/parameters/${uri}?operation=value`;
 
