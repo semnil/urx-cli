@@ -7,23 +7,26 @@ import { channelIndex, MODELS, settingDefinitions, type Model } from "@urx/devic
 import {
   ConsoleLockGuard,
   dryRunSetting,
+  dryRunSettingAfter,
   OperationContext,
   operationFailureOf,
   previewSetting,
   readSetting,
+  settingHandlers,
   validateSetting,
   writeSetting,
   type CompositeReadProgress,
   type CompositeStep,
   type OperationFailure,
   type Reading,
+  type UnverifiedCondition,
   type VerifiedPlan,
   type WritePlan,
   type WriteProgress,
   type WriteResult,
 } from "@urx/device-control/operations";
 import { sideOptional, type SettingBinding, type SettingCommandVerb, type SettingVerb } from "./cli/settings.js";
-import { CommandRun } from "./command-run.js";
+import { CommandRun, type Outcome } from "./command-run.js";
 import { connect, disconnect, type VerifiedDevice } from "./connect.js";
 import type { Diagnostics } from "./diagnostics.js";
 import { ABANDONED, type CommandInterruption } from "./interrupts.js";
@@ -215,256 +218,377 @@ const isError = (value: unknown): value is ResultError => typeof value === "obje
 
 /** Runs one setting command and returns its exit code. */
 export async function runSetting(io: SettingIo, request: SettingRequest, json: boolean): Promise<number> {
-  const { binding, verb } = request;
-  const command = [...binding.path, verb].join(" ");
   const run = new CommandRun(io.diagnostics, io.interruption);
-  const dryRun = request.arguments.has("dry-run");
-
+  const setting = new SettingCommand(request);
   // The arguments are read before anything else: a refusal sends nothing.
-  const parsedTarget = targetOf(request);
-  const target = isError(parsedTarget) ? null : parsedTarget;
-  if (isError(parsedTarget)) run.stop(parsedTarget);
-  // The rule of the band the arguments name, for a band setting: a band without the setting has
-  // none. It comes from --band itself, so the value is read whether or not the target is: a refused
-  // target still shows the value it was asked to take.
-  const named = request.arguments.get("band");
-  const band = typeof named === "string" && (bandsOf(binding.setting) ?? []).includes(named) ? named : undefined;
-  // An FX-return parameter's rule is its effect's, from --effect and --parameter themselves, likewise.
-  const fx = binding.target === "fx-parameter";
-  const effectText = request.arguments.get("effect");
-  const parameterText = request.arguments.get("parameter");
-  const effect = typeof effectText === "string" ? effectText : undefined;
-  const parameter = typeof parameterText === "string" ? parameterText : undefined;
-  // A bus or output with a rule of its own (a routing source, an FX bus's menu) reads its value with that rule.
-  const keyText = request.arguments.get(binding.target.startsWith("output") ? "output" : "bus");
-  const keyed = band === undefined && typeof keyText === "string" ? addressRuleOf(binding.setting, keyText) : undefined;
-  const rule = fx ? fxValueRuleOf(binding.setting, effect, parameter) : (keyed ?? valueRuleOf(binding.setting, band));
-  // A device-wide setting has no target to name: its command path names it.
-  const where = target === null ? command : Object.keys(target).length === 0 ? binding.path.join(" ") : targetText(target);
-  const present = (value: unknown) => (value === undefined || value === null || !isSupported(rule) ? null : valueJson(rule, value));
-  let requested: unknown = undefined;
-  // Whether the value goes to urx-device as given, unread: for a target no model has.
-  let unread = false;
-  // A knob assignment's three strings, as given (F12-K-A): urx-device takes or refuses the triple.
-  const knob = binding.target === "knob";
-  if (verb === "set" && knob) {
-    requested = { function: request.arguments.get("function"), parameter1: request.arguments.get("parameter1"), parameter2: request.arguments.get("parameter2") };
-    // Only a triple the catalog lists is an assignment, on every model alike: another is refused before discovery.
-    const given = requested as Readonly<Record<string, unknown>>;
-    const listed = KNOB_RULE.triples.some(([name, first, second]) => given.function === name && given.parameter1 === first && given.parameter2 === second);
-    if (!listed && run.first() === null) run.stop({ code: "invalid_input", message: `--function, --parameter1 and --parameter2 are not one of the assignments \`${command}\` takes.` });
-  } else if (verb === "set") {
-    const text = request.arguments.get("value") as string;
-    // An identifier is ASCII digits only (F11-U-A): `139.0`, `-0` and `+1` are no index, though decimal text reads them.
-    const token = binding.identifier !== true || /^[0-9]+$/.test(text);
-    requested = isSupported(rule) && token ? parseValue(rule, text) : undefined;
-    // A value another band takes, or any value at a band without the setting, goes to urx-device as
-    // read there, so it tells a setting or value this band lacks (unsupported) from one no band takes.
-    if (requested === undefined && band !== undefined) requested = otherBandValue(binding, band, text);
-    // Likewise an FX-return parameter the named effect lacks, which urx-device refuses as unsupported.
-    if (requested === undefined && fx && !isSupported(rule)) requested = fxOtherValue(binding, effect, parameter, text);
-    // A target the shared rule has on no model takes any value to urx-device as given, which refuses the
-    // target as unsupported before it reads the value: the refusal does not depend on the value.
-    if (requested === undefined && target !== null && (lacksEverywhere(binding, target) || writesNowhere(binding, target))) {
-      requested = text;
-      unread = true;
-    }
-    if (requested === undefined && run.first() === null) run.stop({ code: "invalid_input", message: `--value is not one of the values \`${command}\` takes.` });
-  }
-
-  let device: VerifiedDevice | null = null;
-  let reading: Reading<unknown> | null = null;
-  let plan: VerifiedPlan<unknown> | WriteResult<unknown> | null = null;
-  let progress: WriteProgress<unknown> | null = null;
-  let intended: WritePlan<unknown> | null = null;
-  // A composite read's failed component (O12): null on success and where no component is to blame.
-  let failedComponent: string | null = null;
-  // A watch's output, once its first read has started (M1); the cause of a cancellation the watch asked for itself.
-  let watching: WatchOutput<Reading<unknown>> | null = null;
-  let cancelled: OutputFailure | null = null;
-  // A composite write's own failure, for the step it stopped at (O11): kept apart from the command's first stop.
-  let stepError: ResultError | null = null;
-
+  if (setting.refusal !== null) run.stop(setting.refusal);
   const check = run.first() === null ? io.addon() : null;
   if (check !== null && !check.ok) run.stop(addonFailure(check.problem));
-  else if (check !== null && target !== null && run.first() === null) {
+  else if (check !== null && run.first() === null) {
     const deviceId = request.arguments.get("device");
     const connected = await connect(run, io.diagnostics, check.addon, typeof deviceId === "string" ? deviceId : undefined, io.listPort);
     if (connected !== null) {
-      device = connected.device;
+      setting.device = connected.device;
       if (run.first() === null) {
         const { connection, notifications } = connected.opened;
         const transport = new AddonTransport(connection, notifications);
-        const context = new OperationContext(transport, device.model);
-        // A Ctrl+C reaches every operation on the connection, the lock guard's registration included (U5).
-        run.interruption.onInterrupt(() => {
-          context.cancel("interrupted");
-          transport.cancelAll("interrupted");
-        });
         await run.note("execution", "started");
         const executing = run.mark();
-        const stopped = (error: unknown) => {
-          const operation = operationFailureOf(error);
-          if (operation === undefined) {
-            run.stop({ code: "internal_error", message: "An internal error occurred." });
-            return;
-          }
-          // Only a write's own failure carries write evidence.
-          const evidence = operation.progress as (WriteProgress<unknown> & { cleanup?: unknown }) | null;
-          if (verb === "set" && progress === null && evidence !== null && typeof evidence === "object" && "outcome" in evidence) {
-            progress = evidence;
-            if ("steps" in evidence) stepError = operationFailure(operation as OperationFailure);
-          }
-          const read = operation.progress as CompositeReadProgress | null;
-          if (verb !== "set" && read !== null && typeof read === "object" && typeof read.failedComponent === "string") failedComponent ??= read.failedComponent;
-          // The cancellation a Ctrl+C asked for is that Ctrl+C, already the stop, as a watch's failed output is.
-          const asked = (code: string) => (code === "interrupted" && run.interruption.interrupted) || code === cancelled;
-          if (!asked(operation.code)) run.stop(operationFailure(operation as OperationFailure));
-          // A cause found after the first stop, such as a sent lock read's own failure after a
-          // Ctrl+C, is reported beside it once (E3), even with the stop's own code.
-          const later = operation.later;
-          if (later !== undefined && !asked(later.code)) run.stop(laterFailure(later));
-          // A guard that could not release its own resources after failing reports that cause too.
-          if (typeof evidence?.cleanup === "string") run.stop(failure(evidence.cleanup as CauseCode));
-        };
-        try {
-          // No request starts once the command has stopped, as after a failed standard error (U5).
-          if (run.first() !== null) {
-            // Nothing to run.
-          } else if (verb === "get") {
-            const read = await run.interruption.race(readSetting(context, binding.setting as never, target as never));
-            if (read !== ABANDONED) reading = read;
-          } else if (verb === "watch") {
-            const deviceShown = { id: device.id, model: device.model };
-            // An observation's record or lines, with the omissions counted when its output starts (O15).
-            const row = (observation: Reading<unknown>, omitted: number) =>
-              json
-                ? jsonLine({
-                    type: "observation",
-                    command,
-                    data: { mode: "execute", device: deviceShown, target, reading: readingJson(knob, present, observation), omitted_total: { value: omitted } },
-                    error: null,
-                  })
-                : readingLines(knob, rule, where, observation, `; omitted so far: ${omitted}`);
-            // A row that cannot be written ends the watch (U5): its read in flight is cancelled with that cause.
-            const pause = new Pause();
-            run.interruption.onInterrupt(() => pause.wake());
-            const output = new WatchOutput<Reading<unknown>>(io.stdout, run.interruption, row, (failure) => {
-              cancelled = failure;
-              run.outputFailed(failure);
-              context.cancel(failure);
-              transport.cancelAll(failure);
-              pause.wake();
-            });
-            watching = output;
-            try {
-              // The first read is the initial observation; later ones are output only when their value
-              // changed from the previous read's, whatever their observation times (M1, M4).
-              let previous: string | undefined;
-              while (run.first() === null) {
-                const read = await run.interruption.race(readSetting(context, binding.setting as never, target as never));
-                // A read that completes once the watch is ending is not adopted.
-                if (read === ABANDONED || run.first() !== null) break;
-                const key = valueKey(knob, present, read);
-                if (key !== previous) output.offer(read);
-                previous = key;
-                await run.interruption.race(pause.for(io.watchIntervalMs ?? WATCH_INTERVAL_MS));
-              }
-            } catch (error) {
-              stopped(error);
-            }
-            // On the way out: the row being written, then the one held for output (O7).
-            await output.drain();
-          } else {
-            // A dry run takes the same guard as the write it previews and sends no setting (F20-L-A, O13).
-            const operate = (): Promise<VerifiedPlan<unknown> | WriteResult<unknown>> =>
-              dryRun
-                ? (dryRunSetting(context, binding.setting as never, target as never, requested as never) as Promise<VerifiedPlan<unknown>>)
-                : (writeSetting(context, binding.setting as never, target as never, requested as never) as Promise<WriteResult<unknown>>);
-            // The plan without traffic, so a write that is never sent still shows what it would have sent.
-            try {
-              intended = previewSetting(device.model, binding.setting as never, target as never, requested as never) as WritePlan<unknown>;
-            } catch {
-              // The guarded path's own validation reports the refusal.
-            }
-            plan = await guarded(run, context, binding, target, requested, operate, stopped);
-          }
-        } catch (error) {
-          stopped(error);
-        } finally {
-          context.finish();
-        }
+        await setting.execute(run, io, json, transport, null);
         await run.ended("execution", executing);
       }
       await disconnect(run, connected);
     }
   }
+  return run.finish(io.stdout, json, setting.command, (error) => setting.outcome(error), (error) => setting.exit(error));
+}
 
-  const deviceJson = device === null ? null : { id: device.id, model: device.model };
-  // A requested value shown even where the named band gives no rule: as every band rule that reads it shows it.
-  const givenValue = request.arguments.get("value") as string;
-  const shownRequested = (value: unknown) =>
-    verb !== "set" || (isSupported(rule) && !unread)
-      ? present(value)
-      : ((fx ? agreedJson(fxCandidateRules(binding.setting, effect, parameter), givenValue) : isSupported(rule) ? agreedJson([rule], givenValue) : bandRequestedJson(binding, givenValue)) ?? null);
-  return run.finish(
-    io.stdout,
-    json,
-    command,
-    (error) => {
-      const base = { mode: dryRun ? "dry_run" : "execute", device: deviceJson, target };
-      if (verb === "watch") {
-        // The terminal result carries the counts and no value (O15); a composite setting, the component a failed read stopped at (O12).
-        const omitted = watching?.omitted ?? 0;
-        const data = { ...base, reading: null, omitted_total: { value: omitted }, ...(knob ? { failed_component: failedComponent } : {}) };
-        return { data, human: watching === null ? null : `${where}: watch ended; omitted in total: ${omitted}\n` };
+/**
+ * What a run shares across its lines (F20-L-A, O13): the Console Lock guard
+ * its write lines run under, opened before the first and released after the
+ * last, and the conditions earlier unsent writes of a dry run can change.
+ */
+export interface SharedRun {
+  guard(): Promise<ConsoleLockGuard | null>;
+  readonly affected?: ReadonlySet<UnverifiedCondition>;
+}
+
+/**
+ * One setting command: what its arguments name and ask, read before anything
+ * is sent (B2), its run on a connection, and its result. A command file runs
+ * one for each of its lines.
+ */
+export class SettingCommand {
+  readonly binding: SettingBinding;
+  readonly verb: SettingCommandVerb;
+  readonly command: string;
+  readonly dryRun: boolean;
+  readonly knob: boolean;
+  readonly target: Target | null;
+  /** The first refusal the arguments give, before any device is involved. */
+  readonly refusal: ResultError | null;
+  readonly where: string;
+  readonly #request: SettingRequest;
+  readonly #fx: boolean;
+  readonly #effect: string | undefined;
+  readonly #parameter: string | undefined;
+  readonly #rule: ReturnType<typeof valueRuleOf> | ReturnType<typeof fxValueRuleOf>;
+  readonly #requested: unknown;
+  /** Whether the value goes to urx-device as given, unread: for a target no model has. */
+  readonly #unread: boolean;
+
+  device: VerifiedDevice | null = null;
+  #reading: Reading<unknown> | null = null;
+  #plan: VerifiedPlan<unknown> | WriteResult<unknown> | null = null;
+  #progress: WriteProgress<unknown> | null = null;
+  #intended: WritePlan<unknown> | null = null;
+  /** A composite read's failed component (O12): null on success and where no component is to blame. */
+  #failedComponent: string | null = null;
+  /** A watch's output, once its first read has started (M1). */
+  #watching: WatchOutput<Reading<unknown>> | null = null;
+  /** The cause of a cancellation the watch asked for itself. */
+  #cancelled: OutputFailure | null = null;
+  /** A composite write's own failure, for the step it stopped at (O11): kept apart from the command's first stop. */
+  #stepError: ResultError | null = null;
+
+  /** `dryRun` is the command's own `--dry-run`, or a whole run's. */
+  constructor(request: SettingRequest, dryRun = request.arguments.has("dry-run")) {
+    const { binding, verb } = request;
+    this.#request = request;
+    this.binding = binding;
+    this.verb = verb;
+    this.command = [...binding.path, verb].join(" ");
+    this.dryRun = dryRun;
+    const command = this.command;
+    let refusal: ResultError | null = null;
+    const refuse = (error: ResultError) => {
+      refusal ??= error;
+    };
+    const parsedTarget = targetOf(request);
+    const target = isError(parsedTarget) ? null : parsedTarget;
+    if (isError(parsedTarget)) refuse(parsedTarget);
+    this.target = target;
+    // The rule of the band the arguments name, for a band setting: a band without the setting has
+    // none. It comes from --band itself, so the value is read whether or not the target is: a refused
+    // target still shows the value it was asked to take.
+    const named = request.arguments.get("band");
+    const band = typeof named === "string" && (bandsOf(binding.setting) ?? []).includes(named) ? named : undefined;
+    // An FX-return parameter's rule is its effect's, from --effect and --parameter themselves, likewise.
+    const fx = binding.target === "fx-parameter";
+    const effectText = request.arguments.get("effect");
+    const parameterText = request.arguments.get("parameter");
+    const effect = typeof effectText === "string" ? effectText : undefined;
+    const parameter = typeof parameterText === "string" ? parameterText : undefined;
+    this.#fx = fx;
+    this.#effect = effect;
+    this.#parameter = parameter;
+    // A bus or output with a rule of its own (a routing source, an FX bus's menu) reads its value with that rule.
+    const keyText = request.arguments.get(binding.target.startsWith("output") ? "output" : "bus");
+    const keyed = band === undefined && typeof keyText === "string" ? addressRuleOf(binding.setting, keyText) : undefined;
+    const rule = fx ? fxValueRuleOf(binding.setting, effect, parameter) : (keyed ?? valueRuleOf(binding.setting, band));
+    this.#rule = rule;
+    // A device-wide setting has no target to name: its command path names it.
+    this.where = target === null ? command : Object.keys(target).length === 0 ? binding.path.join(" ") : targetText(target);
+    let requested: unknown = undefined;
+    let unread = false;
+    // A knob assignment's three strings, as given (F12-K-A): urx-device takes or refuses the triple.
+    const knob = binding.target === "knob";
+    this.knob = knob;
+    if (verb === "set" && knob) {
+      requested = { function: request.arguments.get("function"), parameter1: request.arguments.get("parameter1"), parameter2: request.arguments.get("parameter2") };
+      // Only a triple the catalog lists is an assignment, on every model alike: another is refused before discovery.
+      const given = requested as Readonly<Record<string, unknown>>;
+      const listed = KNOB_RULE.triples.some(([name, first, second]) => given.function === name && given.parameter1 === first && given.parameter2 === second);
+      if (!listed) refuse({ code: "invalid_input", message: `--function, --parameter1 and --parameter2 are not one of the assignments \`${command}\` takes.` });
+    } else if (verb === "set") {
+      const text = request.arguments.get("value") as string;
+      // An identifier is ASCII digits only (F11-U-A): `139.0`, `-0` and `+1` are no index, though decimal text reads them.
+      const token = binding.identifier !== true || /^[0-9]+$/.test(text);
+      requested = isSupported(rule) && token ? parseValue(rule, text) : undefined;
+      // A value another band takes, or any value at a band without the setting, goes to urx-device as
+      // read there, so it tells a setting or value this band lacks (unsupported) from one no band takes.
+      if (requested === undefined && band !== undefined) requested = otherBandValue(binding, band, text);
+      // Likewise an FX-return parameter the named effect lacks, which urx-device refuses as unsupported.
+      if (requested === undefined && fx && !isSupported(rule)) requested = fxOtherValue(binding, effect, parameter, text);
+      // A target the shared rule has on no model takes any value to urx-device as given, which refuses the
+      // target as unsupported before it reads the value: the refusal does not depend on the value.
+      if (requested === undefined && target !== null && (lacksEverywhere(binding, target) || writesNowhere(binding, target))) {
+        requested = text;
+        unread = true;
       }
-      if (knob) {
-        const written = (plan ?? progress ?? intended) as { steps?: readonly CompositeStep[] } | null;
-        // A dry run whose guard or prerequisites passed has its verified plan; one that did not stopped before any step.
-        return knobResult(base, verb, dryRun, error, reading, failedComponent, written, stepError, plan !== null, (plan as VerifiedPlan<unknown> | null)?.unverified ?? [], where);
+      if (requested === undefined) refuse({ code: "invalid_input", message: `--value is not one of the values \`${command}\` takes.` });
+    }
+    this.#requested = requested;
+    this.#unread = unread;
+    this.refusal = refusal;
+  }
+
+  #present(value: unknown): unknown {
+    const rule = this.#rule;
+    return value === undefined || value === null || !isSupported(rule) ? null : valueJson(rule, value);
+  }
+
+  /**
+   * The checks of the target and value against `model` that need no traffic
+   * (B2): a write's urx-device validation, and a read's target check where
+   * its setting has one. A command file runs them for every line before the
+   * first line runs.
+   */
+  check(model: string): ResultError | null {
+    const { binding, target } = this;
+    try {
+      if (this.verb === "set") validateSetting(model, binding.setting as never, target as never, this.#requested as never);
+      else {
+        const handler = settingHandlers[binding.setting] as { check?: (model: string, target: unknown) => void; locate?: (model: string, target: unknown) => unknown };
+        if (handler.check !== undefined) handler.check(model, target);
+        else handler.locate?.(model, target);
       }
-      if (verb === "get") {
-        // A value read before a later failure, such as a failed close, is still the result's.
-        const data = { ...base, reading: reading === null ? null : readingJson(false, present, reading) };
-        const human = reading === null || !isSupported(rule) ? null : readingLines(false, rule, where, reading, "");
-        return { data, human };
+    } catch (error) {
+      const operation = operationFailureOf(error);
+      return operation === undefined ? { code: "internal_error", message: "An internal error occurred." } : operationFailure(operation as OperationFailure);
+    }
+    return null;
+  }
+
+  /**
+   * Runs the command on `transport`'s connection: one context, its read,
+   * watch, write or dry run, and nothing once the run has stopped. `shared`
+   * is a command file's, whose write lines take its one guard.
+   */
+  async execute(run: CommandRun, io: SettingIo, json: boolean, transport: AddonTransport, shared: SharedRun | null): Promise<void> {
+    const device = this.device as VerifiedDevice;
+    const { binding, verb, target, knob, command, where } = this;
+    const context = new OperationContext(transport, device.model);
+    // A Ctrl+C reaches every operation on the connection, the lock guard's registration included (U5).
+    run.interruption.onInterrupt(() => {
+      context.cancel("interrupted");
+      transport.cancelAll("interrupted");
+    });
+    const stopped = (error: unknown) => this.#stopped(run, error);
+    try {
+      // No request starts once the command has stopped, as after a failed standard error (U5).
+      if (run.first() !== null) {
+        // Nothing to run.
+      } else if (verb === "get") {
+        const read = await run.interruption.race(readSetting(context, binding.setting as never, target as never));
+        if (read !== ABANDONED) this.#reading = read;
+      } else if (verb === "watch") {
+        const deviceShown = { id: device.id, model: device.model };
+        const present = (value: unknown) => this.#present(value);
+        // An observation's record or lines, with the omissions counted when its output starts (O15).
+        const row = (observation: Reading<unknown>, omitted: number) =>
+          json
+            ? jsonLine({
+                type: "observation",
+                command,
+                data: { mode: "execute", device: deviceShown, target, reading: readingJson(knob, present, observation), omitted_total: { value: omitted } },
+                error: null,
+              })
+            : readingLines(knob, this.#rule, where, observation, `; omitted so far: ${omitted}`);
+        // A row that cannot be written ends the watch (U5): its read in flight is cancelled with that cause.
+        const pause = new Pause();
+        run.interruption.onInterrupt(() => pause.wake());
+        const output = new WatchOutput<Reading<unknown>>(io.stdout, run.interruption, row, (failure) => {
+          this.#cancelled = failure;
+          run.outputFailed(failure);
+          context.cancel(failure);
+          transport.cancelAll(failure);
+          pause.wake();
+        });
+        this.#watching = output;
+        try {
+          // The first read is the initial observation; later ones are output only when their value
+          // changed from the previous read's, whatever their observation times (M1, M4).
+          let previous: string | undefined;
+          while (run.first() === null) {
+            const read = await run.interruption.race(readSetting(context, binding.setting as never, target as never));
+            // A read that completes once the watch is ending is not adopted.
+            if (read === ABANDONED || run.first() !== null) break;
+            const key = valueKey(knob, present, read);
+            if (key !== previous) output.offer(read);
+            previous = key;
+            await run.interruption.race(pause.for(io.watchIntervalMs ?? WATCH_INTERVAL_MS));
+          }
+        } catch (error) {
+          stopped(error);
+        }
+        // On the way out: the row being written, then the one held for output (O7).
+        await output.drain();
+      } else {
+        const requested = this.#requested;
+        const affected = shared?.affected;
+        // A dry run takes the same guard as the write it previews and sends no setting (F20-L-A, O13); after earlier
+        // unsent writes of a dry run, the conditions they can change are unverified rather than refused.
+        const operate = (): Promise<VerifiedPlan<unknown> | WriteResult<unknown>> =>
+          this.dryRun
+            ? ((affected === undefined
+                ? dryRunSetting(context, binding.setting as never, target as never, requested as never)
+                : dryRunSettingAfter(context, affected, binding.setting as never, target as never, requested as never)) as Promise<VerifiedPlan<unknown>>)
+            : (writeSetting(context, binding.setting as never, target as never, requested as never) as Promise<WriteResult<unknown>>);
+        // The plan without traffic, so a write that is never sent still shows what it would have sent.
+        try {
+          this.#intended = previewSetting(device.model, binding.setting as never, target as never, requested as never) as WritePlan<unknown>;
+        } catch {
+          // The guarded path's own validation reports the refusal.
+        }
+        this.#plan = await guarded(run, context, binding, target, requested, operate, stopped, shared);
       }
-      const written = (plan ?? progress ?? intended) as { requested: unknown; planned: unknown; outcome?: string } | null;
-      const outcome = dryRun ? "not_sent" : (written?.outcome ?? "not_sent");
-      const data = {
-        ...base,
-        requested: shownRequested(written?.requested ?? requested),
-        planned: present(written?.planned),
-        outcome,
-        // A single setting's dry run has no earlier unsent write, so each condition has no step (O13).
-        ...(dryRun ? { unverified: ((plan as VerifiedPlan<unknown> | null)?.unverified ?? []).map((code) => ({ code, message: UNVERIFIED, step: null })) } : {}),
-      };
-      // The write's own outcome is shown whatever else failed, so acceptance, rejection and uncertainty stay apart (O2).
-      let human: string | null = null;
-      if (written !== null && written.planned !== null && written.planned !== undefined && isSupported(rule)) {
-        const asked = sameValue(written.requested, written.planned) ? "" : ` (requested ${valueText(rule, written.requested)})`;
-        const value = valueText(rule, written.planned);
-        // A preview names what the write can do beyond its value (F11-C-A, F16-R-A).
-        if (dryRun) human = error === null ? `${where}: would send ${value}${asked}; nothing was sent (dry run)\n${binding.effects === undefined ? "" : `${binding.effects}.\n`}` : null;
-        else if (outcome === "accepted") human = `${where}: ${value} accepted${asked}\n`;
-        else if (outcome === "rejected") human = `${where}: ${value} rejected by the device${asked}\n`;
-        // Uncertain covers a send that may not have finished as well as an answer that never came (K34).
-        else if (outcome === "uncertain") human = `${where}: whether the device received and accepted ${value} is unknown${asked}\n`;
-        else human = `${where}: ${value} not sent${asked}\n`;
-      }
+    } catch (error) {
+      stopped(error);
+    } finally {
+      context.finish();
+    }
+  }
+
+  #stopped(run: CommandRun, error: unknown): void {
+    const operation = operationFailureOf(error);
+    if (operation === undefined) {
+      run.stop({ code: "internal_error", message: "An internal error occurred." });
+      return;
+    }
+    // Only a write's own failure carries write evidence.
+    const evidence = operation.progress as (WriteProgress<unknown> & { cleanup?: unknown }) | null;
+    if (this.verb === "set" && this.#progress === null && evidence !== null && typeof evidence === "object" && "outcome" in evidence) {
+      this.#progress = evidence;
+      if ("steps" in evidence) this.#stepError = operationFailure(operation as OperationFailure);
+    }
+    const read = operation.progress as CompositeReadProgress | null;
+    if (this.verb !== "set" && read !== null && typeof read === "object" && typeof read.failedComponent === "string") this.#failedComponent ??= read.failedComponent;
+    // The cancellation a Ctrl+C asked for is that Ctrl+C, already the stop, as a watch's failed output is.
+    const asked = (code: string) => (code === "interrupted" && run.interruption.interrupted) || code === this.#cancelled;
+    if (!asked(operation.code)) run.stop(operationFailure(operation as OperationFailure));
+    // A cause found after the first stop, such as a sent lock read's own failure after a
+    // Ctrl+C, is reported beside it once (E3), even with the stop's own code.
+    const later = operation.later;
+    if (later !== undefined && !asked(later.code)) run.stop(laterFailure(later));
+    // A guard that could not release its own resources after failing reports that cause too.
+    if (typeof evidence?.cleanup === "string") run.stop(failure(evidence.cleanup as CauseCode));
+  }
+
+  /** The result's data and human text for the decided `error` (O10–O13, O15). */
+  outcome(error: ResultError | null): Outcome {
+    const { binding, verb, knob, where, dryRun, target } = this;
+    const rule = this.#rule;
+    const reading = this.#reading;
+    const plan = this.#plan;
+    const present = (value: unknown) => this.#present(value);
+    const device = this.device;
+    const base = { mode: dryRun ? "dry_run" : "execute", device: device === null ? null : { id: device.id, model: device.model }, target };
+    if (verb === "watch") {
+      // The terminal result carries the counts and no value (O15); a composite setting, the component a failed read stopped at (O12).
+      const omitted = this.#watching?.omitted ?? 0;
+      const data = { ...base, reading: null, omitted_total: { value: omitted }, ...(knob ? { failed_component: this.#failedComponent } : {}) };
+      return { data, human: this.#watching === null ? null : `${where}: watch ended; omitted in total: ${omitted}\n` };
+    }
+    if (knob) {
+      const written = (plan ?? this.#progress ?? this.#intended) as { steps?: readonly CompositeStep[] } | null;
+      // A dry run whose guard or prerequisites passed has its verified plan; one that did not stopped before any step.
+      return knobResult(base, verb, dryRun, error, reading, this.#failedComponent, written, this.#stepError, plan !== null, (plan as VerifiedPlan<unknown> | null)?.unverified ?? [], where);
+    }
+    if (verb === "get") {
+      // A value read before a later failure, such as a failed close, is still the result's.
+      const data = { ...base, reading: reading === null ? null : readingJson(false, present, reading) };
+      const human = reading === null || !isSupported(rule) ? null : readingLines(false, rule, where, reading, "");
       return { data, human };
-    },
-    // A write sent without a confirmed answer is uncertain acceptance (E1); a composite write with an accepted step
-    // before its failure is a partial success (O11), apart from an interruption, which keeps its own code.
-    (error: ResultError) => {
-      const steps = ((progress ?? plan) as { steps?: readonly CompositeStep[] } | null)?.steps ?? [];
-      // Every step accepted is no partial success: a later failure, such as the lock's release, keeps its own code.
-      if (knob && error.code !== "interrupted" && steps.some((step) => step.outcome === "accepted") && steps.some((step) => step.outcome !== "accepted")) return EXIT.partial;
-      if (knob && steps.some((step) => step.outcome === "uncertain")) return error.code === "interrupted" ? baseExitCode(error.code) : EXIT.uncertain;
-      return (progress as WriteProgress<unknown> | null)?.outcome === "uncertain" ? EXIT.uncertain : baseExitCode(error.code);
-    },
-  );
+    }
+    // A requested value shown even where the named band gives no rule: as every band rule that reads it shows it.
+    const givenValue = this.#request.arguments.get("value") as string;
+    const shownRequested = (value: unknown) =>
+      isSupported(rule) && !this.#unread
+        ? present(value)
+        : ((this.#fx ? agreedJson(fxCandidateRules(binding.setting, this.#effect, this.#parameter), givenValue) : isSupported(rule) ? agreedJson([rule], givenValue) : bandRequestedJson(binding, givenValue)) ?? null);
+    const written = (plan ?? this.#progress ?? this.#intended) as { requested: unknown; planned: unknown; outcome?: string } | null;
+    const outcome = dryRun ? "not_sent" : (written?.outcome ?? "not_sent");
+    const unverified = (plan as VerifiedPlan<unknown> | null)?.unverified ?? [];
+    const data = {
+      ...base,
+      requested: shownRequested(written?.requested ?? this.#requested),
+      planned: present(written?.planned),
+      outcome,
+      // A single setting has no steps, so each unverified condition has none (O13).
+      ...(dryRun ? { unverified: unverified.map((code) => ({ code, message: UNVERIFIED, step: null })) } : {}),
+    };
+    // The write's own outcome is shown whatever else failed, so acceptance, rejection and uncertainty stay apart (O2).
+    let human: string | null = null;
+    if (written !== null && written.planned !== null && written.planned !== undefined && isSupported(rule)) {
+      const asked = sameValue(written.requested, written.planned) ? "" : ` (requested ${valueText(rule, written.requested)})`;
+      const value = valueText(rule, written.planned);
+      // A preview names what the write can do beyond its value (F11-C-A, F16-R-A), and the conditions it could not verify (W4).
+      const conditions = unverified.map((code) => `${where}: unverified (${code}): ${UNVERIFIED}\n`).join("");
+      if (dryRun) human = error === null ? `${where}: would send ${value}${asked}; nothing was sent (dry run)\n${conditions}${binding.effects === undefined ? "" : `${binding.effects}.\n`}` : null;
+      else if (outcome === "accepted") human = `${where}: ${value} accepted${asked}\n`;
+      else if (outcome === "rejected") human = `${where}: ${value} rejected by the device${asked}\n`;
+      // Uncertain covers a send that may not have finished as well as an answer that never came (K34).
+      else if (outcome === "uncertain") human = `${where}: whether the device received and accepted ${value} is unknown${asked}\n`;
+      else human = `${where}: ${value} not sent${asked}\n`;
+    }
+    return { data, human };
+  }
+
+  /**
+   * The exit code of a failed result: a write sent without a confirmed answer is uncertain acceptance (E1); a
+   * composite write with an accepted step before its failure is a partial success (O11), apart from an
+   * interruption, which keeps its own code.
+   */
+  exit(error: ResultError): number {
+    const knob = this.knob;
+    const progress = this.#progress;
+    const steps = ((progress ?? this.#plan) as { steps?: readonly CompositeStep[] } | null)?.steps ?? [];
+    // Every step accepted is no partial success: a later failure, such as the lock's release, keeps its own code.
+    if (knob && error.code !== "interrupted" && steps.some((step) => step.outcome === "accepted") && steps.some((step) => step.outcome !== "accepted")) return EXIT.partial;
+    if (knob && steps.some((step) => step.outcome === "uncertain")) return error.code === "interrupted" ? baseExitCode(error.code) : EXIT.uncertain;
+    return (progress as WriteProgress<unknown> | null)?.outcome === "uncertain" ? EXIT.uncertain : baseExitCode(error.code);
+  }
+
+  /** Whether the command is a write, previewed or sent, which runs under the Console Lock guard. */
+  get writes(): boolean {
+    return this.verb === "set";
+  }
+
+  /** The write the command would make, for a dry run's later lines (O13): its setting and target. */
+  get step(): { readonly setting: string; readonly target: Target | null } {
+    return { setting: this.binding.setting, target: this.target };
+  }
 }
 
 /** A knob assignment's components as read (O12): each with its own value and time. */
@@ -715,9 +839,32 @@ async function guarded<T>(
   requested: unknown,
   operate: () => Promise<T>,
   stopped: (error: unknown) => void,
+  shared: SharedRun | null,
 ): Promise<T | null> {
   validateSetting(context.model, binding.setting as never, target as never, requested as never);
   if (run.first() !== null) return null;
+  // A command file's write lines share its guard, which the run opens before its first and releases after its last.
+  if (shared !== null) {
+    const guard = await run.interruption.race(shared.guard());
+    if (guard === ABANDONED || guard === null || run.first() !== null) return null;
+    let result: T | null = null;
+    try {
+      const detach = await run.interruption.race(guard.begin(context));
+      if (detach !== ABANDONED) {
+        try {
+          if (run.first() === null) {
+            const done = await run.interruption.race(operate());
+            if (done !== ABANDONED) result = done;
+          }
+        } finally {
+          detach();
+        }
+      }
+    } catch (error) {
+      stopped(error);
+    }
+    return result;
+  }
   const opened = await run.interruption.race(ConsoleLockGuard.open(context));
   if (opened === ABANDONED) return null;
   let result: T | null = null;
