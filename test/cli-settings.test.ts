@@ -744,6 +744,85 @@ describe("the Insert-FX and FX return types (F06-I, F06-F)", () => {
   });
 });
 
+describe("the FX return parameters (F06-F, F06-V)", () => {
+  const get = (uri: string) => `<id-a> get /vd/parameters/${uri}`;
+  const value = (uri: string) => `<id-a> post /vd/parameters/${uri}?operation=value`;
+  const parameterRequests = (requests: readonly string[]) => requests.filter((line) => line.includes("/vd/parameters/"));
+  const reverb = ["bus", "fx", "parameter"];
+  const hall = ["--bus", "fx-1", "--effect", "rev-x-hall", "--parameter", "reverb-time"];
+
+  it("read a REV-X Reverb Time in seconds after reading the type and the Room Size (F06-F-A)", async () => {
+    const at = await unit({ parameters: { "679:0:0": 0, "681:0:12": 0, "681:0:7": 24 } });
+    const read = await urx([...reverb, "get", ...hall, "--json"], at.listPort);
+    expect(JSON.parse(read.stdout).data).toMatchObject({
+      target: { bus: "fx-1", effect: "rev-x-hall", parameter: "reverb-time" },
+      reading: { value: 0.927, state: "finite", unit: "s" },
+    });
+    expect(at.requests).toEqual([...CONNECT, get("679:0:0"), get("681:0:12"), get("681:0:7")]);
+    expect((await urx([...reverb, "get", ...hall], at.listPort)).stdout).toMatch(/^bus fx-1 rev-x-hall reverb-time: 0.927 s \(observed/);
+  });
+
+  it("write a parameter once the type read finds the expected effect, at the bus's own array (F06-F-A)", async () => {
+    const at = await unit({ parameters: { "683:0:0": 1024, "685:0:7": 0 } });
+    const set = await urx([...reverb, "set", "--bus", "fx-2", "--effect", "mono-delay", "--parameter", "feedback", "--value=-20", "--json"], at.listPort);
+    expect(JSON.parse(set.stdout).data).toMatchObject({ planned: { value: -20, state: "finite", unit: "%" }, outcome: "accepted" });
+    expect(at.requests.slice(CONNECT.length)).toEqual([
+      `<id-a> post /vd/parameters/895:0:0?operation=regist`,
+      get("895:0:0"),
+      get("683:0:0"),
+      value("685:0:7"),
+      `<id-a> post /vd/parameters/895:0:0?operation=unregist`,
+    ]);
+  });
+
+  it("refuse a parameter when the bus has another effect, touching nothing at the parameter (F06-F-A)", async () => {
+    const at = await unit({ parameters: { "679:0:0": 1, "681:0:7": 24 } });
+    const result = await urx([...reverb, "get", ...hall, "--json"], at.listPort);
+    expect(JSON.parse(result.stdout).error.code).toBe("precondition_failed");
+    expect(parameterRequests(at.requests)).toEqual([get("679:0:0")]);
+  });
+
+  it("read a filter's THRU as its own state, shown alone (F06-V-B)", async () => {
+    const at = await unit({ parameters: { "683:0:0": 1024, "685:0:9": 0 } });
+    const args = [...reverb, "get", "--bus", "fx-2", "--effect", "mono-delay", "--parameter", "hpf"];
+    expect(JSON.parse((await urx([...args, "--json"], at.listPort)).stdout).data.reading).toMatchObject({ value: null, state: "thru", unit: "Hz" });
+    expect((await urx(args, at.listPort)).stdout).toMatch(/^bus fx-2 mono-delay hpf: thru \(observed/);
+  });
+
+  it("refuse a combination the effect or bus lacks as unsupported, and a time outside the effect's range, before any parameter request (F06-F-A)", async () => {
+    const at = await unit();
+    for (const [args, code] of [
+      [[...reverb, "get", "--bus", "fx-2", "--effect", "rev-x-hall", "--parameter", "reverb-time"], "unsupported_operation"],
+      [[...reverb, "get", "--bus", "fx-1", "--effect", "mono-delay", "--parameter", "room-size"], "unsupported_operation"],
+      // A value for a parameter the effect lacks still reaches urx-device, which tells the combination is unsupported.
+      [[...reverb, "set", "--bus", "fx-1", "--effect", "mono-delay", "--parameter", "room-size", "--value", "5"], "unsupported_operation"],
+      [[...reverb, "get", "--bus", "stereo", "--effect", "mono-delay", "--parameter", "bpm"], "unsupported_operation"],
+      [[...reverb, "set", ...hall, "--value", "31.5"], "invalid_input"],
+    ] as const) {
+      const result = await urx([...args, "--json"], at.listPort);
+      expect(JSON.parse(result.stdout).error.code, args.join(" ")).toBe(code);
+    }
+    expect(parameterRequests(at.requests)).toEqual([]);
+  });
+
+  it("refuse a bus, effect or parameter no rule names before looking for a device, keeping the value asked for (F06-F-A)", async () => {
+    const at = await unit();
+    for (const [args, message] of [
+      [["--bus", "aux", "--effect", "mono-delay", "--parameter", "bpm"], "--bus takes stereo, mix-1, mix-2, fx-1, fx-2, stream, monitor-1 or monitor-2."],
+      [["--bus", "fx-1", "--effect", "reverb", "--parameter", "bpm"], "--effect takes rev-x-hall, rev-x-room, rev-x-plate, rev-r3-hall, rev-r3-room, rev-r3-plate, mono-delay or ping-pong."],
+      [["--bus", "fx-1", "--effect", "mono-delay", "--parameter", "tempo"], expect.stringMatching(/^--parameter takes reverb-time, room-size, .* or note\.$/)],
+    ] as const) {
+      const result = JSON.parse((await urx([...reverb, "set", ...args, "--value", "120", "--json"], at.listPort)).stdout);
+      expect(result.error, args.join(" ")).toEqual({ code: "invalid_input", message });
+      expect(result.data, args.join(" ")).toMatchObject({ target: null, outcome: "not_sent" });
+    }
+    // Where the parameter is named, the value shows as every effect that has it reads it.
+    const bpm = JSON.parse((await urx([...reverb, "set", "--bus", "fx-1", "--effect", "reverb", "--parameter", "bpm", "--value", "120", "--json"], at.listPort)).stdout);
+    expect(bpm.data.requested).toEqual({ value: 120, state: "finite", unit: "bpm" });
+    expect(at.requests).toEqual([]);
+  });
+});
+
 describe("the channel processing settings (F04)", () => {
   const value = (uri: string) => `<id-a> post /vd/parameters/${uri}?operation=value`;
 

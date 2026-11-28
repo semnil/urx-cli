@@ -3,7 +3,7 @@
 // text; targets, values, units and ranges come from the shared definitions.
 
 import { MODELS, MONO_CHANNELS, STEREO_CHANNELS, settingDefinitions, type Model, type SettingId } from "@urx/device-control/catalog";
-import { isSupportedSetting, settingValueHelp } from "../values.js";
+import { fxRuleOfSetting, isSupportedSetting, settingValueHelp } from "../values.js";
 
 export type SettingVerb = "get" | "set";
 
@@ -11,9 +11,10 @@ export type SettingVerb = "get" | "set";
  * The target arguments a setting takes: a physical jack (F02-B), a digital
  * input source (F03-G), a mono pair by its first channel (F03-J), a channel
  * (C12) with its side or one of its bands where the setting has one, a send
- * by its source and destination (F05-S), or a bus (F05-B).
+ * by its source and destination (F05-S), a bus (F05-B), or an FX return's
+ * parameter by its bus, expected effect and name (F06-F).
  */
-export type TargetSyntax = "input" | "source" | "pair" | "channel" | "channel-side" | "channel-band" | "send" | "bus";
+export type TargetSyntax = "input" | "source" | "pair" | "channel" | "channel-side" | "channel-band" | "send" | "bus" | "fx-parameter";
 
 export interface SettingBinding {
   /** The command path before its verb, such as `channel fader`. */
@@ -174,6 +175,8 @@ export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
   ruled(["bus", "insert-fx", "on"], "bus.insert-fx.on", "bus", "The Insert-FX of a bus on (engaged) or off (bypassed)"),
   // An FX return's effect type (F06-F-A): each FX bus has its own menu.
   ruled(["bus", "fx", "type"], "bus.fx.type", "bus", "The effect type of an FX bus; selecting one, the same one included, sets its parameters to the type's defaults on the device"),
+  // An FX return's effect parameters (F06-F-A, F06-V-B): the bus's type is read first and must be the expected effect.
+  ruled(["bus", "fx", "parameter"], "bus.fx.parameter", "fx-parameter", "A parameter of an FX bus's effect, once one read of the bus's type finds the expected effect"),
 ]);
 
 /** Whether a setting can be written: a read-only one has no `set` command. */
@@ -354,6 +357,41 @@ export function busHelp(setting: SettingId, verb: SettingVerb): string {
 
 /** `a, b or c`. */
 const alternativesOf = (words: readonly string[]): string => (words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} or ${words[words.length - 1]}`);
+
+/** The help of an FX-return parameter's `--bus` (F06-F): the FX buses. */
+export function fxBusHelp(setting: SettingId): string {
+  const buses = Object.keys(fxRuleOfSetting(setting)?.buses ?? {});
+  return `The FX bus: ${alternativesOf(buses)}; another bus is refused as unsupported`;
+}
+
+/**
+ * The help of an FX-return parameter's `--effect` (F06-F): each bus's
+ * effects, and that the bus's type is read and must be this one.
+ */
+export function fxEffectHelp(setting: SettingId): string {
+  const effects = Object.entries(fxRuleOfSetting(setting)?.effects ?? {});
+  const groups: { readonly buses: string; readonly effects: string[] }[] = [];
+  for (const [effect, entry] of effects) {
+    const buses = all(Object.keys(entry?.selector ?? {}));
+    const group = groups.find((each) => each.buses === buses);
+    if (group === undefined) groups.push({ buses, effects: [effect] });
+    else group.effects.push(effect);
+  }
+  return `The effect the FX bus is expected to have: ${groups.map(({ buses, effects }) => `${all(effects)} on ${buses}`).join("; ")}. The bus's type is read first; another type is refused (precondition_failed), and nothing is read or written at the parameter`;
+}
+
+/** The help of an FX-return parameter's `--parameter` (F06-F): each group of effects' parameters. */
+export function fxParameterHelp(setting: SettingId): string {
+  const effects = Object.entries(fxRuleOfSetting(setting)?.effects ?? {});
+  const groups: { readonly names: string; readonly effects: string[] }[] = [];
+  for (const [effect, entry] of effects) {
+    const names = Object.keys(entry?.parameters ?? {}).join(", ");
+    const group = groups.find((each) => each.names === names);
+    if (group === undefined) groups.push({ names, effects: [effect] });
+    else group.effects.push(effect);
+  }
+  return `The parameter: ${groups.map(({ names, effects }) => `${names} for ${all(effects)}`).join("; ")}; one another effect has is refused as unsupported`;
+}
 
 /** The kinds of channel a setting has an address on, at any of its bands. */
 function channelKindsOf(setting: SettingId): { readonly mono: boolean; readonly stereo: boolean } {

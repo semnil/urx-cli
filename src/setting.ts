@@ -30,7 +30,7 @@ import type { AddonCheck } from "./native/addon.js";
 import { AddonTransport } from "./native/transport.js";
 import type { OutputStream } from "./output.js";
 import { baseExitCode, EXIT, type CauseCode, type ResultError } from "./result.js";
-import { bandsOf, isSupported, parseValue, sameValue, valueJson, valueRuleOf, valueText } from "./values.js";
+import { bandsOf, fxCandidateRules, fxRuleOfSetting, fxValueRuleOf, isSupported, parseValue, sameValue, valueJson, valueRuleOf, valueText } from "./values.js";
 
 export interface SettingIo {
   readonly stdout: OutputStream;
@@ -53,7 +53,8 @@ type Target =
   | { readonly source: string }
   | { readonly channel: number; readonly side?: "left" | "right"; readonly band?: string }
   | { readonly source: string; readonly destination: string }
-  | { readonly bus: string };
+  | { readonly bus: string }
+  | { readonly bus: string; readonly effect: string; readonly parameter: string };
 
 /**
  * A channel or jack number: ASCII digits, leading zeros allowed (C6, C12),
@@ -85,6 +86,20 @@ function targetOf(request: SettingRequest): Target | ResultError {
     if (typeof source !== "string" || !(rule.knownSources ?? []).includes(source)) return { code: "invalid_input", message: "--source takes channel-N, fx-1 or fx-2." };
     if (typeof destination !== "string" || !(rule.knownDestinations ?? []).includes(destination)) return { code: "invalid_input", message: "--destination takes mix-1, mix-2, fx-1 or fx-2." };
     return { source, destination };
+  }
+  if (binding.target === "fx-parameter") {
+    // Closed lists of tokens (F06-F): one no rule names is refused here; a combination the effect lacks, by urx-device.
+    const rule = fxRuleOfSetting(binding.setting);
+    const buses = rule?.knownBuses ?? [];
+    const effects = Object.keys(rule?.effects ?? {});
+    const parameters = rule?.knownParameters ?? [];
+    const bus = request.arguments.get("bus");
+    const effect = request.arguments.get("effect");
+    const parameter = request.arguments.get("parameter");
+    if (typeof bus !== "string" || !buses.includes(bus)) return { code: "invalid_input", message: `--bus takes ${alternatives(buses)}.` };
+    if (typeof effect !== "string" || !effects.includes(effect)) return { code: "invalid_input", message: `--effect takes ${alternatives(effects)}.` };
+    if (typeof parameter !== "string" || !parameters.includes(parameter)) return { code: "invalid_input", message: `--parameter takes ${alternatives(parameters)}.` };
+    return { bus, effect, parameter };
   }
   if (binding.target === "bus") {
     // A closed list of tokens (F05-B): one no rule names is refused here; a bus without the setting, by urx-device.
@@ -123,6 +138,7 @@ const sourceTokensOf = (setting: SettingBinding["setting"]): readonly string[] =
 function targetText(target: Target): string {
   if ("input" in target) return `input ${target.input}`;
   if ("destination" in target) return `send ${target.source} to ${target.destination}`;
+  if ("parameter" in target) return `bus ${target.bus} ${target.effect} ${target.parameter}`;
   if ("bus" in target) return `bus ${target.bus}`;
   if ("source" in target) return `source ${target.source}`;
   return `channel ${target.channel}${target.side === undefined ? "" : ` ${target.side}`}${target.band === undefined ? "" : ` band ${target.band}`}`;
@@ -149,7 +165,13 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
   // target still shows the value it was asked to take.
   const named = request.arguments.get("band");
   const band = typeof named === "string" && (bandsOf(binding.setting) ?? []).includes(named) ? named : undefined;
-  const rule = valueRuleOf(binding.setting, band);
+  // An FX-return parameter's rule is its effect's, from --effect and --parameter themselves, likewise.
+  const fx = binding.target === "fx-parameter";
+  const effectText = request.arguments.get("effect");
+  const parameterText = request.arguments.get("parameter");
+  const effect = typeof effectText === "string" ? effectText : undefined;
+  const parameter = typeof parameterText === "string" ? parameterText : undefined;
+  const rule = fx ? fxValueRuleOf(binding.setting, effect, parameter) : valueRuleOf(binding.setting, band);
   let requested: unknown = undefined;
   if (verb === "set") {
     const text = request.arguments.get("value") as string;
@@ -157,6 +179,8 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
     // A value another band takes, or any value at a band without the setting, goes to urx-device as
     // read there, so it tells a setting or value this band lacks (unsupported) from one no band takes.
     if (requested === undefined && band !== undefined) requested = otherBandValue(binding, band, text);
+    // Likewise an FX-return parameter the named effect lacks, which urx-device refuses as unsupported.
+    if (requested === undefined && fx && !isSupported(rule)) requested = fxOtherValue(binding, effect, parameter, text);
     if (requested === undefined && run.first() === null) run.stop({ code: "invalid_input", message: `--value is not one of the values \`${command}\` takes.` });
   }
 
@@ -240,7 +264,9 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
   const present = (value: unknown) => (value === undefined || value === null || !isSupported(rule) ? null : valueJson(rule, value));
   // A requested value shown even where the named band gives no rule: as every band rule that reads it shows it.
   const shownRequested = (value: unknown) =>
-    isSupported(rule) || verb !== "set" ? present(value) : (bandRequestedJson(binding, request.arguments.get("value") as string) ?? null);
+    isSupported(rule) || verb !== "set"
+      ? present(value)
+      : ((fx ? agreedJson(fxCandidateRules(binding.setting, effect, parameter), request.arguments.get("value") as string) : bandRequestedJson(binding, request.arguments.get("value") as string)) ?? null);
   return run.finish(
     io.stdout,
     json,
@@ -311,6 +337,36 @@ function bandRequestedJson(binding: SettingBinding, text: string): unknown {
     const value = isSupported(rule) ? parseValue(rule, text) : undefined;
     if (isSupported(rule) && value !== undefined) {
       const json = valueJson(rule, value);
+      shown.set(JSON.stringify(json), json);
+    }
+  }
+  return shown.size === 1 ? [...shown.values()][0] : undefined;
+}
+
+/**
+ * `text` for an FX-return parameter whose named effect has no rule for it:
+ * the text itself where the effect and the parameter are both the rule's
+ * (urx-device refuses the combination as unsupported), otherwise as the
+ * first candidate rule reads it. Undefined when none reads it.
+ */
+function fxOtherValue(binding: SettingBinding, effect: string | undefined, parameter: string | undefined, text: string): unknown {
+  const rule = fxRuleOfSetting(binding.setting);
+  const known = effect !== undefined && Object.hasOwn(rule?.effects ?? {}, effect) && parameter !== undefined && (rule?.knownParameters ?? []).includes(parameter);
+  if (known) return text;
+  for (const candidate of fxCandidateRules(binding.setting, effect, parameter)) {
+    const value = parseValue(candidate, text);
+    if (value !== undefined) return value;
+  }
+  return undefined;
+}
+
+/** The JSON of `text` as `rules` read it, where every one that reads it shows it the same; undefined otherwise. */
+function agreedJson(rules: readonly Parameters<typeof parseValue>[0][], text: string): unknown {
+  const shown = new Map<string, unknown>();
+  for (const each of rules) {
+    const value = parseValue(each, text);
+    if (value !== undefined) {
+      const json = valueJson(each, value);
       shown.set(JSON.stringify(json), json);
     }
   }

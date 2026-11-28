@@ -166,6 +166,7 @@ describe("modes", () => {
       pair: ["--channel", "1"],
       send: ["--source", "channel-1", "--destination", "mix-1"],
       bus: ["--bus", "stereo"],
+      "fx-parameter": ["--bus", "fx-1", "--effect", "mono-delay", "--parameter", "bpm"],
       channel: ["--channel", "1"],
       "channel-side": ["--channel", "1"],
       "channel-band": ["--channel", "1", "--band", "low"],

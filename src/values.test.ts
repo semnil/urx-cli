@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { renderHelp } from "./cli/help.js";
 import { parse } from "./cli/parse.js";
 import { SETTING_BINDINGS, settingCommandOf } from "./cli/settings.js";
-import { isSupported, isSupportedSetting, parseValue, sameValue, settingValueHelp, valueJson, valueRuleOf, valueText } from "./values.js";
+import { fxValueRuleOf, isSupported, isSupportedSetting, parseValue, sameValue, settingValueHelp, valueJson, valueRuleOf, valueText } from "./values.js";
 
 const rule = (id: keyof typeof BASIC_RULES) => {
   const value = (BASIC_RULES[id] as { value: unknown }).value;
@@ -337,5 +337,28 @@ describe("the Insert-FX and FX return types (F06-I, F06-F)", () => {
     const insert = valueRuleOf("channel.insert-fx.type") as Parameters<typeof parseValue>[0];
     expect(parseValue(insert, "none")).toBe("none");
     expect(parseValue(insert, "multi-band-comp")).toBe("multi-band-comp");
+  });
+});
+
+describe("the FX return parameters (F06-F, F06-V)", () => {
+  it("read each parameter with its effect's rule, and a REV-X Reverb Time as decimal text in seconds", () => {
+    const time = fxValueRuleOf("bus.fx.parameter", "rev-x-hall", "reverb-time") as Parameters<typeof parseValue>[0];
+    expect(JSON.parse(JSON.stringify(valueJson(time, parseValue(time, "1.25"))))).toEqual({ value: 1.25, state: "finite", unit: "s" });
+    expect(valueText(time, parseValue(time, "1.25"))).toBe("1.25 s");
+    const hpf = fxValueRuleOf("bus.fx.parameter", "mono-delay", "hpf") as Parameters<typeof parseValue>[0];
+    expect(parseValue(hpf, "thru")).toBe("thru");
+    expect(valueText(hpf, "thru")).toBe("thru");
+    expect(valueJson(hpf, "thru")).toEqual({ value: null, state: "thru", unit: "Hz" });
+    // A parameter the effect lacks has no rule there.
+    expect(fxValueRuleOf("bus.fx.parameter", "mono-delay", "room-size")).toBeUndefined();
+    expect(fxValueRuleOf("bus.fx.parameter", "reverb", "bpm")).toBeUndefined();
+  });
+
+  it("write the --effect, --parameter and --value help from the shared effects", () => {
+    const help = renderHelp(["bus", "fx", "parameter", "set"], "one-shot");
+    expect(help).toContain("rev-x-hall, rev-x-room and rev-x-plate on fx-1; rev-r3-hall, rev-r3-room and rev-r3-plate on fx-2; mono-delay and ping-pong on fx-1 and fx-2.");
+    expect(help).toContain("delay-time, feedback, hi-ratio, hpf, lpf, sync, bpm, note for mono-delay and ping-pong");
+    expect(help).toContain("reverb-time, a value from 0.103 s to 31 s on rev-x-hall, 0.152 s to 45.3 s on rev-x-room and 0.176 s to 52 s on rev-x-plate");
+    expect(help).toContain("bpm, a value from 25 bpm to 300 bpm, set to the nearest 1 bpm (a tie goes to the lower value)");
   });
 });
