@@ -13,6 +13,7 @@ import {
   readSetting,
   validateSetting,
   writeSetting,
+  type CompositeReadProgress,
   type CompositeStep,
   type OperationFailure,
   type Reading,
@@ -258,6 +259,8 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
   let plan: VerifiedPlan<unknown> | WriteResult<unknown> | null = null;
   let progress: WriteProgress<unknown> | null = null;
   let intended: WritePlan<unknown> | null = null;
+  // A composite read's failed component (O12): null on success and where no component is to blame.
+  let failedComponent: string | null = null;
 
   const check = run.first() === null ? io.addon() : null;
   if (check !== null && !check.ok) run.stop(addonFailure(check.problem));
@@ -286,6 +289,8 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
           // Only a write's own failure carries write evidence.
           const evidence = operation.progress as (WriteProgress<unknown> & { cleanup?: unknown }) | null;
           if (verb === "set" && progress === null && evidence !== null && typeof evidence === "object" && "outcome" in evidence) progress = evidence;
+          const read = operation.progress as CompositeReadProgress | null;
+          if (verb === "get" && read !== null && typeof read === "object" && typeof read.failedComponent === "string") failedComponent ??= read.failedComponent;
           // The cancellation a Ctrl+C asked for is that Ctrl+C, already the stop.
           const asked = (code: string) => code === "interrupted" && run.interruption.interrupted;
           if (!asked(operation.code)) run.stop(operationFailure(operation as OperationFailure));
@@ -344,7 +349,7 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
     command,
     (error) => {
       const base = { mode: dryRun ? "dry_run" : "execute", device: deviceJson, target };
-      if (knob) return knobResult(base, verb, dryRun, error, reading, (plan ?? progress ?? intended) as { steps?: readonly CompositeStep[] } | null, (plan as VerifiedPlan<unknown> | null)?.unverified ?? [], where);
+      if (knob) return knobResult(base, verb, dryRun, error, reading, failedComponent, (plan ?? progress ?? intended) as { steps?: readonly CompositeStep[] } | null, (plan as VerifiedPlan<unknown> | null)?.unverified ?? [], where);
       if (verb === "get") {
         // A value read before a later failure, such as a failed close, is still the result's.
         const data = { ...base, reading: reading === null ? null : { ...asReading(present(reading.value)), observed_at: reading.observedAt } };
@@ -398,6 +403,7 @@ function knobResult(
   dryRun: boolean,
   error: ResultError | null,
   reading: Reading<unknown> | null,
+  failedComponent: string | null,
   written: { steps?: readonly CompositeStep[] } | null,
   unverified: readonly string[],
   where: string,
@@ -407,7 +413,7 @@ function knobResult(
     const value = reading?.value as Readonly<Record<string, { readonly value: string; readonly observedAt: string }>> | undefined;
     const components = value === undefined ? null : Object.fromEntries(Object.entries(value).map(([name, each]) => [name, { value: each.value, observed_at: each.observedAt }]));
     const human = value === undefined ? null : Object.entries(value).map(([name, each]) => `${where} ${name}: ${quote(each.value)} (observed ${each.observedAt})\n`).join("");
-    return { data: { ...base, reading: components === null ? null : { components } }, human };
+    return { data: { ...base, reading: components === null ? null : { components }, failed_component: failedComponent }, human };
   }
   const steps = written?.steps ?? [];
   // The step the failure stopped at: one the device refused or left uncertain, or else, for a failure after planning

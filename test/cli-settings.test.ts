@@ -1121,8 +1121,35 @@ describe("the knob assignment (F12-K)", () => {
     expect(data.target).toEqual({ bank: 2, knob: "c" });
     expect(Object.keys(data.reading.components)).toEqual(["function", "parameter1", "parameter2"]);
     expect(data.reading.components.parameter1).toMatchObject({ value: "Phones 1", observed_at: expect.any(String) });
+    expect(data.failed_component).toBeNull();
     expect(parameterRequests(at.requests)).toEqual(["770:0:6", "771:0:6", "772:0:6"].map((uri) => `<id-a> get /vd/parameters/${uri}`));
     expect((await urx([...knob, "get", "--bank", "2", "--knob", "c"], at.listPort)).stdout).toMatch(/^bank 2 knob c function: "Phones" \(observed .+\)\nbank 2 knob c parameter1: "Phones 1" \(observed .+\)\nbank 2 knob c parameter2: "Level" \(observed .+\)\n$/);
+  });
+
+  it("fail a knob read at the component whose request failed, with no value and no later request (O12)", async () => {
+    const at = await unit({ parameters: { "770:0:6": "Phones", "772:0:6": "Level" }, readResponses: { "/vd/parameters/771:0:6": 404 } });
+    const read = await urx([...knob, "get", "--bank", "2", "--knob", "c", "--json"], at.listPort);
+    expect(read.exit).not.toBe(0);
+    const record = JSON.parse(read.stdout);
+    expect(record.data).toMatchObject({ reading: null, failed_component: "parameter1" });
+    expect(record.error).not.toBeNull();
+    expect(parameterRequests(at.requests)).toEqual(["770:0:6", "771:0:6"].map((uri) => `<id-a> get /vd/parameters/${uri}`));
+  });
+
+  it("blame no component for a knob read a Ctrl+C stops, with no value and no later request (O12)", async () => {
+    const at = await unit({ parameters: { "770:0:6": "Phones", "771:0:6": "Phones 1", "772:0:6": "Level" }, holdReads: ["/vd/parameters/770:0:6"] });
+    const interrupt = interrupts();
+    const pending = urx([...knob, "get", "--bank", "2", "--knob", "c", "--json"], at.listPort, { interrupts: interrupt });
+    await vi.waitFor(() => expect(at.requests).toContain("<id-a> get /vd/parameters/770:0:6"));
+    interrupt.send();
+    const timer = setInterval(() => at.answerHeld(), 10);
+    const read = await pending;
+    clearInterval(timer);
+    expect(read.exit).toBe(130);
+    const record = JSON.parse(read.stdout);
+    expect(record).toMatchObject({ data: { reading: null }, error: { code: "interrupted" } });
+    expect(record.data.failed_component).toBeNull();
+    expect(parameterRequests(at.requests)).not.toContain("<id-a> get /vd/parameters/771:0:6");
   });
 
   it("write a knob's three strings in order under one guard, each a step (O11)", async () => {
