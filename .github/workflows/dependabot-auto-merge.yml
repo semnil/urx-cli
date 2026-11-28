@@ -34,11 +34,13 @@ name: Dependabot auto-merge
 # The Dependabot condition therefore sits on the steps and not on the job: the job runs, and
 # reports, on every pull request, and the trigger carries no filter, since a required context a
 # filter skips is never reported. The runs for one pull request share a concurrency group, so
-# they run one at a time, in the order they started waiting, and the run for the head comes
-# after every run for an older head. The group keeps every waiting run (`queue: max`): by
-# default it keeps one and cancels it when another arrives, so a run for an older head that
-# someone re-runs would cancel the waiting run for the head and leave its required context
-# cancelled.
+# they run one at a time, in the order they started waiting; a run for an older head changes
+# nothing, so the order does not change what is decided. The group keeps up to 100 waiting runs
+# (`queue: max`) and cancels a run that arrives while 100 wait. By default it keeps one and
+# cancels it when another arrives, so a run for an older head that someone re-runs would cancel
+# the waiting run for the head and leave its required context cancelled. A re-run uses the
+# workflow of its own commit, so a re-run of a run whose workflow has no `queue: max` may still
+# do that. A cancelled context reports again when the run for the head is re-run.
 #
 # A merge made by auto-merge is attributed to GITHUB_TOKEN, so the push it makes to main starts
 # no workflow: ci.yml does not run on that merge commit, and the next merge's run covers the tree
