@@ -40,6 +40,14 @@ export interface PeerUnit {
   readonly readResponses?: Readonly<Record<string, number>>;
   /** Parameter GET paths whose replies are held until `Peer.answerHeld`. */
   readonly holdReads?: readonly string[];
+  /**
+   * Replies to successive parameter GETs by path, as a watch's reads see a
+   * value change: the nth GET is answered with the nth entry, a number or
+   * string as the value and `{ code }` as that response code, and every GET
+   * after the last entry with the last. In place of `parameters` and
+   * `readResponses` for that path.
+   */
+  readonly readSequences?: Readonly<Record<string, readonly (number | string | { readonly code: number })[]>>;
 }
 
 export interface PeerOptions {
@@ -170,6 +178,8 @@ const REGISTRATIONS = ["regist", "unregist"];
 function unitServer(unit: PeerUnit, requests: string[], held: (() => void)[], ...trackers: Set<Socket>[]): Server {
   let synchronizations = 0;
   const parameters = new Map(Object.entries(unit.parameters ?? {}));
+  // GETs answered so far by path, for `readSequences`.
+  const reads = new Map<string, number>();
   return serveLines((socket, message) => {
     requests.push(`${unit.id} ${describe(message, "vdp")}`);
     const vdp = message?.["vdp"] as { method?: string; uri?: string; data?: { current_value?: unknown } } | undefined;
@@ -186,9 +196,12 @@ function unitServer(unit: PeerUnit, requests: string[], held: (() => void)[], ..
       if (path.startsWith(METERS)) return;
       const key = path.slice(PARAMETERS.length);
       if (vdp.method === "get") {
-        const code = unit.readResponses?.[path];
-        if (code === undefined && !parameters.has(key)) return;
-        const data = code === undefined ? { current_value: parameters.get(key) } : { response_code: code };
+        const sequence = unit.readSequences?.[path];
+        const step = sequence === undefined ? undefined : sequence[Math.min((reads.get(path) ?? 0), sequence.length - 1)];
+        reads.set(path, (reads.get(path) ?? 0) + 1);
+        const code = typeof step === "object" ? step.code : step === undefined ? unit.readResponses?.[path] : undefined;
+        if (code === undefined && step === undefined && !parameters.has(key)) return;
+        const data = code !== undefined ? { response_code: code } : { current_value: step ?? parameters.get(key) };
         const answer = () => socket.write(line({ vdp: { method: "get", uri: vdp.uri, data } }));
         if (unit.holdReads?.includes(path) === true) held.push(answer);
         else answer();

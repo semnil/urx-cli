@@ -93,6 +93,8 @@ const SETTING_DEVICE: ArgumentSpec = Object.freeze({ ...DEVICE_ARGUMENT, modes: 
 
 /** `--json` on a setting line in the console; a command file's output format is the whole file's (O8). */
 const SETTING_JSON: ArgumentSpec = Object.freeze({ ...JSON_FLAG, modes: Object.freeze(["one-shot", "console"] as const) });
+/** A watch's --json: one record a line (NDJSON), each observation and then the result (O15). */
+const WATCH_JSON: ArgumentSpec = Object.freeze({ ...SETTING_JSON, description: "Print each observation, then the result, as one JSON record a line on standard output" });
 
 const command = (spec: CommandSpec): CommandSpec =>
   Object.freeze({ ...spec, path: Object.freeze([...spec.path]), modes: Object.freeze([...spec.modes]), arguments: Object.freeze([...spec.arguments]) });
@@ -167,13 +169,25 @@ function valueArguments(setting: SettingBinding): ArgumentSpec[] {
   ];
 }
 
-/** The `get` command of one bound setting, and its `set` command where the setting can be written (K35). */
+/**
+ * The `get` and `watch` commands of one bound setting, and its `set` command
+ * where the setting can be written (K35). A watch runs one-shot or in the
+ * console only, never in a command file (M2).
+ */
 function settingCommands(setting: SettingBinding): CommandSpec[] {
   const modes: Mode[] = ["one-shot", "console", "command-file"];
-  const get = command({ path: [...setting.path, "get"], summary: `Read ${lowerFirst(setting.summary)}`, modes, arguments: [...targetArguments(setting, "get"), SETTING_DEVICE, SETTING_JSON, VERBOSE_FLAG] });
-  if (!isWritable(setting.setting)) return [get];
+  const target = targetArguments(setting, "get");
+  const get = command({ path: [...setting.path, "get"], summary: `Read ${lowerFirst(setting.summary)}`, modes, arguments: [...target, SETTING_DEVICE, SETTING_JSON, VERBOSE_FLAG] });
+  const watch = command({
+    path: [...setting.path, "watch"],
+    summary: `Watch ${lowerFirst(setting.summary)}: its value, then each change, read again 1 second after each read, until Ctrl+C`,
+    modes: ["one-shot", "console"],
+    arguments: [...target, SETTING_DEVICE, WATCH_JSON, VERBOSE_FLAG],
+  });
+  if (!isWritable(setting.setting)) return [get, watch];
   return [
     get,
+    watch,
     command({
       path: [...setting.path, "set"],
       summary: `Write ${lowerFirst(setting.summary)}`,

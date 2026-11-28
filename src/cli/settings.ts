@@ -5,7 +5,11 @@
 import { MODELS, MONO_CHANNELS, STEREO_CHANNELS, settingDefinitions, type Model, type SettingId } from "@urx/device-control/catalog";
 import { fxRuleOfSetting, isSupportedSetting, settingValueHelp } from "../values.js";
 
+/** The verbs whose help differs: a read's (`get`, `watch`) and a write's. */
 export type SettingVerb = "get" | "set";
+
+/** The verbs of a setting command: a read, a write, and a watch of repeated reads (M1, M4). */
+export type SettingCommandVerb = SettingVerb | "watch";
 
 /**
  * The target arguments a setting takes: a physical jack (F02-B), a digital
@@ -315,9 +319,9 @@ export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
 export const isWritable = (setting: SettingId): boolean => settingDefinitions[setting].writable;
 
 /** The binding and verb of a command path, if it is a setting command. */
-export function settingCommandOf(path: readonly string[]): { readonly binding: SettingBinding; readonly verb: SettingVerb } | undefined {
+export function settingCommandOf(path: readonly string[]): { readonly binding: SettingBinding; readonly verb: SettingCommandVerb } | undefined {
   const verb = path[path.length - 1];
-  if (verb !== "get" && verb !== "set") return undefined;
+  if (verb !== "get" && verb !== "set" && verb !== "watch") return undefined;
   const found = SETTING_BINDINGS.find((candidate) => candidate.path.length === path.length - 1 && candidate.path.every((word, i) => word === path[i]));
   if (found === undefined || (verb === "set" && !isWritable(found.setting))) return undefined;
   return { binding: found, verb };
