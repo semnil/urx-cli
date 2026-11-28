@@ -1,0 +1,243 @@
+// `urx run <file>` through the built CLI, the addon and the production Rust
+// transport, against a controlled local peer (K30): the whole-file check
+// before anything is sent (B2), the lines in order over one connection under
+// one Console Lock guard (O3, F20-L-A), each line's result with its line
+// number and the summary (O14, J1), the first failure stopping the rest, and
+// a dry run's later lines after earlier unsent writes (O13, W4). Needs
+// `pnpm build` and `pnpm build:native`.
+
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { startPeer, type Peer, type PeerUnit } from "./device-center-peer.js";
+
+const dist = new URL("../dist/", import.meta.url);
+
+let peer: Peer | undefined;
+let folder: string | undefined;
+afterEach(async () => {
+  await peer?.close();
+  peer = undefined;
+  if (folder !== undefined) rmSync(folder, { recursive: true, force: true });
+  folder = undefined;
+});
+
+function interrupts() {
+  const handlers = new Set<(count: number) => void>();
+  let count = 0;
+  return {
+    value: { subscribe: (handler: (count: number) => void) => (handlers.add(handler), () => handlers.delete(handler)) },
+    send: () => {
+      count += 1;
+      for (const handler of [...handlers]) handler(count);
+    },
+  };
+}
+
+/** Writes `text` to a command file of its own and returns its path. */
+function file(text: string | Buffer): string {
+  folder ??= mkdtempSync(join(tmpdir(), "urx-run-"));
+  const path = join(folder, `commands-${Math.random().toString(36).slice(2)}.urx`);
+  writeFileSync(path, text);
+  return path;
+}
+
+async function urx(args: string[], listPort: number, options: { readonly interrupts?: ReturnType<typeof interrupts> } = {}) {
+  const { main } = (await import(new URL("main.js", dist).href)) as typeof import("../src/main.js");
+  const { BUILD_INFO } = (await import(new URL("build-info.js", dist).href)) as typeof import("../src/build-info.js");
+  const chunks = { stdout: [] as string[], stderr: [] as string[] };
+  const stream = (name: "stdout" | "stderr") => ({ write: (chunk: string, done: (error?: Error | null) => void) => (chunks[name].push(chunk), done(null), true) });
+  const exit = await main(args, {
+    stdout: stream("stdout"),
+    stderr: stream("stderr"),
+    build: BUILD_INFO,
+    runtime: { version: process.versions.node, platform: process.platform, arch: process.arch },
+    device: { interrupts: options.interrupts?.value ?? { subscribe: () => () => {} }, now: () => performance.now(), listPort },
+  });
+  return { exit, stdout: chunks.stdout.join(""), stderr: chunks.stderr.join("") };
+}
+
+const UNIT = { id: "<id-a>", model: "URX44", firmware: "1.5.0.1" };
+const CONNECT = ["list get /vddp_srv/devices", "<id-a> get /vd/synchronize", "<id-a> get /vd/synchronize", "<id-a> get /vd/device"];
+const LOCK = "/vd/parameters/895:0:0";
+const records = (text: string) => text.split("\n").filter((line) => line !== "").map((line) => JSON.parse(line) as Record<string, any>);
+const value = (uri: string) => `<id-a> post /vd/parameters/${uri}?operation=value`;
+const get = (uri: string) => `<id-a> get /vd/parameters/${uri}`;
+
+async function unit(settings: Partial<PeerUnit> = {}) {
+  peer = await startPeer([{ ...UNIT, ...settings, parameters: { "895:0:0": 0, ...settings.parameters } }]);
+  return peer;
+}
+
+describe("a command file (B1, B2, O3, O14, J1)", () => {
+  it("run its lines in order over one connection, one Console Lock guard for its writes and a fresh lock read for each, then the summary", async () => {
+    const at = await unit({ parameters: { "139:0:0": -600 } });
+    const path = file("# levels\n\nchannel fader get --channel 1\r\nchannel fader set --channel 1 --value=-10\n  # again\nchannel on set --channel 2 --value on\n");
+    const run = await urx(["run", path, "--json"], at.listPort);
+    expect(run.exit).toBe(0);
+    const lines = records(run.stdout);
+    expect(lines.map((line) => [line.type, line.command, line.data.line ?? null])).toEqual([
+      ["result", "channel fader get", 3],
+      ["result", "channel fader set", 4],
+      ["result", "channel on set", 6],
+      ["summary", "run", null],
+    ]);
+    expect(lines[0]?.data).toMatchObject({ mode: "execute", target: { channel: 1 }, reading: { value: -6 }, line: 3 });
+    expect(lines[1]?.data).toMatchObject({ outcome: "accepted", line: 4 });
+    expect(lines[3]).toEqual({
+      type: "summary",
+      command: "run",
+      data: {
+        mode: "execute",
+        device: { id: "<id-a>", model: "URX44" },
+        commands: [
+          { line: 3, outcome: "succeeded" },
+          { line: 4, outcome: "succeeded" },
+          { line: 6, outcome: "succeeded" },
+        ],
+        failure_line: null,
+      },
+      error: null,
+    });
+    expect(at.requests).toEqual([
+      ...CONNECT,
+      get("139:0:0"),
+      `<id-a> post ${LOCK}?operation=regist`,
+      `<id-a> get ${LOCK}`,
+      value("139:0:0"),
+      `<id-a> get ${LOCK}`,
+      value("140:0:1"),
+      `<id-a> post ${LOCK}?operation=unregist`,
+    ]);
+  });
+
+  it("check the whole file before sending anything: a bad last line leaves every line unrun", async () => {
+    const at = await unit();
+    for (const [last, message] of [
+      ["channel fader frobnicate --channel 1", "Line 3:"],
+      ["channel fader set --channel 1", "Line 3:"],
+      ["channel fader watch --channel 1", "Line 3:"],
+      ["channel fader get --channel 1 --json", "Line 3:"],
+      ["channel fader get --channel 1 --device <id-a>", "Line 3:"],
+      ['channel name set --channel 1 --value "open', "Line 3 has a quote that is not closed."],
+      ["channel fader set --channel x --value 0", "Line 3:"],
+    ] as const) {
+      const path = file(`channel fader set --channel 1 --value 0\n# a comment\n${last}\n`);
+      const run = await urx(["run", path, "--json"], at.listPort);
+      expect(run.exit, last).toBe(2);
+      expect(records(run.stdout), last).toEqual([
+        {
+          type: "summary",
+          command: "run",
+          data: { mode: "execute", device: null, commands: [{ line: 1, outcome: "not_run" }, { line: 3, outcome: "not_run" }], failure_line: 3 },
+          error: { code: "invalid_input", message: expect.stringContaining(message) },
+        },
+      ]);
+    }
+    expect(at.requests).toEqual([]);
+  });
+
+  it("check every line against the model before the first runs: a value out of range on the last line sends no parameter request", async () => {
+    const at = await unit();
+    const path = file("channel fader set --channel 1 --value 0\nchannel fader set --channel 2 --value 50\n");
+    const run = await urx(["run", path, "--json"], at.listPort);
+    expect(run.exit).toBe(2);
+    expect(records(run.stdout)).toEqual([
+      expect.objectContaining({
+        type: "summary",
+        data: { mode: "execute", device: { id: "<id-a>", model: "URX44" }, commands: [{ line: 1, outcome: "not_run" }, { line: 2, outcome: "not_run" }], failure_line: 2 },
+        error: expect.objectContaining({ code: "invalid_input" }),
+      }),
+    ]);
+    expect(at.requests).toEqual(CONNECT);
+  });
+
+  it("stop at the first failure, keep the lines before it, and exit 6 after an earlier success or with the line's own code without one", async () => {
+    const at = await unit({ writeResponses: { "/vd/parameters/140:0:1": 400 } });
+    const path = file("channel on set --channel 1 --value on\nchannel on set --channel 2 --value on\nchannel on set --channel 3 --value on\n");
+    const run = await urx(["run", path, "--json"], at.listPort);
+    expect(run.exit).toBe(6);
+    const lines = records(run.stdout);
+    expect(lines.map((line) => [line.type, line.data.line ?? null, line.data.outcome ?? null])).toEqual([
+      ["result", 1, "accepted"],
+      ["result", 2, "rejected"],
+      ["summary", null, null],
+    ]);
+    expect(lines[2]).toMatchObject({ data: { commands: [{ line: 1, outcome: "succeeded" }, { line: 2, outcome: "failed" }, { line: 3, outcome: "not_run" }], failure_line: 2 }, error: { code: "device_rejected" } });
+    expect(at.requests.filter((line) => line.includes("operation=value"))).toEqual([value("140:0:0"), value("140:0:1")]);
+    expect(at.requests.at(-1)).toBe(`<id-a> post ${LOCK}?operation=unregist`);
+    const first = await urx(["run", file("channel on set --channel 2 --value on\nchannel on get --channel 1\n"), "--json"], at.listPort);
+    expect(first.exit).toBe(4);
+  });
+
+  it("succeed with no device for a file of comments and blank lines, and say what is unknown when the file cannot be read", async () => {
+    const at = await unit();
+    const empty = await urx(["run", file("# nothing\n\n   \n"), "--json"], at.listPort);
+    expect(empty.exit).toBe(0);
+    expect(records(empty.stdout)).toEqual([{ type: "summary", command: "run", data: { mode: "execute", device: null, commands: [], failure_line: null }, error: null }]);
+    const binary = await urx(["run", file(Buffer.from([0x63, 0xff, 0x0a])), "--json"], at.listPort);
+    expect(binary.exit).toBe(2);
+    expect(records(binary.stdout)[0]).toMatchObject({ data: { commands: null, failure_line: null }, error: { code: "file_error" } });
+    const human = await urx(["run", file(Buffer.from([0x63, 0xff, 0x0a]))], at.listPort);
+    expect(human.stdout).toBe("run: the command lines are unknown; nothing ran\n");
+    expect(human.stderr).toContain("urx: file_error: ");
+    expect(at.requests).toEqual([]);
+  });
+
+  it("leave every line unrun when no device is found", async () => {
+    peer = await startPeer([]);
+    const run = await urx(["run", file("channel on get --channel 1\n"), "--json"], peer.listPort);
+    expect(run.exit).toBe(3);
+    expect(records(run.stdout)).toEqual([expect.objectContaining({ data: { mode: "execute", device: null, commands: [{ line: 1, outcome: "not_run" }], failure_line: null }, error: expect.objectContaining({ code: "device_not_found" }) })]);
+  });
+
+  it("mark the line a Ctrl+C stops as failed and the rest unrun, exiting 130", async () => {
+    const at = await unit({ parameters: { "140:0:0": 1, "140:0:1": 1 }, holdReads: ["/vd/parameters/140:0:1"] });
+    const interrupt = interrupts();
+    const pending = urx(["run", file("channel on get --channel 1\nchannel on get --channel 2\nchannel on get --channel 3\n"), "--json"], at.listPort, { interrupts: interrupt });
+    await vi.waitFor(() => expect(at.requests).toContain(get("140:0:1")));
+    interrupt.send();
+    const timer = setInterval(() => at.answerHeld(), 10);
+    const run = await pending;
+    clearInterval(timer);
+    expect(run.exit).toBe(130);
+    // The Ctrl+C is the run's error once: not again beside it.
+    expect(run.stderr).not.toContain("also: interrupted");
+    const lines = records(run.stdout);
+    expect(lines.at(-1)).toMatchObject({ data: { commands: [{ line: 1, outcome: "succeeded" }, { line: 2, outcome: "failed" }, { line: 3, outcome: "not_run" }], failure_line: 2 }, error: { code: "interrupted" } });
+  });
+
+  it("preview a dry run's write after an earlier unsent one as unverified, not refused, and write nothing (O13, W4)", async () => {
+    const at = await unit({ parameters: { "848:0:0": 1, "836:0:0": 0 } });
+    const path = file("device follow-usb set --value off\ndevice sample-rate set --value 96000\n");
+    const run = await urx(["run", path, "--dry-run", "--json"], at.listPort);
+    expect(run.exit).toBe(0);
+    const lines = records(run.stdout);
+    expect(lines.map((line) => line.data.mode)).toEqual(["dry_run", "dry_run", "dry_run"]);
+    expect(lines[1]?.data).toMatchObject({ outcome: "not_sent", unverified: [{ code: "follow_usb_off", message: expect.any(String), step: null }], line: 2 });
+    expect(at.requests.filter((line) => line.includes("operation=value"))).toEqual([]);
+    // The same line alone, with Follow USB on, is refused.
+    const alone = await urx(["run", file("device sample-rate set --value 96000\n"), "--dry-run", "--json"], at.listPort);
+    expect(alone.exit).toBe(1);
+    expect(records(alone.stdout)[0]?.error.code).toBe("precondition_failed");
+  });
+
+  it("refuse a file past 1 MiB with no line inventory, and a line past 16 KiB at its number, before any device is involved (C9)", async () => {
+    const at = await unit();
+    const big = await urx(["run", file(Buffer.alloc(1024 * 1024 + 1, 0x23)), "--json"], at.listPort);
+    expect(big.exit).toBe(2);
+    expect(records(big.stdout)[0]).toMatchObject({ data: { commands: null, failure_line: null }, error: { code: "invalid_input" } });
+    const long = await urx(["run", file(`channel on get --channel 1\n# ${"x".repeat(16 * 1024)}\nchannel on get --channel 2\n`), "--json"], at.listPort);
+    expect(long.exit).toBe(2);
+    expect(records(long.stdout)[0]).toMatchObject({ data: { commands: [{ line: 1, outcome: "not_run" }, { line: 3, outcome: "not_run" }], failure_line: 2 }, error: { code: "invalid_input" } });
+    expect(at.requests).toEqual([]);
+  });
+
+  it("show the lines and the counts to a person", async () => {
+    const at = await unit({ parameters: { "140:0:0": 1 } });
+    const run = await urx(["run", file("channel on get --channel 1\nchannel on set --channel 1 --value off\n")], at.listPort);
+    expect(run.exit).toBe(0);
+    expect(run.stdout).toMatch(/^channel 1: on \(observed [^)]+\)\nchannel 1: off accepted\nrun: 2 succeeded, 0 failed, 0 not run\n$/);
+  });
+});

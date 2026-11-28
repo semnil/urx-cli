@@ -64,6 +64,21 @@ describe("one-shot invocation", () => {
     expect(plain.stdout()).toBe("");
   });
 
+  it("refuse arguments over 16 KiB of UTF-8 with their separators before parsing them (C9)", async () => {
+    // A name no command has, so a line within the bound fails parsing and never reaches a device.
+    const at = (bytes: number) => ["no-such-command", "a".repeat(bytes - "no-such-command".length - 1)];
+    const exact = io();
+    expect(await main(at(16384), exact.value)).toBe(2);
+    expect(exact.stderr()).not.toContain("longer than");
+    const over = io();
+    expect(await main(at(16385), over.value)).toBe(2);
+    expect(over.stderr()).toBe("urx: The arguments are longer than 16384 bytes.\n");
+    const japanese = io();
+    expect(await main(["名".repeat(5462)], japanese.value)).toBe(2);
+    expect(japanese.stderr()).toContain("longer than 16384 bytes");
+    expect(await main(["名".repeat(5461)], io().value)).toBe(2);
+  });
+
   it("exit 1 when the input error cannot be written to stderr", async () => {
     const run = io(undefined, new Error("EPIPE"));
     expect(await main(["device"], run.value)).toBe(1);
@@ -84,8 +99,8 @@ describe("one-shot invocation", () => {
 
   it("exit 1 for a command this build does not run, without stdout output", async () => {
     const run = io();
-    expect(await main(["run", "commands.txt"], run.value)).toBe(1);
+    expect(await main(["console"], run.value)).toBe(1);
     expect(run.stdout()).toBe("");
-    expect(run.stderr()).toBe("urx: `urx run` is not available in this build.\n");
+    expect(run.stderr()).toBe("urx: `urx console` is not available in this build.\n");
   });
 });
