@@ -165,7 +165,8 @@ export function parseValue(rule: Supported, text: string): unknown {
     case "text-index":
     case "numeric-set":
     case "context-stops":
-      // Decimal text: urx-device checks it against the effect's range, then the steps at the Room Size it reads.
+      // Decimal text, which urx-device checks: a preset number against its range, a numeric set's value as an exact
+      // member with no rounding (F11-C-A), an FX parameter against its range, then the steps at the Room Size it reads.
       return decimalValue(text);
     case "grid":
     case "stops": {
@@ -225,7 +226,7 @@ const nameReadingJson = (name: ChannelName): { readonly value: string | null; re
  * A name for a person: quoted, so an empty name and its spaces show, with a
  * quote and a backslash escaped and control characters written as `\xHH`.
  */
-const quoted = (text: string): string => `"${escapeForDisplay(text.replace(/["\\]/g, (character) => `\\${character}`))}"`;
+export const quoted = (text: string): string => `"${escapeForDisplay(text.replace(/["\\]/g, (character) => `\\${character}`))}"`;
 
 /** `value` for a person: on/off, the choice or source, a quoted name, or the number with its unit; a special value as its name. */
 export function valueText(rule: Supported, value: unknown): string {

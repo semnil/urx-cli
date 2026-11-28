@@ -1073,6 +1073,53 @@ describe("the oscillator, device, integration, panel, scene and recorder setting
     expect(parameterRequests(following.requests).filter((line) => line.includes("operation=value"))).toEqual([]);
   });
 
+  it("take a time-zone index as ASCII digits only, refusing a sign or a decimal point before any request (F11-U-A)", async () => {
+    const at = await unit();
+    for (const [text, written] of [["0139", 139], ["0", 0], ["153", 153]] as const) {
+      const set = await urx(["device", "time-zone-index", "set", "--value", text, "--json"], at.listPort);
+      expect(JSON.parse(set.stdout).data, text).toMatchObject({ planned: { value: written, state: "finite", unit: null }, outcome: "accepted" });
+      expect(at.requests.slice(-4), text).toEqual(guarded(value("831:0:0")));
+    }
+    // Text that is no index is refused before discovery; an index past the catalog's, by urx-device before any parameter request.
+    for (const [text, sent] of [...["139.0", "-0", "+139", "139.5", "1e2", ""].map((each) => [each, (requests: readonly string[]) => requests] as const), ["154", parameterRequests] as const]) {
+      for (const extra of [[], ["--dry-run"]]) {
+        const before = at.requests.length;
+        const set = await urx(["device", "time-zone-index", "set", `--value=${text}`, ...extra, "--json"], at.listPort);
+        expect(JSON.parse(set.stdout).error.code, `${text} ${extra.join(" ")}`).toBe("invalid_input");
+        expect(sent(at.requests.slice(before)), `${text} ${extra.join(" ")}`).toEqual([]);
+      }
+    }
+  });
+
+  it("say what a clock or recorder source write can do, in its help and its dry run, reading nothing more (F11-C-A, F16-R-A)", async () => {
+    const at = await unit({ parameters: { "848:0:0": 0, "836:0:0": 0 } });
+    const rate = await urx(["device", "sample-rate", "set", "--value", "192000", "--dry-run"], at.listPort);
+    expect(rate.stdout).toBe(
+      "device sample-rate: would send 192000 Hz; nothing was sent (dry run)\n" +
+        "A rate change can interrupt audio and USB, and the processing available depends on the rate: a bus's Flex12 GEQ is available up to 48 kHz, and a higher rate can revert it to PEQ and clear its GEQ values. On URX44 and URX44V the recorder has at most 16 tracks at 44.1 or 48 kHz, 8 at 88.2 or 96 kHz and 2 at 176.4 or 192 kHz, so a higher rate can lower its track count. A lower rate restores neither. An accepted write does not show that the rate stays.\n",
+    );
+    const [regist, lock, , unregist] = guarded(value("766:0:0"));
+    expect(at.requests.slice(CONNECT.length)).toEqual([regist, lock, get("848:0:0"), get("836:0:0"), unregist]);
+    const following = (await urx(["device", "follow-usb", "set", "--value", "on", "--dry-run"], at.listPort)).stdout;
+    expect(following).toMatch(/^device follow-usb: would send on; nothing was sent \(dry run\)\nWith it on, the USB host sets the sample rate and can change it, .+\.\n$/);
+    // The host's rate changes have a rate change's effects, said in full.
+    expect(following).toContain("A rate change can interrupt audio and USB, and the processing available depends on the rate: a bus's Flex12 GEQ is available up to 48 kHz");
+    expect(following).toContain("2 at 176.4 or 192 kHz, so a higher rate can lower its track count. A lower rate restores neither.\n");
+    expect((await urx(["recorder", "source", "set", "--track", "16", "--value", "none", "--dry-run"], at.listPort)).stdout).toMatch(/^track 16: would send none; nothing was sent \(dry run\)\nChanging a track's source can affect what is recorded; .+\.\n$/);
+    // The JSON preview keeps its O13 fields, and a write's own result says nothing more.
+    expect(Object.keys(JSON.parse((await urx(["device", "sample-rate", "set", "--value", "48000", "--dry-run", "--json"], at.listPort)).stdout).data)).toEqual(["mode", "device", "target", "requested", "planned", "outcome", "unverified"]);
+    expect((await urx(["device", "sample-rate", "set", "--value", "48000"], at.listPort)).stdout).toBe("device sample-rate: 48000 Hz accepted\n");
+    for (const [path, text] of [
+      [["device", "sample-rate"], "A rate change can interrupt audio and USB"],
+      [["device", "follow-usb"], "With it on, the USB host sets the sample rate and can change it"],
+      [["device", "follow-usb"], "8 at 88.2 or 96 kHz and 2 at 176.4 or 192 kHz"],
+      [["recorder", "source"], "Changing a track's source can affect what is recorded"],
+    ] as const) {
+      expect((await urx([...path, "set", "--help"], at.listPort)).stdout.replace(/\s+/g, " "), path.join(" ")).toContain(text);
+      expect((await urx([...path, "get", "--help"], at.listPort)).stdout.replace(/\s+/g, " "), path.join(" ")).not.toContain(text);
+    }
+  });
+
   it("refuse a setting the model lacks as unsupported, and read the Console Lock, knob bank and integration state (F11-U-A, F12, F20-L)", async () => {
     const small = await unit({ model: "URX22" });
     expect(JSON.parse((await urx(["device", "date-format", "get", "--json"], small.listPort)).stdout).error.code).toBe("unsupported_operation");
@@ -1205,6 +1252,80 @@ describe("the knob assignment (F12-K)", () => {
     for (const args of [["--bank", "5", "--knob", "a"], ["--bank", "1", "--knob", "e"]]) {
       expect(JSON.parse((await urx([...knob, "get", ...args, "--json"], at.listPort)).stdout).error.code, args.join(" ")).toBe("invalid_input");
     }
+  });
+
+  it("refuse a bank, knob or triple no model has before looking for a device, for a read, a write and its dry run", async () => {
+    const at = await unit();
+    const lines = [
+      [...knob, "get", "--bank", "5", "--knob", "a"],
+      [...knob, "get", "--bank", "0", "--knob", "a"],
+      [...knob, "get", "--bank", "1", "--knob", "e"],
+      [...knob, "set", "--bank", "2", "--knob", "c", "--function", "Monitor", "--parameter1", "Monitor 3", "--parameter2", "Level"],
+      [...knob, "set", "--bank", "2", "--knob", "c", "--function", "monitor", "--parameter1", "Monitor 2", "--parameter2", "Level"],
+      [...knob, "set", "--bank", "2", "--knob", "c", "--function", "Monitor", "--parameter1", "Monitor 2", "--parameter2", "level", "--dry-run"],
+    ];
+    for (const args of lines) {
+      const result = await urx([...args, "--json"], at.listPort);
+      expect(result.exit, args.join(" ")).toBe(2);
+      expect(JSON.parse(result.stdout)).toMatchObject({ data: { device: null }, error: { code: "invalid_input" } });
+    }
+    expect(at.requests).toEqual([]);
+  });
+
+  it("keep a write's own failure on its step when a Ctrl+C came first, with the Ctrl+C the command's error (O11, E3)", async () => {
+    const at = await unit({ writeResponses: { "/vd/parameters/771:0:6": 400 }, holdWrites: ["/vd/parameters/771:0:6"] });
+    const interrupt = interrupts();
+    const pending = urx([...knob, "set", "--bank", "2", "--knob", "c", ...triple, "--json"], at.listPort, { interrupts: interrupt });
+    await vi.waitFor(() => expect(at.requests).toContain(value("771:0:6")));
+    interrupt.send();
+    const timer = setInterval(() => at.answerHeld(), 10);
+    const result = await pending;
+    clearInterval(timer);
+    expect(result.exit).toBe(130);
+    const record = JSON.parse(result.stdout);
+    expect(record.error.code).toBe("interrupted");
+    const steps = record.data.steps as { outcome: string; error: { code: string } | null }[];
+    expect(steps.map((step) => step.outcome)).toEqual(["accepted", "rejected", "not_sent"]);
+    // The refused write keeps the device's refusal; the steps before and after it have none.
+    expect(steps.map((step) => step.error?.code ?? null)).toEqual([null, "device_rejected", null]);
+  });
+
+  it("keep the cause of a failure once every step is accepted, without a partial success (O11, E1)", async () => {
+    const at = await unit({ registrationResponses: { [`${LOCK}?operation=unregist`]: 404 } });
+    const set = await urx([...knob, "set", "--bank", "2", "--knob", "c", ...triple, "--json"], at.listPort);
+    const record = JSON.parse(set.stdout);
+    expect(record.data.steps.map((step: { outcome: string; error: unknown }) => [step.outcome, step.error])).toEqual([
+      ["accepted", null],
+      ["accepted", null],
+      ["accepted", null],
+    ]);
+    expect(record.error.code).toBe("device_rejected");
+    expect(set.exit).toBe(4);
+  });
+
+  it("show a dry run stopped by its guard as unsent with the cause on its first step, and one whose guard passed as a preview (O11, O13)", async () => {
+    const locked = await unit({ parameters: { "895:0:0": 1 } });
+    const stopped = await urx([...knob, "set", "--bank", "2", "--knob", "c", ...triple, "--dry-run", "--json"], locked.listPort);
+    const record = JSON.parse(stopped.stdout);
+    expect(record.error).not.toBeNull();
+    const steps = record.data.steps as { outcome: string; error: { code: string } | null }[];
+    expect(steps.map((step) => [step.outcome, step.error?.code ?? null])).toEqual([
+      ["not_sent", record.error.code],
+      ["not_sent", null],
+      ["not_sent", null],
+    ]);
+    const human = await urx([...knob, "set", "--bank", "2", "--knob", "c", ...triple, "--dry-run"], locked.listPort);
+    expect(human.stdout).toBe('bank 2 knob c function: "Monitor" not sent\nbank 2 knob c parameter1: "Monitor 2" not sent\nbank 2 knob c parameter2: "Level" not sent\n');
+    expect(human.stdout).not.toContain("would be sent");
+    await locked.close();
+    peer = undefined;
+    // A release that fails after the guard passed is no step's failure: the steps stay a preview.
+    const releasing = await unit({ registrationResponses: { [`${LOCK}?operation=unregist`]: 404 } });
+    const passed = await urx([...knob, "set", "--bank", "2", "--knob", "c", ...triple, "--dry-run"], releasing.listPort);
+    expect(passed.stdout).toBe(
+      'bank 2 knob c function: "Monitor" would be sent; nothing was sent (dry run)\nbank 2 knob c parameter1: "Monitor 2" would be sent; nothing was sent (dry run)\nbank 2 knob c parameter2: "Level" would be sent; nothing was sent (dry run)\n',
+    );
+    expect(JSON.parse((await urx([...knob, "set", "--bank", "2", "--knob", "c", ...triple, "--dry-run", "--json"], releasing.listPort)).stdout).data.steps.map((step: { error: unknown }) => step.error)).toEqual([null, null, null]);
   });
 });
 

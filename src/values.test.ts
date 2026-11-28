@@ -424,13 +424,15 @@ describe("the oscillator, device, integration, panel, scene and recorder setting
 
   it("say what a write reads first, and the models a setting is on, from the shared rule (F11-C-A, F11-U-A)", () => {
     expect(renderHelp(["device", "sample-rate", "set"], "one-shot")).toContain(
-      "A write, and its dry run, first reads `device follow-usb`, which must be off; then on URX44 and URX44V, `recorder state`, which must be stopped; otherwise it is refused (precondition_failed)\n",
+      "A write, and its dry run, first reads `device follow-usb`, which must be off; then on URX44 and URX44V, `recorder state`, which must be stopped; otherwise it is refused (precondition_failed). A rate change can interrupt audio and USB",
     );
     expect(renderHelp(["device", "follow-usb", "set"], "one-shot")).toContain("first reads on URX44 and URX44V, `recorder state`, which must be stopped;");
     expect(renderHelp(["device", "sample-rate", "get"], "one-shot")).not.toContain("first reads");
     expect(renderHelp(["device", "hdmi-hdcp", "get"], "one-shot")).toContain("Read the HDCP of the HDMI input on or off (URX44V only).");
     expect(renderHelp(["device", "date-format", "get"], "one-shot")).toContain("(URX44 and URX44V only).");
     expect(renderHelp(["device", "brightness", "get"], "one-shot")).not.toContain(" only).");
+    // An identifier's grammar (F11-U-A) is said where --value is.
+    expect(renderHelp(["device", "time-zone-index", "set"], "one-shot")).toContain("A whole number from 0 to 153, as ASCII digits only (leading zeros allowed), with no sign or decimal point\n");
   });
 
   it("take an optional --side where a bus has none, and --track on the recorder source", () => {
