@@ -164,6 +164,8 @@ describe("modes", () => {
       input: ["--input", "1"],
       source: ["--source", "aux"],
       pair: ["--channel", "1"],
+      send: ["--source", "channel-1", "--destination", "mix-1"],
+      bus: ["--bus", "stereo"],
       channel: ["--channel", "1"],
       "channel-side": ["--channel", "1"],
       "channel-band": ["--channel", "1", "--band", "low"],

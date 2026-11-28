@@ -3,7 +3,19 @@
 // else, so a command or argument exists in both or in neither.
 
 import { bandsOf } from "../values.js";
-import { channelHelp, inputHelp, isWritable, pairHelp, SETTING_BINDINGS, sourceHelp, type SettingBinding, type SettingVerb } from "./settings.js";
+import {
+  busHelp,
+  channelHelp,
+  inputHelp,
+  isWritable,
+  pairHelp,
+  sendDestinationHelp,
+  sendSourceHelp,
+  SETTING_BINDINGS,
+  sourceHelp,
+  type SettingBinding,
+  type SettingVerb,
+} from "./settings.js";
 
 /** Where a command line comes from: the OS shell, the console prompt or a command file. */
 export type Mode = "one-shot" | "console" | "command-file";
@@ -82,6 +94,13 @@ function targetArguments(setting: SettingBinding, verb: SettingVerb): ArgumentSp
   if (setting.target === "input") return [{ name: "input", kind: "value", placeholder: "<n>", description: inputHelp(setting.setting), required: true }];
   if (setting.target === "source") return [{ name: "source", kind: "value", placeholder: "<source>", description: sourceHelp(setting.setting, verb), required: true }];
   if (setting.target === "pair") return [{ name: "channel", kind: "value", placeholder: "<n>", description: pairHelp(setting.setting), required: true }];
+  if (setting.target === "send") {
+    return [
+      { name: "source", kind: "value", placeholder: "channel-<n>|fx-1|fx-2", description: sendSourceHelp(), required: true },
+      { name: "destination", kind: "value", placeholder: "mix-1|mix-2|fx-1|fx-2", description: sendDestinationHelp(setting.setting, verb), required: true },
+    ];
+  }
+  if (setting.target === "bus") return [{ name: "bus", kind: "value", placeholder: "<bus>", description: busHelp(setting.setting, verb), required: true }];
   const target: ArgumentSpec[] = [{ name: "channel", kind: "value", placeholder: "<n>", description: channelHelp(setting.setting), required: true }];
   if (setting.target === "channel-side") {
     target.push({ name: "side", kind: "value", placeholder: "left|right", description: "The side of a stereo channel: required for a stereo channel, refused for a mono one" });
