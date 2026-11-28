@@ -1253,6 +1253,80 @@ describe("the knob assignment (F12-K)", () => {
       expect(JSON.parse((await urx([...knob, "get", ...args, "--json"], at.listPort)).stdout).error.code, args.join(" ")).toBe("invalid_input");
     }
   });
+
+  it("refuse a bank, knob or triple no model has before looking for a device, for a read, a write and its dry run", async () => {
+    const at = await unit();
+    const lines = [
+      [...knob, "get", "--bank", "5", "--knob", "a"],
+      [...knob, "get", "--bank", "0", "--knob", "a"],
+      [...knob, "get", "--bank", "1", "--knob", "e"],
+      [...knob, "set", "--bank", "2", "--knob", "c", "--function", "Monitor", "--parameter1", "Monitor 3", "--parameter2", "Level"],
+      [...knob, "set", "--bank", "2", "--knob", "c", "--function", "monitor", "--parameter1", "Monitor 2", "--parameter2", "Level"],
+      [...knob, "set", "--bank", "2", "--knob", "c", "--function", "Monitor", "--parameter1", "Monitor 2", "--parameter2", "level", "--dry-run"],
+    ];
+    for (const args of lines) {
+      const result = await urx([...args, "--json"], at.listPort);
+      expect(result.exit, args.join(" ")).toBe(2);
+      expect(JSON.parse(result.stdout)).toMatchObject({ data: { device: null }, error: { code: "invalid_input" } });
+    }
+    expect(at.requests).toEqual([]);
+  });
+
+  it("keep a write's own failure on its step when a Ctrl+C came first, with the Ctrl+C the command's error (O11, E3)", async () => {
+    const at = await unit({ writeResponses: { "/vd/parameters/771:0:6": 400 }, holdWrites: ["/vd/parameters/771:0:6"] });
+    const interrupt = interrupts();
+    const pending = urx([...knob, "set", "--bank", "2", "--knob", "c", ...triple, "--json"], at.listPort, { interrupts: interrupt });
+    await vi.waitFor(() => expect(at.requests).toContain(value("771:0:6")));
+    interrupt.send();
+    const timer = setInterval(() => at.answerHeld(), 10);
+    const result = await pending;
+    clearInterval(timer);
+    expect(result.exit).toBe(130);
+    const record = JSON.parse(result.stdout);
+    expect(record.error.code).toBe("interrupted");
+    const steps = record.data.steps as { outcome: string; error: { code: string } | null }[];
+    expect(steps.map((step) => step.outcome)).toEqual(["accepted", "rejected", "not_sent"]);
+    // The refused write keeps the device's refusal; the steps before and after it have none.
+    expect(steps.map((step) => step.error?.code ?? null)).toEqual([null, "device_rejected", null]);
+  });
+
+  it("keep the cause of a failure once every step is accepted, without a partial success (O11, E1)", async () => {
+    const at = await unit({ registrationResponses: { [`${LOCK}?operation=unregist`]: 404 } });
+    const set = await urx([...knob, "set", "--bank", "2", "--knob", "c", ...triple, "--json"], at.listPort);
+    const record = JSON.parse(set.stdout);
+    expect(record.data.steps.map((step: { outcome: string; error: unknown }) => [step.outcome, step.error])).toEqual([
+      ["accepted", null],
+      ["accepted", null],
+      ["accepted", null],
+    ]);
+    expect(record.error.code).toBe("device_rejected");
+    expect(set.exit).toBe(4);
+  });
+
+  it("show a dry run stopped by its guard as unsent with the cause on its first step, and one whose guard passed as a preview (O11, O13)", async () => {
+    const locked = await unit({ parameters: { "895:0:0": 1 } });
+    const stopped = await urx([...knob, "set", "--bank", "2", "--knob", "c", ...triple, "--dry-run", "--json"], locked.listPort);
+    const record = JSON.parse(stopped.stdout);
+    expect(record.error).not.toBeNull();
+    const steps = record.data.steps as { outcome: string; error: { code: string } | null }[];
+    expect(steps.map((step) => [step.outcome, step.error?.code ?? null])).toEqual([
+      ["not_sent", record.error.code],
+      ["not_sent", null],
+      ["not_sent", null],
+    ]);
+    const human = await urx([...knob, "set", "--bank", "2", "--knob", "c", ...triple, "--dry-run"], locked.listPort);
+    expect(human.stdout).toBe('bank 2 knob c function: "Monitor" not sent\nbank 2 knob c parameter1: "Monitor 2" not sent\nbank 2 knob c parameter2: "Level" not sent\n');
+    expect(human.stdout).not.toContain("would be sent");
+    await locked.close();
+    peer = undefined;
+    // A release that fails after the guard passed is no step's failure: the steps stay a preview.
+    const releasing = await unit({ registrationResponses: { [`${LOCK}?operation=unregist`]: 404 } });
+    const passed = await urx([...knob, "set", "--bank", "2", "--knob", "c", ...triple, "--dry-run"], releasing.listPort);
+    expect(passed.stdout).toBe(
+      'bank 2 knob c function: "Monitor" would be sent; nothing was sent (dry run)\nbank 2 knob c parameter1: "Monitor 2" would be sent; nothing was sent (dry run)\nbank 2 knob c parameter2: "Level" would be sent; nothing was sent (dry run)\n',
+    );
+    expect(JSON.parse((await urx([...knob, "set", "--bank", "2", "--knob", "c", ...triple, "--dry-run", "--json"], releasing.listPort)).stdout).data.steps.map((step: { error: unknown }) => step.error)).toEqual([null, null, null]);
+  });
 });
 
 describe("the channel processing settings (F04)", () => {
