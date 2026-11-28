@@ -14,6 +14,8 @@ import {
   isWritable,
   outputHelp,
   pairHelp,
+  sideOptional,
+  trackHelp,
   sendDestinationHelp,
   sendSourceHelp,
   SETTING_BINDINGS,
@@ -107,6 +109,7 @@ function targetArguments(setting: SettingBinding, verb: SettingVerb): ArgumentSp
   }
   if (setting.target === "bus") return [{ name: "bus", kind: "value", placeholder: "<bus>", description: busHelp(setting.setting, verb), required: true }];
   if (setting.target === "device") return [];
+  if (setting.target === "track") return [{ name: "track", kind: "value", placeholder: "<n>", description: trackHelp(setting.setting), required: true }];
   if (setting.target === "output" || setting.target === "output-side") {
     const target: ArgumentSpec[] = [{ name: "output", kind: "value", placeholder: "<output>", description: outputHelp(setting.setting, verb), required: true }];
     if (setting.target === "output-side") target.push({ name: "side", kind: "value", placeholder: "left|right", description: "The side of the output", required: true });
@@ -114,7 +117,10 @@ function targetArguments(setting: SettingBinding, verb: SettingVerb): ArgumentSp
   }
   if (setting.target === "bus-side" || setting.target === "bus-band" || setting.target === "bus-side-band") {
     const target: ArgumentSpec[] = [{ name: "bus", kind: "value", placeholder: "<bus>", description: busHelp(setting.setting, verb), required: true }];
-    if (setting.target !== "bus-band") target.push({ name: "side", kind: "value", placeholder: "left|right", description: "The side of the bus", required: true });
+    if (setting.target !== "bus-band") {
+      const optional = sideOptional(setting.setting);
+      target.push({ name: "side", kind: "value", placeholder: "left|right", description: optional ? "The side of a stereo bus; a bus without sides takes none" : "The side of the bus", required: !optional });
+    }
     if (setting.target !== "bus-side") {
       const bands = bandsOf(setting.setting) ?? [];
       const placeholder = bands.join("|").length <= 32 ? bands.join("|") : "<band>";

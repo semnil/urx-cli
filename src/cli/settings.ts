@@ -31,6 +31,7 @@ export type TargetSyntax =
   | "fx-parameter"
   | "output"
   | "output-side"
+  | "track"
   | "device";
 
 export interface SettingBinding {
@@ -60,8 +61,40 @@ const binding = (spec: SettingBinding): SettingBinding => {
 const ruled = (path: readonly string[], setting: SettingId, target: TargetSyntax, summary: string, writeNote?: string): SettingBinding => {
   const help = settingValueHelp(setting);
   // A condition only a write has goes with --value, which only set takes.
-  return binding({ path, setting, target, summary, value: writeNote === undefined ? help.value : `${help.value}. ${writeNote}`, placeholder: help.placeholder });
+  const notes = [writeNote, prerequisiteNote(setting)].filter((note): note is string => note !== undefined);
+  const value = notes.length === 0 ? help.value : `${help.value}. ${notes.join(". ")}`;
+  return binding({ path, setting, target, summary: `${summary}${modelsNote(setting)}`, value, placeholder: help.placeholder });
 };
+
+/** A setting the shared rule has on some models only (F11-U, F11-H, F16-R): those models, for its summary. */
+function modelsNote(setting: SettingId): string {
+  const models = (settingDefinitions[setting].rule as { readonly models?: readonly Model[] }).models;
+  return models === undefined || models.length === MODELS.length ? "" : ` (${all(MODELS.filter((model) => models.includes(model)))} only)`;
+}
+
+/**
+ * The reads a write of a device-wide setting makes first (F11-C-A, S3): each
+ * prerequisite by the setting it reads, its allowed value and its models.
+ */
+function prerequisiteNote(setting: SettingId): string | undefined {
+  const prerequisites = (settingDefinitions[setting].rule as {
+    readonly writePrerequisites?: readonly { readonly paramId: number; readonly models: readonly Model[]; readonly allowed: readonly string[] }[];
+  }).writePrerequisites;
+  if (prerequisites === undefined || prerequisites.length === 0) return undefined;
+  const reads = prerequisites.map((each) => {
+    // The prerequisite's own setting: the device-wide one at that address, shown with its allowed raw value read by that setting's rule.
+    const [id, definition] = Object.entries(settingDefinitions).find(([, other]) => {
+      const rule = other.rule as { readonly target?: string; readonly address?: { readonly paramId?: number } };
+      return rule.target === "device" && rule.address?.paramId === each.paramId;
+    }) ?? [undefined, undefined];
+    const name = id === undefined ? `parameter ${each.paramId}` : `\`${id.replace(".", " ")}\``;
+    const rule = (definition?.rule as { readonly value?: { readonly kind: string; readonly choices?: readonly string[] } } | undefined)?.value;
+    const allowed = each.allowed.map((raw) => (rule?.kind === "switch" ? (raw === "1" ? "on" : "off") : rule?.kind === "choice" ? (rule.choices?.[Number(raw)] ?? raw) : raw));
+    const models = each.models.length === MODELS.length ? "" : `on ${all(MODELS.filter((model) => each.models.includes(model)))}, `;
+    return `${models}${name}, which must be ${alternativesOf(allowed)}`;
+  });
+  return `A write, and its dry run, first reads ${reads.join("; then ")}; otherwise it is refused (precondition_failed)`;
+}
 
 /** What a GEQ write needs (F07-G-A): urx-device reads the bus's EQ type first. */
 const GEQ_WRITE =
@@ -231,6 +264,40 @@ export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
   ruled(["channel", "cue"], "channel.cue", "channel", "The channel's CUE on or off"),
   ruled(["bus", "cue"], "bus.cue", "bus", "A bus's CUE on or off"),
   ruled(["cue", "mode"], "cue.mode", "device", "The device's CUE mode"),
+  // The oscillator (F09-O-A): six device-wide settings, and the buses it is assigned to.
+  ruled(["oscillator", "on"], "oscillator.on", "device", "The oscillator on or off"),
+  ruled(["oscillator", "mode"], "oscillator.mode", "device", "The oscillator's signal"),
+  ruled(["oscillator", "frequency"], "oscillator.frequency", "device", "The oscillator's sine frequency"),
+  ruled(["oscillator", "level"], "oscillator.level", "device", "The oscillator's level"),
+  ruled(["oscillator", "burst-width"], "oscillator.burst-width", "device", "The length of each burst of the oscillator's burst noise"),
+  ruled(["oscillator", "burst-interval"], "oscillator.burst-interval", "device", "The time between bursts of the oscillator's burst noise"),
+  ruled(["oscillator", "assign"], "oscillator.assign", "bus-side", "Whether the oscillator feeds a bus, or one side of a stereo bus, apart from the oscillator's own on switch"),
+  // Device utilities, HDMI and clock (F11-U-A, F11-H-A, F11-C-A), and the Console Lock state (F20-L).
+  ruled(["device", "brightness"], "device.brightness", "device", "The display brightness"),
+  ruled(["device", "auto-power-off"], "device.auto-power-off", "device", "Auto power off on or off"),
+  ruled(["device", "auto-power-off-time"], "device.auto-power-off-time", "device", "The time before auto power off"),
+  ruled(["device", "language"], "device.language", "device", "The display language"),
+  ruled(["device", "usb-suppression"], "device.usb-suppression", "device", "The USB channel suppression"),
+  ruled(["device", "date-format"], "device.date-format", "device", "The date format of the display"),
+  ruled(["device", "time-format"], "device.time-format", "device", "The time format of the display"),
+  ruled(["device", "time-zone-index"], "device.time-zone-index", "device", "The device's time zone, by its index; the CLI does not name the city or offset it stands for"),
+  ruled(["device", "hdmi-hdcp"], "device.hdmi-hdcp", "device", "The HDCP of the HDMI input on or off"),
+  ruled(["device", "hdmi-input-channels"], "device.hdmi-input-channels", "device", "The channels the HDMI input takes"),
+  ruled(["device", "sample-rate"], "device.sample-rate", "device", "The sample rate"),
+  ruled(["device", "follow-usb"], "device.follow-usb", "device", "Whether the sample rate follows the USB host"),
+  ruled(["device", "console-lock"], "device.console-lock", "device", "Whether the Console Lock is on"),
+  // The knob bank, DAW integration and the panel's SEND display (F12-K-A, F12-I-A, F13-S-A).
+  ruled(["knob", "bank"], "knob.bank", "device", "The knob bank the panel shows"),
+  ruled(["integration", "active"], "integration.active", "device", "Whether software integration is active"),
+  ruled(["integration", "post-fader-source"], "integration.post-fader-source", "bus", "The MIX bus an FX bus's Post Fader Send takes"),
+  ruled(["panel", "sends-target"], "panel.sends-target", "device", "The target of the panel's SEND display, not an audio route"),
+  // Scene and recorder observations (F14-R-A, F16-R-A): reads, and the recorder's source assignments.
+  ruled(["scene", "current"], "scene.current", "device", "The current scene"),
+  ruled(["scene", "cursor"], "scene.cursor", "device", "The scene the panel's cursor is on"),
+  ruled(["recorder", "state"], "recorder.state", "device", "The recorder's transport state"),
+  ruled(["recorder", "card-present"], "recorder.card-present", "device", "Whether a card is in the recorder"),
+  ruled(["recorder", "track-count"], "recorder.track-count", "device", "The recorder's track count"),
+  ruled(["recorder", "source"], "recorder.source", "track", "The source a recorder track records; a write does not change the track count"),
 ]);
 
 /** Whether a setting can be written: a read-only one has no `set` command. */
@@ -246,7 +313,9 @@ export function settingCommandOf(path: readonly string[]): { readonly binding: S
 }
 
 /** `a, b and c`. */
-const all = (words: readonly string[]): string => (words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`);
+function all(words: readonly string[]): string {
+  return words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
+}
 
 /**
  * Each model's list as help writes it: `1, 2 on URX22; 1, 2, 3, 4 on URX44
@@ -332,6 +401,18 @@ export function bandHelp(setting: SettingId, bands: readonly string[], verb: Set
     entry?.writableBands !== undefined && entry.writableBands.length < bands.length ? [`on ${bus}, a write is defined at ${all(entry.writableBands)} only`] : [],
   );
   return `The band: ${bands.slice(0, -1).join(", ")} or ${bands[bands.length - 1]}${partial.length === 0 ? "" : `; ${partial.join("; ")}, another band being refused as unsupported`}`;
+}
+
+/** The help text of `--track` (F16-R): the recorder's tracks. */
+export function trackHelp(setting: SettingId): string {
+  const tracks = (settingDefinitions[setting].rule as { readonly tracks?: number }).tracks ?? 0;
+  return `The recorder track: 1 to ${tracks}, whatever the track count`;
+}
+
+/** Whether a side setting has a bus without sides (oscillator.assign's FX buses): its --side is then optional. */
+export function sideOptional(setting: SettingId): boolean {
+  const address = (settingDefinitions[setting].rule as { readonly address?: Readonly<Record<string, { readonly sideless?: boolean } | undefined>> }).address ?? {};
+  return Object.values(address).some((entry) => entry?.sideless === true);
 }
 
 /** A send route of the shared rule (F05-S): its source kind, destination kind and write gate. */
@@ -454,7 +535,9 @@ export function outputHelp(setting: SettingId, verb: SettingVerb): string {
 }
 
 /** `a, b or c`. */
-const alternativesOf = (words: readonly string[]): string => (words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} or ${words[words.length - 1]}`);
+function alternativesOf(words: readonly string[]): string {
+  return words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} or ${words[words.length - 1]}`;
+}
 
 /**
  * The help of an FX-return parameter's `--bus` (F06-F): the FX buses, with
