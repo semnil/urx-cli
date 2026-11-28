@@ -128,13 +128,14 @@ const GEQ_KHZ = (settingDefinitions["bus.eq.type"].rule as unknown as { readonly
  * change, not a prediction from a read; the CLI reads no rate, EQ type or
  * track count to foresee them.
  */
-const RATE_EFFECTS = [
+const RATE_CHANGE = [
   "A rate change can interrupt audio and USB, and the processing available depends on the rate",
   ...(GEQ_KHZ === null ? [] : [`: a bus's Flex12 GEQ is available up to ${GEQ_KHZ / 1000} kHz, and a higher rate can revert it to PEQ and clear its GEQ values`]),
-  ". On URX44 and URX44V the recorder has at most 16 tracks at 44.1 or 48 kHz, 8 at 88.2 or 96 kHz and 2 at 176.4 or 192 kHz, so a higher rate can lower its track count. A lower rate restores neither. An accepted write does not show that the rate stays",
+  ". On URX44 and URX44V the recorder has at most 16 tracks at 44.1 or 48 kHz, 8 at 88.2 or 96 kHz and 2 at 176.4 or 192 kHz, so a higher rate can lower its track count. A lower rate restores neither",
 ].join("");
-const FOLLOW_USB_EFFECTS =
-  "With it on, the USB host sets the sample rate, which can then change with a rate change's effects (`device sample-rate set --help`); an accepted write does not show which rate results";
+const RATE_EFFECTS = `${RATE_CHANGE}. An accepted write does not show that the rate stays`;
+// Follow USB on hands the rate to the host, whose changes have a rate change's effects; the CLI does not predict the rate.
+const FOLLOW_USB_EFFECTS = `With it on, the USB host sets the sample rate and can change it, and an accepted write does not show which rate results. ${RATE_CHANGE}`;
 /** What a recorder source write can do (F16-R-A). */
 const RECORDER_SOURCE_EFFECTS =
   "Changing a track's source can affect what is recorded; an accepted write does not show that audio is recorded, or that the source is kept on a track beyond the track count";

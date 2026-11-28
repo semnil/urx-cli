@@ -1100,14 +1100,19 @@ describe("the oscillator, device, integration, panel, scene and recorder setting
     );
     const [regist, lock, , unregist] = guarded(value("766:0:0"));
     expect(at.requests.slice(CONNECT.length)).toEqual([regist, lock, get("848:0:0"), get("836:0:0"), unregist]);
-    expect((await urx(["device", "follow-usb", "set", "--value", "on", "--dry-run"], at.listPort)).stdout).toMatch(/^device follow-usb: would send on; nothing was sent \(dry run\)\nWith it on, the USB host sets the sample rate, .+\.\n$/);
+    const following = (await urx(["device", "follow-usb", "set", "--value", "on", "--dry-run"], at.listPort)).stdout;
+    expect(following).toMatch(/^device follow-usb: would send on; nothing was sent \(dry run\)\nWith it on, the USB host sets the sample rate and can change it, .+\.\n$/);
+    // The host's rate changes have a rate change's effects, said in full.
+    expect(following).toContain("A rate change can interrupt audio and USB, and the processing available depends on the rate: a bus's Flex12 GEQ is available up to 48 kHz");
+    expect(following).toContain("2 at 176.4 or 192 kHz, so a higher rate can lower its track count. A lower rate restores neither.\n");
     expect((await urx(["recorder", "source", "set", "--track", "16", "--value", "none", "--dry-run"], at.listPort)).stdout).toMatch(/^track 16: would send none; nothing was sent \(dry run\)\nChanging a track's source can affect what is recorded; .+\.\n$/);
     // The JSON preview keeps its O13 fields, and a write's own result says nothing more.
     expect(Object.keys(JSON.parse((await urx(["device", "sample-rate", "set", "--value", "48000", "--dry-run", "--json"], at.listPort)).stdout).data)).toEqual(["mode", "device", "target", "requested", "planned", "outcome", "unverified"]);
     expect((await urx(["device", "sample-rate", "set", "--value", "48000"], at.listPort)).stdout).toBe("device sample-rate: 48000 Hz accepted\n");
     for (const [path, text] of [
       [["device", "sample-rate"], "A rate change can interrupt audio and USB"],
-      [["device", "follow-usb"], "With it on, the USB host sets the sample rate"],
+      [["device", "follow-usb"], "With it on, the USB host sets the sample rate and can change it"],
+      [["device", "follow-usb"], "8 at 88.2 or 96 kHz and 2 at 176.4 or 192 kHz"],
       [["recorder", "source"], "Changing a track's source can affect what is recorded"],
     ] as const) {
       expect((await urx([...path, "set", "--help"], at.listPort)).stdout.replace(/\s+/g, " "), path.join(" ")).toContain(text);
