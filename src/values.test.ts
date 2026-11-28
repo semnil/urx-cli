@@ -382,4 +382,14 @@ describe("the output EQ, delay, MONITOR, PHONES and CUE settings (F07, F08)", ()
     expect(parse(["bus", "geq", "on", "get", "--bus", "stereo"], "one-shot").kind).toBe("error");
     expect(settingCommandOf(["bus", "eq", "type", "set"])).toBeUndefined();
   });
+
+  it("say on a GEQ write, and only there, that the bus's EQ type is read first and must be flex12-geq (F07-G-A)", () => {
+    for (const path of [["bus", "geq", "on"], ["bus", "geq", "link"], ["bus", "geq", "limit"]]) {
+      expect(renderHelp([...path, "set"], "one-shot"), path.join(" ")).toContain(
+        "A write, and its dry run, first reads the bus's EQ type and is refused (precondition_failed) unless it is flex12-geq; `bus eq type get --bus <bus>` reads it",
+      );
+      expect(renderHelp([...path, "get"], "one-shot"), path.join(" ")).not.toContain("flex12-geq");
+    }
+    expect(renderHelp(["bus", "eq", "on", "set"], "one-shot")).not.toContain("flex12-geq");
+  });
 });

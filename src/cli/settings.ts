@@ -55,8 +55,15 @@ const binding = (spec: SettingBinding): SettingBinding => {
  * step or steps, choices, special value and, for a band setting, each band's),
  * so the help cannot drift from what urx-device takes.
  */
-const ruled = (path: readonly string[], setting: SettingId, target: TargetSyntax, summary: string): SettingBinding =>
-  binding({ path, setting, target, summary, ...settingValueHelp(setting) });
+const ruled = (path: readonly string[], setting: SettingId, target: TargetSyntax, summary: string, writeNote?: string): SettingBinding => {
+  const help = settingValueHelp(setting);
+  // A condition only a write has goes with --value, which only set takes.
+  return binding({ path, setting, target, summary, value: writeNote === undefined ? help.value : `${help.value}. ${writeNote}`, placeholder: help.placeholder });
+};
+
+/** What a GEQ write needs (F07-G-A): urx-device reads the bus's EQ type first. */
+const GEQ_WRITE =
+  "A write, and its dry run, first reads the bus's EQ type and is refused (precondition_failed) unless it is flex12-geq; `bus eq type get --bus <bus>` reads it";
 
 /** Every bound setting, in the order help lists them (F02-B, F03-G, F03-H to F03-K, F03-R, F04, F05, F06, then F07 and F08). */
 export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
@@ -192,12 +199,12 @@ export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
   ruled(["bus", "fx", "type"], "bus.fx.type", "bus", "The effect type of an FX bus; selecting one, the same one included, sets its parameters to the type's defaults on the device"),
   // An FX return's effect parameters (F06-F-A, F06-V-B): the bus's type is read first and must be the expected effect.
   ruled(["bus", "fx", "parameter"], "bus.fx.parameter", "fx-parameter", "A parameter of an FX bus's effect, once one read of the bus's type finds the expected effect"),
-  // Output EQ and GEQ (F07-G-A): no EQ type is read first.
+  // Output EQ and GEQ (F07-G-A): a GEQ write, and its dry run, reads the bus's EQ type first; nothing else does.
   ruled(["bus", "eq", "type"], "bus.eq.type", "bus", "The type of a bus's output EQ, PEQ or Flex12 GEQ"),
   ruled(["bus", "eq", "on"], "bus.eq.on", "bus", "A bus's output EQ on or off"),
-  ruled(["bus", "geq", "on"], "bus.geq.on", "bus-side", "One side's GEQ of a bus on or off"),
-  ruled(["bus", "geq", "link"], "bus.geq.link", "bus", "How the two sides of a bus's GEQ are linked; linking can copy one side's settings to the other on the device"),
-  ruled(["bus", "geq", "limit"], "bus.geq.limit", "bus-side", "The gain range (Limit) of one side's GEQ of a bus"),
+  ruled(["bus", "geq", "on"], "bus.geq.on", "bus-side", "One side's GEQ of a bus on or off", GEQ_WRITE),
+  ruled(["bus", "geq", "link"], "bus.geq.link", "bus", "How the two sides of a bus's GEQ are linked; linking can copy one side's settings to the other on the device", GEQ_WRITE),
+  ruled(["bus", "geq", "limit"], "bus.geq.limit", "bus-side", "The gain range (Limit) of one side's GEQ of a bus", GEQ_WRITE),
   // Output PEQ (F07-P-A): no EQ type, 1-knob or band state is read first.
   ruled(["bus", "peq", "band", "on"], "bus.peq.band.on", "bus-band", "One band of a bus's output PEQ on or off"),
   ruled(["bus", "peq", "band", "type"], "bus.peq.band.type", "bus-band", "The filter type of the low or high band of a bus's output PEQ; the low-mid and high-mid bands are fixed peaking"),
