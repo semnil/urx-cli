@@ -400,6 +400,9 @@ describe("the channel processing settings (F04)", () => {
       expect(JSON.parse(result.stdout).error.code, args.join(" ")).toBe("unsupported_operation");
       expect(at.requests.slice(before + CONNECT.length), args.join(" ")).toEqual([]);
     }
+    // A write at a band without the setting still shows the value it was asked to take.
+    const middle = await urx(["channel", "eq", "band", "type", "set", "--channel", "1", "--band", "high-mid", "--value", "shelving", "--json"], at.listPort);
+    expect(JSON.parse(middle.stdout).data).toMatchObject({ requested: "shelving", planned: null, outcome: "not_sent" });
   });
 
   it("refuse a band the setting does not name, or a value out of its range, before any parameter request", async () => {
@@ -428,6 +431,11 @@ describe("the channel processing settings (F04)", () => {
       // A band the setting lacks still reads the value of a setting that has one rule for every band.
       [["channel", "eq", "band", "gain", "set", "--channel", "1", "--band", "mid", "--value", "3"], { value: 3, state: "finite", unit: "dB" }],
       [["channel", "eq", "band", "type", "set", "--channel", "bad", "--band", "low", "--value", "hpf"], "hpf"],
+      // A band the setting lacks, with a value every band rule that reads it shows alike.
+      [["channel", "eq", "band", "type", "set", "--channel", "1", "--band", "mid", "--value", "peaking"], "peaking"],
+      [["channel", "ssmcs", "eq", "band", "frequency", "set", "--channel", "1", "--band", "high-mid", "--value", "1000"], { value: 1000, state: "finite", unit: "Hz" }],
+      // ...and one no band rule reads.
+      [["channel", "eq", "band", "type", "set", "--channel", "1", "--band", "mid", "--value", "typo"], null],
     ] as const) {
       for (const extra of [[], ["--dry-run"]]) {
         const result = await urx([...args, ...extra, "--json"], at.listPort);

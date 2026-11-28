@@ -184,6 +184,9 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
       ? command
       : `${binding.path[0]} ${target.channel}${target.side === undefined ? "" : ` ${target.side}`}${target.band === undefined ? "" : ` band ${target.band}`}`;
   const present = (value: unknown) => (value === undefined || value === null || !isSupported(rule) ? null : valueJson(rule, value));
+  // A requested value shown even where the named band gives no rule: as every band rule that reads it shows it.
+  const shownRequested = (value: unknown) =>
+    isSupported(rule) || verb !== "set" ? present(value) : (bandRequestedJson(binding, request.arguments.get("value") as string) ?? null);
   return run.finish(
     io.stdout,
     json,
@@ -200,7 +203,7 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
       const outcome = dryRun ? "not_sent" : (written?.outcome ?? "not_sent");
       const data = {
         ...base,
-        requested: present(written?.requested ?? requested),
+        requested: shownRequested(written?.requested ?? requested),
         planned: present(written?.planned),
         outcome,
         // A single setting's dry run has no earlier unsent write, so each condition has no step (O13).
@@ -238,6 +241,26 @@ function otherBandValue(binding: SettingBinding, band: string, text: string): un
     if (value !== undefined) return value;
   }
   return undefined;
+}
+
+/**
+ * The JSON of `text` as the setting's band rules read it, where every one that
+ * reads it shows it the same: a band setting's requested value when the band
+ * the arguments name, or the band itself, gives no rule. For the result only;
+ * no target is checked and nothing is planned with it. Undefined when no
+ * band reads it, or two show it apart.
+ */
+function bandRequestedJson(binding: SettingBinding, text: string): unknown {
+  const shown = new Map<string, unknown>();
+  for (const band of bandsOf(binding.setting) ?? []) {
+    const rule = valueRuleOf(binding.setting, band);
+    const value = isSupported(rule) ? parseValue(rule, text) : undefined;
+    if (isSupported(rule) && value !== undefined) {
+      const json = valueJson(rule, value);
+      shown.set(JSON.stringify(json), json);
+    }
+  }
+  return shown.size === 1 ? [...shown.values()][0] : undefined;
 }
 
 /** A reading's value fields: O6 numbers keep their fields, other values become `value`. */
