@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { renderHelp } from "./cli/help.js";
 import { parse } from "./cli/parse.js";
 import { SETTING_BINDINGS, settingCommandOf } from "./cli/settings.js";
-import { fxValueRuleOf, isSupported, isSupportedSetting, parseValue, sameValue, settingValueHelp, valueJson, valueRuleOf, valueText } from "./values.js";
+import { fxValueRuleOf, isSupported, routingHelp, isSupportedSetting, parseValue, sameValue, settingValueHelp, valueJson, valueRuleOf, valueText } from "./values.js";
 
 const rule = (id: keyof typeof BASIC_RULES) => {
   const value = (BASIC_RULES[id] as { value: unknown }).value;
@@ -375,7 +375,7 @@ describe("the output EQ, delay, MONITOR, PHONES and CUE settings (F07, F08)", ()
       "The bus, one this setting has: stereo, mix-1 or mix-2; another bus is refused as unsupported. A write is defined for stereo on every model; mix-1 and mix-2 on URX22 (at one band or more);",
     );
     expect(renderHelp(["output", "level", "set"], "one-shot")).toContain(
-      "--output <output>     The output, one this setting has: phones-1 or phones-2; another output is refused as unsupported. A write is defined for phones-1 and phones-2 on every model;",
+      "--output <output>     The output, one this setting has: phones-1 and phones-2 on every model; another output is refused as unsupported. A write is defined for phones-1 and phones-2 on every model;",
     );
     expect(renderHelp(["cue", "mode", "set"], "one-shot")).toContain("Usage: urx cue mode set --value mix|last [--device <device-id>]");
     expect(parse(["cue", "mode", "get"], "one-shot").kind).toBe("command");
@@ -391,5 +391,62 @@ describe("the output EQ, delay, MONITOR, PHONES and CUE settings (F07, F08)", ()
       expect(renderHelp([...path, "get"], "one-shot"), path.join(" ")).not.toContain("flex12-geq");
     }
     expect(renderHelp(["bus", "eq", "on", "set"], "one-shot")).not.toContain("flex12-geq");
+  });
+});
+
+describe("the routing sources and GEQ gain (F07-R, F08-M, F07-G)", () => {
+  it("write each output's and bus's source help, a read's tokens by model and a write's list", () => {
+    const output = settingValueHelp("output.source").value;
+    expect(output).toMatch(/^On main, one of none, stereo-left, .* on every model; channel-3-left and channel-3-right on URX22; channel-3, channel-4, channel-11-left and channel-11-right on URX44 and URX44V\. A write takes only none, stereo-left, .*monitor-2-right on every model; another of these is refused as unsupported; on line, /);
+    // LINE is on URX44 and URX44V only, so its reads and writes name only those models.
+    expect(output).toMatch(/; on line, one of none, [^.]* on URX44 and URX44V\. A write takes only [^;]* on URX44 and URX44V; another/);
+    expect(settingValueHelp("bus.source").value).toMatch(/^On stream, one of none, .*; on monitor-1 and monitor-2, one of none, /);
+    expect(renderHelp(["output", "source", "get"], "one-shot")).toContain("main, usb-main-a, usb-main-b, usb-main-c and usb-sub on every model; line on URX44 and URX44V;");
+  });
+
+  it("write the GEQ gain help from the Limits, and STEREO's one writable band on set only (F07-G-A)", () => {
+    expect(settingValueHelp("bus.geq.gain").value).toBe(
+      "A gain in steps of 0.5 dB within the side's Limit: -15 dB to 15 dB under plus-minus-15, -12 dB to 12 dB under plus-minus-12, -6 dB to 6 dB under plus-minus-6 and -24 dB to 0 dB under minus-24-to-0. A write, and its dry run, first reads the bus's EQ type, refused (precondition_failed) unless it is flex12-geq, then the side's Limit, a value outside it being invalid; `bus geq limit get` reads the Limit",
+    );
+    expect(renderHelp(["bus", "geq", "gain", "set"], "one-shot")).toContain("or 20000; on stereo, a write is defined at 20 only, another band being refused as unsupported\n");
+    expect(renderHelp(["bus", "geq", "gain", "get"], "one-shot")).not.toContain("a write is defined at");
+  });
+});
+
+describe("the routing source help against urx-device (F07-R-A, F08-M-A)", () => {
+  it("names, for each output or bus, model and side, exactly the sources urx-device writes", async () => {
+    const { previewSetting } = await import("@urx/device-control/operations");
+    const { MODELS: models, settingDefinitions: definitions } = await import("@urx/device-control/catalog");
+    for (const [setting, key] of [["output.source", "output"], ["bus.source", "bus"]] as const) {
+      const rule = definitions[setting].rule as unknown as {
+        readonly value?: { readonly known: readonly string[] };
+        readonly address: Readonly<Record<string, { readonly models?: readonly string[]; readonly value?: Parameters<typeof routingHelp>[0] }>>;
+      };
+      for (const [address, entry] of Object.entries(rule.address)) {
+        const own = (entry.value ?? rule.value) as Parameters<typeof routingHelp>[0];
+        const help = routingHelp(own, (entry.models ?? models) as never);
+        const writes = help.slice(help.indexOf("A write takes only ") + "A write takes only ".length);
+        for (const model of models) {
+          for (const side of ["left", "right"] as const) {
+            for (const token of own.known) {
+              // The help names a write as a token in a group that names this model or every model: "a, b and c on M1 and M2".
+              const named = writes.split("; ").some((group) => {
+                const at = group.lastIndexOf(" on ");
+                const tokens = group.slice(0, at).split(/, | and /);
+                const on = group.slice(at + " on ".length).replace(/; another.*$/, "").split(/, | and /);
+                return tokens.includes(token) && (on.includes("every model") || on.includes(model));
+              });
+              let accepted = true;
+              try {
+                previewSetting(model, setting as never, { [key]: address, side } as never, token as never);
+              } catch {
+                accepted = false;
+              }
+              expect(named, `${setting} ${address} ${side} ${token} on ${model}`).toBe(accepted);
+            }
+          }
+        }
+      }
+    }
   });
 });

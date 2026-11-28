@@ -30,7 +30,7 @@ import type { AddonCheck } from "./native/addon.js";
 import { AddonTransport } from "./native/transport.js";
 import type { OutputStream } from "./output.js";
 import { baseExitCode, EXIT, type CauseCode, type ResultError } from "./result.js";
-import { bandsOf, fxCandidateRules, fxRuleOfSetting, fxValueRuleOf, isSupported, parseValue, sameValue, valueJson, valueRuleOf, valueText } from "./values.js";
+import { addressRuleOf, bandsOf, fxCandidateRules, fxRuleOfSetting, fxValueRuleOf, isSupported, parseValue, sameValue, valueJson, valueRuleOf, valueText } from "./values.js";
 
 export interface SettingIo {
   readonly stdout: OutputStream;
@@ -57,7 +57,9 @@ type Target =
   | { readonly bus: string; readonly side: "left" | "right" }
   | { readonly bus: string; readonly band: string }
   | { readonly bus: string; readonly effect: string; readonly parameter: string }
+  | { readonly bus: string; readonly side: "left" | "right"; readonly band: string }
   | { readonly output: string }
+  | { readonly output: string; readonly side: "left" | "right" }
   | Readonly<Record<string, never>>;
 
 /**
@@ -106,22 +108,29 @@ function targetOf(request: SettingRequest): Target | ResultError {
     return { bus, effect, parameter };
   }
   if (binding.target === "device") return {};
-  if (binding.target === "output") {
+  if (binding.target === "output" || binding.target === "output-side") {
     // A closed list of tokens (F08-M): one no rule names is refused here; an output without the setting, by urx-device.
     const known = (settingDefinitions[binding.setting].rule as { readonly known?: readonly string[] }).known ?? [];
     const output = request.arguments.get("output");
     if (typeof output !== "string" || !known.includes(output)) return { code: "invalid_input", message: `--output takes ${alternatives(known)}.` };
-    return { output };
+    if (binding.target === "output") return { output };
+    const side = request.arguments.get("side");
+    if (side !== "left" && side !== "right") return { code: "invalid_input", message: "--side takes left or right." };
+    return { output, side };
   }
-  if (binding.target === "bus" || binding.target === "bus-side" || binding.target === "bus-band") {
+  if (binding.target === "bus" || binding.target === "bus-side" || binding.target === "bus-band" || binding.target === "bus-side-band") {
     // A closed list of tokens (F05-B): one no rule names is refused here; a bus without the setting, by urx-device.
     const known = (settingDefinitions[binding.setting].rule as { readonly known?: readonly string[] }).known ?? [];
     const bus = request.arguments.get("bus");
     if (typeof bus !== "string" || !known.includes(bus)) return { code: "invalid_input", message: `--bus takes ${alternatives(known)}.` };
-    if (binding.target === "bus-side") {
+    if (binding.target === "bus-side" || binding.target === "bus-side-band") {
       const side = request.arguments.get("side");
       if (side !== "left" && side !== "right") return { code: "invalid_input", message: "--side takes left or right." };
-      return { bus, side };
+      if (binding.target === "bus-side") return { bus, side };
+      const bands = bandsOf(binding.setting) ?? [];
+      const band = request.arguments.get("band");
+      if (typeof band !== "string" || !bands.includes(band)) return { code: "invalid_input", message: `--band takes ${alternatives(bands)}.` };
+      return { bus, side, band };
     }
     if (binding.target === "bus-band") {
       const bands = bandsOf(binding.setting) ?? [];
@@ -163,7 +172,7 @@ function targetText(target: Target): string {
   if ("destination" in target) return `send ${target.source} to ${target.destination}`;
   if ("parameter" in target) return `bus ${target.bus} ${target.effect} ${target.parameter}`;
   if ("bus" in target) return `bus ${target.bus}${"side" in target ? ` ${target.side}` : ""}${"band" in target ? ` band ${target.band}` : ""}`;
-  if ("output" in target) return `output ${target.output}`;
+  if ("output" in target) return `output ${target.output}${"side" in target ? ` ${target.side}` : ""}`;
   if ("source" in target) return `source ${target.source}`;
   return `channel ${target.channel}${target.side === undefined ? "" : ` ${target.side}`}${target.band === undefined ? "" : ` band ${target.band}`}`;
 }
@@ -195,7 +204,10 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
   const parameterText = request.arguments.get("parameter");
   const effect = typeof effectText === "string" ? effectText : undefined;
   const parameter = typeof parameterText === "string" ? parameterText : undefined;
-  const rule = fx ? fxValueRuleOf(binding.setting, effect, parameter) : valueRuleOf(binding.setting, band);
+  // A bus or output with a rule of its own (a routing source, an FX bus's menu) reads its value with that rule.
+  const keyText = request.arguments.get(binding.target.startsWith("output") ? "output" : "bus");
+  const keyed = band === undefined && typeof keyText === "string" ? addressRuleOf(binding.setting, keyText) : undefined;
+  const rule = fx ? fxValueRuleOf(binding.setting, effect, parameter) : (keyed ?? valueRuleOf(binding.setting, band));
   let requested: unknown = undefined;
   // Whether the value goes to urx-device as given, unread: for a target no model has.
   let unread = false;
@@ -406,7 +418,8 @@ function lacksEverywhere(binding: SettingBinding, target: Target): boolean {
     const bands = Object.hasOwn(rule.address ?? {}, target.bus) ? (rule.address?.[target.bus] as Readonly<Record<string, unknown>>) : undefined;
     return bands === undefined || !Object.hasOwn(bands, target.band);
   }
-  if (binding.target === "output" && "output" in target) return !Object.hasOwn(rule.address ?? {}, target.output);
+  if ((binding.target === "output" || binding.target === "output-side") && "output" in target) return !Object.hasOwn(rule.address ?? {}, target.output);
+  if (binding.target === "bus-side-band" && "bus" in target) return !Object.hasOwn(rule.address ?? {}, target.bus);
   if (binding.target === "send" && "destination" in target) {
     if (!SEND_SOURCE.test(target.source) || !SEND_DESTINATION.test(target.destination)) return true;
     const from = target.source.startsWith("fx-") ? ["fx"] : ["mono", "stereo"];
@@ -459,7 +472,12 @@ function writesNowhere(binding: SettingBinding, target: Target): boolean {
     const gate = (rule.address?.[target.bus] as Readonly<Record<string, { readonly write?: WriteGate } | undefined>> | undefined)?.[target.band]?.write;
     return MODELS.every((model) => !writesOn(gate, model));
   }
-  if (binding.target === "output" && "output" in target) {
+  if (binding.target === "bus-side-band" && "bus" in target && "band" in target) {
+    // A GEQ gain's bus names the bands it writes, on every model (F07-G).
+    const bands = (rule.address?.[target.bus] as { readonly writableBands?: readonly string[] } | undefined)?.writableBands;
+    return bands !== undefined && !bands.includes(target.band);
+  }
+  if ((binding.target === "output" || binding.target === "output-side") && "output" in target) {
     // An output address without a gate is written on every model.
     const entry = rule.address?.[target.output];
     return entry !== undefined && Object.hasOwn(entry, "write") && MODELS.every((model) => !writesOn(entry.write, model));
