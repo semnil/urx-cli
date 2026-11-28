@@ -3,7 +3,7 @@
 // else, so a command or argument exists in both or in neither.
 
 import { bandsOf } from "../values.js";
-import { channelHelp, SETTING_BINDINGS, type SettingBinding } from "./settings.js";
+import { channelHelp, inputHelp, isWritable, SETTING_BINDINGS, sourceHelp, type SettingBinding, type SettingVerb } from "./settings.js";
 
 /** Where a command line comes from: the OS shell, the console prompt or a command file. */
 export type Mode = "one-shot" | "console" | "command-file";
@@ -77,8 +77,10 @@ const SETTING_JSON: ArgumentSpec = Object.freeze({ ...JSON_FLAG, modes: Object.f
 const command = (spec: CommandSpec): CommandSpec =>
   Object.freeze({ ...spec, path: Object.freeze([...spec.path]), modes: Object.freeze([...spec.modes]), arguments: Object.freeze([...spec.arguments]) });
 
-/** The `get` and `set` commands of one bound setting (K35). */
-function settingCommands(setting: SettingBinding): CommandSpec[] {
+/** The target arguments of one bound setting's command, by its target syntax. */
+function targetArguments(setting: SettingBinding, verb: SettingVerb): ArgumentSpec[] {
+  if (setting.target === "input") return [{ name: "input", kind: "value", placeholder: "<n>", description: inputHelp(setting.setting), required: true }];
+  if (setting.target === "source") return [{ name: "source", kind: "value", placeholder: "<source>", description: sourceHelp(setting.setting, verb), required: true }];
   const target: ArgumentSpec[] = [{ name: "channel", kind: "value", placeholder: "<n>", description: channelHelp(setting.setting), required: true }];
   if (setting.target === "channel-side") {
     target.push({ name: "side", kind: "value", placeholder: "left|right", description: "The side of a stereo channel: required for a stereo channel, refused for a mono one" });
@@ -87,14 +89,28 @@ function settingCommands(setting: SettingBinding): CommandSpec[] {
     const bands = bandsOf(setting.setting) ?? [];
     target.push({ name: "band", kind: "value", placeholder: bands.join("|"), description: `The band: ${bands.slice(0, -1).join(", ")} or ${bands[bands.length - 1]}`, required: true });
   }
+  return target;
+}
+
+/** The `get` command of one bound setting, and its `set` command where the setting can be written (K35). */
+function settingCommands(setting: SettingBinding): CommandSpec[] {
   const modes: Mode[] = ["one-shot", "console", "command-file"];
+  const get = command({ path: [...setting.path, "get"], summary: `Read ${lowerFirst(setting.summary)}`, modes, arguments: [...targetArguments(setting, "get"), SETTING_DEVICE, SETTING_JSON, VERBOSE_FLAG] });
+  if (!isWritable(setting.setting)) return [get];
   return [
-    command({ path: [...setting.path, "get"], summary: `Read ${lowerFirst(setting.summary)}`, modes, arguments: [...target, SETTING_DEVICE, SETTING_JSON, VERBOSE_FLAG] }),
+    get,
     command({
       path: [...setting.path, "set"],
       summary: `Write ${lowerFirst(setting.summary)}`,
       modes,
-      arguments: [...target, { name: "value", kind: "value", placeholder: setting.placeholder, description: setting.value, required: true }, SETTING_DEVICE, SETTING_JSON, VERBOSE_FLAG, ONE_SHOT_DRY_RUN],
+      arguments: [
+        ...targetArguments(setting, "set"),
+        { name: "value", kind: "value", placeholder: setting.placeholder, description: setting.value, required: true },
+        SETTING_DEVICE,
+        SETTING_JSON,
+        VERBOSE_FLAG,
+        ONE_SHOT_DRY_RUN,
+      ],
     }),
   ];
 }

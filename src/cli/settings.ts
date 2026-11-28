@@ -2,13 +2,17 @@
 // names one urx-device setting ID. The CLI owns only the spelling and the help
 // text; targets, values, units and ranges come from the shared definitions.
 
-import { MODELS, MONO_CHANNELS, STEREO_CHANNELS, settingDefinitions, type SettingId } from "@urx/device-control/catalog";
+import { MODELS, MONO_CHANNELS, STEREO_CHANNELS, settingDefinitions, type Model, type SettingId } from "@urx/device-control/catalog";
 import { isSupportedSetting, settingValueHelp } from "../values.js";
 
 export type SettingVerb = "get" | "set";
 
-/** The target arguments a setting takes (C12): a channel, with its side or one of its bands where the setting has one. */
-export type TargetSyntax = "channel" | "channel-side" | "channel-band";
+/**
+ * The target arguments a setting takes: a physical jack (F02-B), a digital
+ * input source (F03-G), or a channel (C12) with its side or one of its bands
+ * where the setting has one.
+ */
+export type TargetSyntax = "input" | "source" | "channel" | "channel-side" | "channel-band";
 
 export interface SettingBinding {
   /** The command path before its verb, such as `channel fader`. */
@@ -37,8 +41,16 @@ const binding = (spec: SettingBinding): SettingBinding => {
 const ruled = (path: readonly string[], setting: SettingId, target: TargetSyntax, summary: string): SettingBinding =>
   binding({ path, setting, target, summary, ...settingValueHelp(setting) });
 
-/** Every bound setting, in the order help lists them (F03-H, then F04). */
+/** Every bound setting, in the order help lists them (F02-B, F03-G, F03-H, then F04). */
 export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
+  // The physical MIC/LINE jacks (F02-B): the jack, not a channel routed from it.
+  ruled(["input", "gain"], "input.gain", "input", "The gain of a physical input jack; turning HI-Z or Clip Safe on can change it on the device"),
+  ruled(["input", "phantom"], "input.phantom", "input", "The +48V phantom power of a physical input jack on or off"),
+  ruled(["input", "hi-z"], "input.hi-z", "input", "The HI-Z of a physical input jack on or off, which can change its gain on the device"),
+  ruled(["input", "clip-safe"], "input.clip-safe", "input", "The Clip Safe of a physical input jack on or off, which can change its gain on the device"),
+  ruled(["input", "clip-safe-active"], "input.clip-safe-active", "input", "Whether Clip Safe of a physical input jack is reducing its gain at the moment it is read"),
+  // The gain of a digital input source (F03-G), shared by every channel it feeds.
+  ruled(["source", "gain"], "source.gain", "source", "The digital gain of an input source, shared by every channel it feeds"),
   binding({
     path: ["channel", "on"],
     setting: "channel.on",
@@ -131,12 +143,84 @@ export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
   ruled(["channel", "ducker", "key-source"], "channel.ducker.key-source", "channel", "The key source of the channel's DUCKER; none selects no key source"),
 ]);
 
+/** Whether a setting can be written: a read-only one has no `set` command. */
+export const isWritable = (setting: SettingId): boolean => settingDefinitions[setting].writable;
+
 /** The binding and verb of a command path, if it is a setting command. */
 export function settingCommandOf(path: readonly string[]): { readonly binding: SettingBinding; readonly verb: SettingVerb } | undefined {
   const verb = path[path.length - 1];
   if (verb !== "get" && verb !== "set") return undefined;
   const found = SETTING_BINDINGS.find((candidate) => candidate.path.length === path.length - 1 && candidate.path.every((word, i) => word === path[i]));
-  return found === undefined ? undefined : { binding: found, verb };
+  if (found === undefined || (verb === "set" && !isWritable(found.setting))) return undefined;
+  return { binding: found, verb };
+}
+
+/** `a, b and c`. */
+const all = (words: readonly string[]): string => (words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`);
+
+/**
+ * Each model's list as help writes it: `1, 2 on URX22; 1, 2, 3, 4 on URX44
+ * and URX44V`, models with the same list named together, in model order.
+ */
+function byModel(list: (model: Model) => readonly (number | string)[]): string {
+  const groups: { readonly items: string; readonly models: Model[] }[] = [];
+  for (const model of MODELS) {
+    const items = list(model).join(", ");
+    const group = groups.find((each) => each.items === items);
+    if (group === undefined) groups.push({ items, models: [model] });
+    else group.models.push(model);
+  }
+  return groups.map(({ items, models }) => `${items} on ${all(models)}`).join("; ");
+}
+
+/**
+ * The help text of `--input`, from the shared jack lists (F02-B): every jack,
+ * or for a setting only some jacks have, those jacks and that the others
+ * are refused.
+ */
+export function inputHelp(setting: SettingId): string {
+  const rule = settingDefinitions[setting].rule as { readonly jacks: Readonly<Record<string, readonly number[]>>; readonly only?: Readonly<Record<string, readonly number[]>> };
+  const jacks = rule.only ?? rule.jacks;
+  const what = rule.only === undefined ? "The number of a physical MIC/LINE input jack" : "The number of a physical MIC/LINE input jack that has this setting";
+  return `${what}: ${byModel((model) => jacks[model] ?? [])}${rule.only === undefined ? "" : ". Another jack does not have it"}`;
+}
+
+/** A source of the shared source-gain rule (F03-G): its models, and the models its write is bound on. */
+interface SourceEntry {
+  readonly models: readonly Model[];
+  readonly write: { readonly on: true | readonly Model[] } | null;
+}
+
+/**
+ * Tokens with the models each is on, as help writes them: `a and b on every
+ * model; c on URX44 and URX44V`, tokens with the same models named together,
+ * in the shared list's order.
+ */
+function tokensByModels(entries: readonly (readonly [string, readonly Model[]])[]): string {
+  const groups: { readonly models: readonly Model[]; readonly tokens: string[] }[] = [];
+  for (const [token, models] of entries) {
+    const group = groups.find((each) => each.models.length === models.length && each.models.every((model) => models.includes(model)));
+    if (group === undefined) groups.push({ models, tokens: [token] });
+    else group.tokens.push(token);
+  }
+  return groups.map(({ models, tokens }) => `${all(tokens)} on ${models.length === MODELS.length ? "every model" : all(MODELS.filter((model) => models.includes(model)))}`).join("; ");
+}
+
+/**
+ * The help text of `--source`, from the shared source list (F03-G): each
+ * source with its models, and for `set` the sources and models a write is
+ * defined for, the others being refused as unsupported.
+ */
+export function sourceHelp(setting: SettingId, verb: SettingVerb): string {
+  const sources = Object.entries((settingDefinitions[setting].rule as { readonly sources: Readonly<Record<string, SourceEntry>> }).sources);
+  const present = `The input source: ${tokensByModels(sources.map(([token, entry]) => [token, entry.models] as const))}`;
+  if (verb === "get") return present;
+  const written = sources.flatMap(([token, entry]) => {
+    const on = entry.write?.on;
+    if (on === undefined) return [];
+    return [[token, on === true ? entry.models : entry.models.filter((model) => on.includes(model))] as const];
+  });
+  return `${present}. A write is defined for ${tokensByModels(written)}; a write to another source, or on another model, is refused as unsupported`;
 }
 
 /** The kinds of channel a setting has an address on, at any of its bands. */

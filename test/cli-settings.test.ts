@@ -328,6 +328,112 @@ describe("device selection for a setting command (D13)", () => {
   });
 });
 
+describe("the physical inputs and source gain (F02-B, F03-G)", () => {
+  const value = (uri: string) => `<id-a> post /vd/parameters/${uri}?operation=value`;
+  const parameterRequests = (requests: readonly string[]) => requests.filter((line) => line.includes("/vd/parameters/"));
+
+  it("write a jack's gain rounded to whole dB at the jack's own address, and read it back with the jack as its target (F02-B)", async () => {
+    const at = await unit({ parameters: { "1:0:1": 0 } });
+    const set = await urx(["input", "gain", "set", "--input", "2", "--value", "10.5", "--json"], at.listPort);
+    expect(set.exit).toBe(0);
+    expect(JSON.parse(set.stdout).data).toMatchObject({
+      target: { input: 2 },
+      requested: { value: 10.5, state: "finite", unit: "dB" },
+      planned: { value: 10, state: "finite", unit: "dB" },
+      outcome: "accepted",
+    });
+    expect(at.requests).toEqual([...CONNECT, ...guarded(value("1:0:1"))]);
+    expect((await urx(["input", "gain", "get", "--input", "2"], at.listPort)).stdout).toMatch(/^input 2: 10 dB \(observed .+\)\n$/);
+    expect((await urx(["input", "gain", "set", "--input", "2", "--value=-8"], at.listPort)).stdout).toBe("input 2: -8 dB accepted\n");
+  });
+
+  it("read and write a jack's switches as on and off, and read Clip Safe's activity, which has no set (F02-B)", async () => {
+    const at = await unit({ parameters: { "0:0:0": 1, "5:0:3": 0, "864:0:3": 1 } });
+    expect(JSON.parse((await urx(["input", "phantom", "get", "--input", "1", "--json"], at.listPort)).stdout).data.reading).toMatchObject({ value: true });
+    expect((await urx(["input", "phantom", "set", "--input", "1", "--value", "off"], at.listPort)).stdout).toBe("input 1: off accepted\n");
+    expect((await urx(["input", "clip-safe", "set", "--input", "4", "--value", "on"], at.listPort)).stdout).toBe("input 4: on accepted\n");
+    expect((await urx(["input", "clip-safe-active", "get", "--input", "4"], at.listPort)).stdout).toMatch(/^input 4: on \(observed/);
+    // A read-only setting has no set command: refused by the parser, before anything else.
+    const before = at.requests.length;
+    const set = await urx(["input", "clip-safe-active", "set", "--input", "4", "--value", "on", "--json"], at.listPort);
+    expect(set.exit).toBe(2);
+    expect(JSON.parse(set.stdout).error.code).toBe("invalid_input");
+    expect(at.requests.slice(before)).toEqual([]);
+  });
+
+  it("refuse HI-Z on a jack without it as unsupported, a jack the model lacks as invalid, and a jack that is not a number before any request (F02-B)", async () => {
+    const at = await unit({ model: "URX22" });
+    for (const [args, code] of [
+      [["input", "hi-z", "get", "--input", "1"], "unsupported_operation"],
+      [["input", "hi-z", "set", "--input", "1", "--value", "on"], "unsupported_operation"],
+      [["input", "gain", "get", "--input", "3"], "invalid_input"],
+      [["input", "phantom", "set", "--input", "0", "--value", "on"], "invalid_input"],
+    ] as const) {
+      const result = await urx([...args, "--json"], at.listPort);
+      expect(JSON.parse(result.stdout).error.code, args.join(" ")).toBe(code);
+    }
+    expect(parameterRequests(at.requests)).toEqual([]);
+    const before = at.requests.length;
+    const text = await urx(["input", "gain", "set", "--input", "one", "--value", "3", "--json"], at.listPort);
+    expect(JSON.parse(text.stdout)).toMatchObject({
+      data: { target: null, requested: { value: 3, state: "finite", unit: "dB" }, planned: null, outcome: "not_sent" },
+      error: { code: "invalid_input", message: "--input takes an input jack number." },
+    });
+    expect(at.requests.slice(before)).toEqual([]);
+  });
+
+  it("refuse a gain outside -8 to 70 dB, sending no write (F02-B)", async () => {
+    const at = await unit();
+    for (const text of ["70.5", "-8.5", "x"]) {
+      const before = at.requests.length;
+      const result = await urx(["input", "gain", "set", "--input", "1", "--value", text, "--json"], at.listPort);
+      expect(JSON.parse(result.stdout).error.code, text).toBe("invalid_input");
+      expect(parameterRequests(at.requests.slice(before)), text).toEqual([]);
+    }
+  });
+
+  it("write a source's gain at its representative instance, and read it there (F03-G)", async () => {
+    const at = await unit({ parameters: { "12:0:2": 0 } });
+    const set = await urx(["source", "gain", "set", "--source", "usb-daw-3-4", "--value=-3", "--json"], at.listPort);
+    expect(JSON.parse(set.stdout).data).toMatchObject({ target: { source: "usb-daw-3-4" }, planned: { value: -3, state: "finite", unit: "dB" }, outcome: "accepted" });
+    expect(at.requests).toEqual([...CONNECT, ...guarded(value("12:0:2"))]);
+    expect((await urx(["source", "gain", "get", "--source", "usb-daw-3-4"], at.listPort)).stdout).toMatch(/^source usb-daw-3-4: -3 dB \(observed/);
+  });
+
+  it("write USB MAIN A once on URX22 only, and refuse a source whose write is not defined, or one the model lacks, as unsupported (F03-G)", async () => {
+    const small = await unit({ model: "URX22", parameters: { "13:0:0": 0 } });
+    expect((await urx(["source", "gain", "set", "--source", "usb-main-a", "--value", "2"], small.listPort)).stdout).toBe("source usb-main-a: 2 dB accepted\n");
+    expect(small.requests).toEqual([...CONNECT, ...guarded(value("13:0:0"))]);
+    await small.close();
+    peer = undefined;
+    const at = await unit();
+    for (const args of [
+      ["source", "gain", "set", "--source", "usb-main-a", "--value", "2"],
+      ["source", "gain", "set", "--source", "aux", "--value", "2"],
+      ["source", "gain", "set", "--source", "aux", "--value", "2", "--dry-run"],
+      ["source", "gain", "get", "--source", "hdmi"],
+    ]) {
+      const result = await urx([...args, "--json"], at.listPort);
+      expect(JSON.parse(result.stdout).error.code, args.join(" ")).toBe("unsupported_operation");
+    }
+    expect(parameterRequests(at.requests)).toEqual([]);
+  });
+
+  it("refuse a source no model has before looking for a device (F03-G)", async () => {
+    const at = await unit();
+    for (const text of ["usb-daw", "AUX", "", "usb-daw-13-14"]) {
+      const result = await urx(["source", "gain", "get", "--source", text, "--json"], at.listPort);
+      expect(JSON.parse(result.stdout).error.code, text).toBe("invalid_input");
+    }
+    const message = JSON.parse((await urx(["source", "gain", "set", "--source", "x", "--value", "1", "--json"], at.listPort)).stdout);
+    expect(message.error.message).toBe(
+      "--source takes aux, sd-playback, usb-daw-1-2, usb-daw-3-4, usb-daw-5-6, usb-daw-7-8, usb-daw-9-10, usb-daw-11-12, usb-main-a, usb-main-b, usb-main-c, usb-sub or hdmi.",
+    );
+    expect(message.data).toMatchObject({ target: null, requested: { value: 1, state: "finite", unit: "dB" }, outcome: "not_sent" });
+    expect(at.requests).toEqual([]);
+  });
+});
+
 describe("the channel processing settings (F04)", () => {
   const value = (uri: string) => `<id-a> post /vd/parameters/${uri}?operation=value`;
 
