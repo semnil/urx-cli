@@ -9,7 +9,9 @@ import {
   MODELS,
   settingDefinitions,
   type ChannelName,
+  type ContextStopsRule,
   type DecimalValue,
+  type FxParameterRule,
   type Model,
   type SettingId,
   type ValueRule,
@@ -24,13 +26,13 @@ const SENTINEL_STATES: Readonly<Record<string, string>> = {
 };
 
 /** The rule kinds this CLI reads and shows; others are bound with their settings. */
-type Supported = Extract<ValueRule, { kind: "switch" | "choice" | "grid" | "stops" | "text-index" | "port-choice" | "selector" | "name" }>;
+type Supported = Extract<ValueRule, { kind: "switch" | "choice" | "grid" | "stops" | "text-index" | "port-choice" | "selector" | "name" }> | ContextStopsRule;
 
 type Selector = Extract<ValueRule, { kind: "selector" }>;
 
-const SUPPORTED: ReadonlySet<string> = new Set(["switch", "choice", "grid", "stops", "text-index", "port-choice", "selector", "name"]);
+const SUPPORTED: ReadonlySet<string> = new Set(["switch", "choice", "grid", "stops", "text-index", "port-choice", "selector", "name", "context-stops"]);
 
-export function isSupported(rule: ValueRule | undefined): rule is Supported {
+export function isSupported(rule: ValueRule | ContextStopsRule | undefined): rule is Supported {
   return rule !== undefined && SUPPORTED.has(rule.kind);
 }
 
@@ -77,8 +79,10 @@ function kindsSelector(rules: { readonly [kind: string]: ValueRule | undefined }
   return { kind: "selector", known, choices };
 }
 
-/** Whether the CLI reads and shows every value a setting takes, at each of its bands or kinds of channel. */
+/** Whether the CLI reads and shows every value a setting takes, at each of its bands, kinds of channel or FX parameters. */
 export function isSupportedSetting(setting: SettingId): boolean {
+  const fx = fxRuleOfSetting(setting);
+  if (fx !== undefined) return Object.values(fx.effects).every((effect) => Object.values(effect?.parameters ?? {}).every((field) => isSupported(field?.value)));
   const rule = definedRuleOf(setting);
   if (rule?.kind === "by-kind") return Object.values(rule.rules).every(isSupported) && isSupported(kindsSelector(rule.rules));
   if (rule?.kind !== "by-band") return isSupported(rule);
@@ -111,6 +115,8 @@ export function parseValue(rule: Supported, text: string): unknown {
       // The exact text, an empty one included: urx-device checks its length and characters and never changes it (F03-K).
       return text;
     case "text-index":
+    case "context-stops":
+      // Decimal text: urx-device checks it against the effect's range, then the steps at the Room Size it reads.
       return decimalValue(text);
     case "grid":
     case "stops": {
@@ -181,8 +187,8 @@ export function valueText(rule: Supported, value: unknown): string {
     const name = value as ChannelName;
     return name.kind === "text" ? quoted(name.text) : `Preset name (index ${name.presetIndex})`;
   }
-  // A special value with its unit (-inf dB), but an infinite ratio as inf alone (F04-D-B).
-  if (typeof value === "string") return rule.kind === "stops" && rule.unit === "ratio" ? value : withUnit(value, rule.kind === "text-index" ? null : rule.unit);
+  // A special value with its unit (-inf dB), but an infinite ratio as inf alone (F04-D-B) and a filter's THRU alone (F06-V-B).
+  if (typeof value === "string") return (rule.kind === "stops" && rule.unit === "ratio") || value === "thru" ? value : withUnit(value, rule.kind === "text-index" ? null : rule.unit);
   return rule.kind === "text-index" ? numberText(value) : withUnit(numberText(value), rule.unit);
 }
 
@@ -239,6 +245,13 @@ export function ruleHelp(rule: Supported): { readonly value: string; readonly pl
         value: `A name of up to ${rule.maxCodePoints} characters (Unicode code points), sent exactly as given, its spaces included; an empty value sets an empty name, and a control character is refused`,
         placeholder: "<name>",
       };
+    case "context-stops": {
+      const ranges = Object.entries(rule.envelope).map(([effect, range]) => `${withUnit(decimalText(range?.min ?? 0), rule.unit)} to ${withUnit(decimalText(range?.max ?? 0), rule.unit)} on ${effect}`);
+      return {
+        value: `A value from ${all(ranges)}, set to the nearest of the steps at the Room Size read just before (a tie goes to the lower value); a value within that range can still be outside the steps at the current Room Size`,
+        placeholder: `<${rule.unit ?? "value"}>`,
+      };
+    }
     case "port-choice": {
       const named = rule.known.filter((token) => !/^channel-[0-9]+$/.test(token));
       const byModel = MODELS.map((model) => {
@@ -319,6 +332,7 @@ function limitsHelp(rule: Selector): string {
 
 /** The help of a setting's value: one rule's, each band's with the bands that lack it named, or each kind of channel's. */
 export function settingValueHelp(setting: SettingId): { readonly value: string; readonly placeholder: string } {
+  if (fxRuleOfSetting(setting) !== undefined) return fxValueHelp(setting);
   const rule = definedRuleOf(setting);
   // A bus setting whose buses have rules of their own (F06-F): each bus's, with one placeholder for them all.
   const buses = (settingDefinitions[setting].rule as { readonly address?: Readonly<Record<string, { readonly value?: ValueRule }>> }).address ?? {};
@@ -332,7 +346,7 @@ export function settingValueHelp(setting: SettingId): { readonly value: string; 
     return { value: upperFirst(each.join("; ")), placeholder: ruleHelp(single).placeholder };
   }
   if (rule?.kind === "by-kind") {
-    const kinds = Object.entries(rule.rules).filter((entry): entry is [string, Supported] => isSupported(entry[1]));
+    const kinds = Object.entries(rule.rules).filter((entry): entry is [string, Supported & ValueRule] => isSupported(entry[1]));
     const merged = kindsSelector(rule.rules);
     if (kinds.length !== Object.keys(rule.rules).length || merged === undefined) throw new Error(`the value of ${setting} is not one this CLI reads`);
     return {
@@ -345,7 +359,7 @@ export function settingValueHelp(setting: SettingId): { readonly value: string; 
     return ruleHelp(rule);
   }
   const bands = bandsOf(setting) ?? [];
-  const helps = bands.map((band) => [band, rule.rules[band]] as const).filter((entry): entry is readonly [string, Supported] => entry[1] !== undefined && isSupported(entry[1]));
+  const helps = bands.map((band) => [band, rule.rules[band]] as const).filter((entry): entry is readonly [string, Supported & ValueRule] => entry[1] !== undefined && isSupported(entry[1]));
   const lacking = bands.filter((band) => rule.rules[band] === undefined);
   const each = helps.map(([band, bandRule]) => `on the ${band} band, ${lowerFirst(ruleHelp(bandRule).value)}`).join("; ");
   const placeholders = [...new Set(helps.map(([, bandRule]) => ruleHelp(bandRule).placeholder))];
@@ -360,3 +374,60 @@ export function settingValueHelp(setting: SettingId): { readonly value: string; 
 
 const lowerFirst = (text: string) => text.charAt(0).toLowerCase() + text.slice(1);
 const upperFirst = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
+
+/** An FX-return parameter setting's shared rule (F06-F), or undefined for another setting. */
+export function fxRuleOfSetting(setting: SettingId): FxParameterRule | undefined {
+  const rule = settingDefinitions[setting].rule as { readonly target?: string };
+  return rule.target === "fx-parameter" ? (rule as unknown as FxParameterRule) : undefined;
+}
+
+/** The value rule of an FX-return parameter at `effect`, where that effect has it (F06-F, F06-V). */
+export function fxValueRuleOf(setting: SettingId, effect: string | undefined, parameter: string | undefined): Supported | undefined {
+  const rule = fxRuleOfSetting(setting);
+  if (rule === undefined || effect === undefined || parameter === undefined || !Object.hasOwn(rule.effects, effect)) return undefined;
+  const fields = rule.effects[effect]?.parameters ?? {};
+  const field = Object.hasOwn(fields, parameter) ? fields[parameter] : undefined;
+  return isSupported(field?.value) ? field?.value : undefined;
+}
+
+/**
+ * The value rules an FX-return parameter's arguments could name: the named
+ * effect's or every effect's, at the named parameter or every parameter, as
+ * each is one of the rule's or not. For a requested value shown where the
+ * target is refused.
+ */
+export function fxCandidateRules(setting: SettingId, effect: string | undefined, parameter: string | undefined): readonly Supported[] {
+  const rule = fxRuleOfSetting(setting);
+  if (rule === undefined) return [];
+  const effects = effect !== undefined && Object.hasOwn(rule.effects, effect) ? [effect] : Object.keys(rule.effects);
+  return effects.flatMap((each) => {
+    const fields = rule.effects[each]?.parameters ?? {};
+    const names = parameter !== undefined && rule.knownParameters.includes(parameter) ? [parameter] : Object.keys(fields);
+    return names.flatMap((name) => {
+      const value = Object.hasOwn(fields, name) ? fields[name]?.value : undefined;
+      return isSupported(value) ? [value] : [];
+    });
+  });
+}
+
+/**
+ * The help of an FX-return parameter's value: each parameter's own, for each
+ * group of effects whose parameters read alike, in the shared order.
+ */
+export function fxValueHelp(setting: SettingId): { readonly value: string; readonly placeholder: string } {
+  const rule = fxRuleOfSetting(setting);
+  if (rule === undefined) throw new Error(`${setting} is not an FX-return parameter`);
+  const groups: { readonly text: string; readonly effects: string[] }[] = [];
+  for (const [effect, entry] of Object.entries(rule.effects)) {
+    const text = Object.entries(entry?.parameters ?? {})
+      .map(([name, field]) => {
+        if (!isSupported(field?.value)) throw new Error(`the value of ${setting} ${effect} ${name} is not one this CLI reads`);
+        return `${name}, ${lowerFirst(ruleHelp(field.value).value)}`;
+      })
+      .join("; ");
+    const group = groups.find((each) => each.text === text);
+    if (group === undefined) groups.push({ text, effects: [effect] });
+    else group.effects.push(effect);
+  }
+  return { value: `The parameter's value. ${groups.map(({ text, effects }) => `For ${all(effects)}: ${text}`).join(". ")}`, placeholder: "<value>" };
+}

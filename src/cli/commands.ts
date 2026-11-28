@@ -6,6 +6,9 @@ import { bandsOf } from "../values.js";
 import {
   busHelp,
   channelHelp,
+  fxBusHelp,
+  fxEffectHelp,
+  fxParameterHelp,
   inputHelp,
   isWritable,
   pairHelp,
@@ -101,6 +104,13 @@ function targetArguments(setting: SettingBinding, verb: SettingVerb): ArgumentSp
     ];
   }
   if (setting.target === "bus") return [{ name: "bus", kind: "value", placeholder: "<bus>", description: busHelp(setting.setting, verb), required: true }];
+  if (setting.target === "fx-parameter") {
+    return [
+      { name: "bus", kind: "value", placeholder: "fx-1|fx-2", description: fxBusHelp(setting.setting), required: true },
+      { name: "effect", kind: "value", placeholder: "<effect>", description: fxEffectHelp(setting.setting), required: true },
+      { name: "parameter", kind: "value", placeholder: "<parameter>", description: fxParameterHelp(setting.setting), required: true },
+    ];
+  }
   const target: ArgumentSpec[] = [{ name: "channel", kind: "value", placeholder: "<n>", description: channelHelp(setting.setting), required: true }];
   if (setting.target === "channel-side") {
     target.push({ name: "side", kind: "value", placeholder: "left|right", description: "The side of a stereo channel: required for a stereo channel, refused for a mono one" });

@@ -3,7 +3,7 @@
 // device, urx-device's operation for the setting, and one result. A write runs
 // under the Console Lock guard (F20-L-A); a dry run sends no write.
 
-import { settingDefinitions } from "@urx/device-control/catalog";
+import { channelIndex, MODELS, settingDefinitions, type Model } from "@urx/device-control/catalog";
 import {
   ConsoleLockGuard,
   dryRunSetting,
@@ -30,7 +30,7 @@ import type { AddonCheck } from "./native/addon.js";
 import { AddonTransport } from "./native/transport.js";
 import type { OutputStream } from "./output.js";
 import { baseExitCode, EXIT, type CauseCode, type ResultError } from "./result.js";
-import { bandsOf, isSupported, parseValue, sameValue, valueJson, valueRuleOf, valueText } from "./values.js";
+import { bandsOf, fxCandidateRules, fxRuleOfSetting, fxValueRuleOf, isSupported, parseValue, sameValue, valueJson, valueRuleOf, valueText } from "./values.js";
 
 export interface SettingIo {
   readonly stdout: OutputStream;
@@ -53,7 +53,8 @@ type Target =
   | { readonly source: string }
   | { readonly channel: number; readonly side?: "left" | "right"; readonly band?: string }
   | { readonly source: string; readonly destination: string }
-  | { readonly bus: string };
+  | { readonly bus: string }
+  | { readonly bus: string; readonly effect: string; readonly parameter: string };
 
 /**
  * A channel or jack number: ASCII digits, leading zeros allowed (C6, C12),
@@ -85,6 +86,20 @@ function targetOf(request: SettingRequest): Target | ResultError {
     if (typeof source !== "string" || !(rule.knownSources ?? []).includes(source)) return { code: "invalid_input", message: "--source takes channel-N, fx-1 or fx-2." };
     if (typeof destination !== "string" || !(rule.knownDestinations ?? []).includes(destination)) return { code: "invalid_input", message: "--destination takes mix-1, mix-2, fx-1 or fx-2." };
     return { source, destination };
+  }
+  if (binding.target === "fx-parameter") {
+    // Closed lists of tokens (F06-F): one no rule names is refused here; a combination the effect lacks, by urx-device.
+    const rule = fxRuleOfSetting(binding.setting);
+    const buses = rule?.knownBuses ?? [];
+    const effects = Object.keys(rule?.effects ?? {});
+    const parameters = rule?.knownParameters ?? [];
+    const bus = request.arguments.get("bus");
+    const effect = request.arguments.get("effect");
+    const parameter = request.arguments.get("parameter");
+    if (typeof bus !== "string" || !buses.includes(bus)) return { code: "invalid_input", message: `--bus takes ${alternatives(buses)}.` };
+    if (typeof effect !== "string" || !effects.includes(effect)) return { code: "invalid_input", message: `--effect takes ${alternatives(effects)}.` };
+    if (typeof parameter !== "string" || !parameters.includes(parameter)) return { code: "invalid_input", message: `--parameter takes ${alternatives(parameters)}.` };
+    return { bus, effect, parameter };
   }
   if (binding.target === "bus") {
     // A closed list of tokens (F05-B): one no rule names is refused here; a bus without the setting, by urx-device.
@@ -123,6 +138,7 @@ const sourceTokensOf = (setting: SettingBinding["setting"]): readonly string[] =
 function targetText(target: Target): string {
   if ("input" in target) return `input ${target.input}`;
   if ("destination" in target) return `send ${target.source} to ${target.destination}`;
+  if ("parameter" in target) return `bus ${target.bus} ${target.effect} ${target.parameter}`;
   if ("bus" in target) return `bus ${target.bus}`;
   if ("source" in target) return `source ${target.source}`;
   return `channel ${target.channel}${target.side === undefined ? "" : ` ${target.side}`}${target.band === undefined ? "" : ` band ${target.band}`}`;
@@ -149,14 +165,30 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
   // target still shows the value it was asked to take.
   const named = request.arguments.get("band");
   const band = typeof named === "string" && (bandsOf(binding.setting) ?? []).includes(named) ? named : undefined;
-  const rule = valueRuleOf(binding.setting, band);
+  // An FX-return parameter's rule is its effect's, from --effect and --parameter themselves, likewise.
+  const fx = binding.target === "fx-parameter";
+  const effectText = request.arguments.get("effect");
+  const parameterText = request.arguments.get("parameter");
+  const effect = typeof effectText === "string" ? effectText : undefined;
+  const parameter = typeof parameterText === "string" ? parameterText : undefined;
+  const rule = fx ? fxValueRuleOf(binding.setting, effect, parameter) : valueRuleOf(binding.setting, band);
   let requested: unknown = undefined;
+  // Whether the value goes to urx-device as given, unread: for a target no model has.
+  let unread = false;
   if (verb === "set") {
     const text = request.arguments.get("value") as string;
     requested = isSupported(rule) ? parseValue(rule, text) : undefined;
     // A value another band takes, or any value at a band without the setting, goes to urx-device as
     // read there, so it tells a setting or value this band lacks (unsupported) from one no band takes.
     if (requested === undefined && band !== undefined) requested = otherBandValue(binding, band, text);
+    // Likewise an FX-return parameter the named effect lacks, which urx-device refuses as unsupported.
+    if (requested === undefined && fx && !isSupported(rule)) requested = fxOtherValue(binding, effect, parameter, text);
+    // A target the shared rule has on no model takes any value to urx-device as given, which refuses the
+    // target as unsupported before it reads the value: the refusal does not depend on the value.
+    if (requested === undefined && target !== null && (lacksEverywhere(binding, target) || writesNowhere(binding, target))) {
+      requested = text;
+      unread = true;
+    }
     if (requested === undefined && run.first() === null) run.stop({ code: "invalid_input", message: `--value is not one of the values \`${command}\` takes.` });
   }
 
@@ -239,8 +271,11 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
   const where = target === null ? command : targetText(target);
   const present = (value: unknown) => (value === undefined || value === null || !isSupported(rule) ? null : valueJson(rule, value));
   // A requested value shown even where the named band gives no rule: as every band rule that reads it shows it.
+  const givenValue = request.arguments.get("value") as string;
   const shownRequested = (value: unknown) =>
-    isSupported(rule) || verb !== "set" ? present(value) : (bandRequestedJson(binding, request.arguments.get("value") as string) ?? null);
+    verb !== "set" || (isSupported(rule) && !unread)
+      ? present(value)
+      : ((fx ? agreedJson(fxCandidateRules(binding.setting, effect, parameter), givenValue) : isSupported(rule) ? agreedJson([rule], givenValue) : bandRequestedJson(binding, givenValue)) ?? null);
   return run.finish(
     io.stdout,
     json,
@@ -305,12 +340,113 @@ function otherBandValue(binding: SettingBinding, band: string, text: string): un
  * band reads it, or two show it apart.
  */
 function bandRequestedJson(binding: SettingBinding, text: string): unknown {
-  const shown = new Map<string, unknown>();
-  for (const band of bandsOf(binding.setting) ?? []) {
+  const rules = (bandsOf(binding.setting) ?? []).flatMap((band) => {
     const rule = valueRuleOf(binding.setting, band);
-    const value = isSupported(rule) ? parseValue(rule, text) : undefined;
-    if (isSupported(rule) && value !== undefined) {
-      const json = valueJson(rule, value);
+    return isSupported(rule) ? [rule] : [];
+  });
+  return agreedJson(rules, text);
+}
+
+/**
+ * `text` for an FX-return parameter whose named effect has no rule for it:
+ * the text itself where the effect and the parameter are both the rule's
+ * (urx-device refuses the combination as unsupported), otherwise as the
+ * first candidate rule reads it. Undefined when none reads it.
+ */
+function fxOtherValue(binding: SettingBinding, effect: string | undefined, parameter: string | undefined, text: string): unknown {
+  for (const candidate of fxCandidateRules(binding.setting, effect, parameter)) {
+    const value = parseValue(candidate, text);
+    if (value !== undefined) return value;
+  }
+  return undefined;
+}
+
+/** A send's source and destination as the shared rule names them (F05-S). */
+const SEND_SOURCE = /^(channel|fx)-[1-9][0-9]*$/;
+const SEND_DESTINATION = /^(mix|fx)-[12]$/;
+
+/**
+ * Whether the shared rule has the target on no model, whatever its value: a
+ * bus without the setting's address, a send with no route for the setting
+ * from either kind of channel, an FX bus without the effect or an effect
+ * without the parameter. A target only some model lacks is not one.
+ */
+function lacksEverywhere(binding: SettingBinding, target: Target): boolean {
+  const rule = settingDefinitions[binding.setting].rule as {
+    readonly address?: Readonly<Record<string, unknown>>;
+    readonly routes?: readonly { readonly from: string; readonly to: string }[];
+  };
+  if (binding.target === "bus" && "bus" in target) return !Object.hasOwn(rule.address ?? {}, target.bus);
+  if (binding.target === "send" && "destination" in target) {
+    if (!SEND_SOURCE.test(target.source) || !SEND_DESTINATION.test(target.destination)) return true;
+    const from = target.source.startsWith("fx-") ? ["fx"] : ["mono", "stereo"];
+    const to = target.destination.startsWith("fx-") ? "fx" : "mix";
+    return !(rule.routes ?? []).some((route) => from.includes(route.from) && route.to === to);
+  }
+  if (binding.target === "fx-parameter" && "parameter" in target) {
+    const fx = fxRuleOfSetting(binding.setting);
+    const effect = fx !== undefined && Object.hasOwn(fx.effects, target.effect) ? fx.effects[target.effect] : undefined;
+    return (
+      fx === undefined ||
+      !Object.hasOwn(fx.buses, target.bus) ||
+      effect === undefined ||
+      !Object.hasOwn(effect.selector, target.bus) ||
+      !Object.hasOwn(effect.parameters, target.parameter)
+    );
+  }
+  return false;
+}
+
+/** A write gate of the shared rule: every model, none, some models, or a send's measured instances by model. */
+type WriteGate = boolean | readonly string[] | Readonly<Record<string, readonly (readonly [number, number])[]>>;
+
+/** Whether `gate` defines a write on `model`, for a send's instance `y` to destination `number` where it lists instances. */
+function writesOn(gate: WriteGate | null | undefined, model: Model, y?: number, number?: number): boolean {
+  if (gate === true) return true;
+  if (gate === false || gate === null || gate === undefined) return false;
+  if (Array.isArray(gate)) return gate.includes(model);
+  const pairs = (gate as Readonly<Record<string, readonly (readonly [number, number])[]>>)[model] ?? [];
+  return pairs.some(([each, at]) => each === y && at === number);
+}
+
+/**
+ * Whether the shared rule defines a write of the target on no model, though
+ * it has the target: a bus whose address has no write, or a send no model's
+ * route writes (F03-G), which urx-device refuses before it reads the value.
+ * A write any model has is not one; nor is a source gain's, whose value
+ * urx-device checks before its unbound write.
+ */
+function writesNowhere(binding: SettingBinding, target: Target): boolean {
+  const rule = settingDefinitions[binding.setting].rule as {
+    readonly address?: Readonly<Record<string, { readonly write?: WriteGate } | undefined>>;
+    readonly routes?: readonly { readonly from: string; readonly to: string; readonly write: WriteGate }[];
+  };
+  if (binding.target === "bus" && "bus" in target) {
+    const gate = rule.address?.[target.bus]?.write;
+    return MODELS.every((model) => !writesOn(gate, model));
+  }
+  if (binding.target === "send" && "destination" in target) {
+    const to = target.destination.startsWith("fx-") ? "fx" : "mix";
+    const number = Number(target.destination.slice(-1));
+    return MODELS.every((model) => {
+      // The source's kind and index on this model: a channel by its list, an FX return by its number.
+      const channel = target.source.startsWith("channel-") ? channelIndex(model, Number(target.source.slice("channel-".length))) : undefined;
+      const from = target.source.startsWith("fx-") ? "fx" : channel?.kind;
+      const y = target.source.startsWith("fx-") ? Number(target.source.slice("fx-".length)) - 1 : channel?.index;
+      const route = (rule.routes ?? []).find((each) => each.from === from && each.to === to);
+      return route === undefined || !writesOn(route.write, model, y, number);
+    });
+  }
+  return false;
+}
+
+/** The JSON of `text` as `rules` read it, where every one that reads it shows it the same; undefined otherwise. */
+function agreedJson(rules: readonly Parameters<typeof parseValue>[0][], text: string): unknown {
+  const shown = new Map<string, unknown>();
+  for (const each of rules) {
+    const value = parseValue(each, text);
+    if (value !== undefined) {
+      const json = valueJson(each, value);
       shown.set(JSON.stringify(json), json);
     }
   }
