@@ -358,10 +358,30 @@ export function busHelp(setting: SettingId, verb: SettingVerb): string {
 /** `a, b or c`. */
 const alternativesOf = (words: readonly string[]): string => (words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} or ${words[words.length - 1]}`);
 
-/** The help of an FX-return parameter's `--bus` (F06-F): the FX buses. */
+/**
+ * The help of an FX-return parameter's `--bus` (F06-F): the FX buses, with
+ * each bus's rate ceiling from the FX type's catalog limits, where its
+ * effects share one.
+ */
 export function fxBusHelp(setting: SettingId): string {
   const buses = Object.keys(fxRuleOfSetting(setting)?.buses ?? {});
-  return `The FX bus: ${alternativesOf(buses)}; another bus is refused as unsupported`;
+  const type = settingDefinitions["bus.fx.type"].rule as unknown as {
+    readonly value?: SelectorLimitsHolder;
+    readonly address: Readonly<Record<string, { readonly value?: SelectorLimitsHolder }>>;
+  };
+  const ceilings = buses.flatMap((bus) => {
+    const menu = type.address[bus]?.value ?? type.value;
+    const rates = [...new Set((menu?.choices ?? []).map((choice) => menu?.limits?.[choice.token]?.maxRateHz ?? null))];
+    return rates.length === 1 && rates[0] !== null ? [`${bus} up to ${(rates[0] as number) / 1000} kHz`] : [];
+  });
+  const limits = ceilings.length === 0 ? "" : `; limits from the definitions, not checked before a read or write: ${ceilings.join("; ")}`;
+  return `The FX bus: ${alternativesOf(buses)}; another bus is refused as unsupported${limits}`;
+}
+
+/** A selector's choices with their catalog limits, as the FX type holds them. */
+interface SelectorLimitsHolder {
+  readonly choices: readonly { readonly token: string }[];
+  readonly limits?: Readonly<Record<string, { readonly maxRateHz: number | null } | undefined>>;
 }
 
 /**

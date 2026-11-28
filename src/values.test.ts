@@ -360,5 +360,11 @@ describe("the FX return parameters (F06-F, F06-V)", () => {
     expect(help).toContain("delay-time, feedback, hi-ratio, hpf, lpf, sync, bpm, note for mono-delay and ping-pong");
     expect(help).toContain("reverb-time, a value from 0.103 s to 31 s on rev-x-hall, 0.152 s to 45.3 s on rev-x-room and 0.176 s to 52 s on rev-x-plate");
     expect(help).toContain("bpm, a value from 25 bpm to 300 bpm, set to the nearest 1 bpm (a tie goes to the lower value)");
+    // FX 2's rate ceiling, from the FX type's limits, on reads and writes alike.
+    for (const verb of ["get", "set"]) {
+      expect(renderHelp(["bus", "fx", "parameter", verb], "one-shot"), verb).toContain(
+        "The FX bus: fx-1 or fx-2; another bus is refused as unsupported; limits from the definitions, not checked before a read or write: fx-2 up to 96 kHz\n",
+      );
+    }
   });
 });
