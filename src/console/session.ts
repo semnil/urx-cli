@@ -26,6 +26,7 @@ import type { AddonCheck } from "../native/addon.js";
 import { writeWithDeadline, type OutputStream } from "../output.js";
 import { baseExitCode, EXIT, jsonLine, type CauseCode, type ResultError } from "../result.js";
 import type { SettingIo } from "../setting.js";
+import { complete } from "./complete.js";
 import { ConsoleInput, type TerminalSource } from "./input.js";
 
 /** What every command the console runs is given: its streams, its diagnostics, the addon and its interruption. */
@@ -34,6 +35,9 @@ type Shared = SettingIo & { readonly meterTiming?: ConsoleIo["meterTiming"] };
 /** The prompts (U6): the connection's device is shown when it connects, not at every prompt. */
 export const PROMPT = "urx> ";
 export const DISCONNECTED_PROMPT = "urx(disconnected)> ";
+
+/** The history's bound (U7): entries, not bytes. */
+export const HISTORY_ENTRIES = 100;
 
 /** Bracketed paste on and off (U8): the terminal then marks where a paste starts and ends. */
 const PASTE_MODE_ON = "\x1b[?2004h";
@@ -157,6 +161,8 @@ class Session {
   readonly #input: ConsoleInput;
   readonly #editor: Interface;
   #connected: Connected | null;
+  /** The submitted lines, newest first, in memory only (U2, U7). */
+  readonly #history: string[] = [];
   /** The running command's interruption: Ctrl+C, and the input's end, reach it (I1, I4). */
   #current: CommandInterruption | null = null;
   #ended: StopCause | null = null;
@@ -171,8 +177,16 @@ class Session {
     this.#keys = keys;
     this.#input = input;
     this.#connected = connected;
-    // History is the session's alone and comes with its rules (U2, U7); the editor keeps none of its own.
-    this.#editor = createInterface({ input: input.editor, output: io.terminal.editorOutput, terminal: true, historySize: 0, prompt: PROMPT });
+    // The editor navigates the session's history and adds nothing to it itself: the session keeps it by U7's rules (U2).
+    this.#editor = createInterface({
+      input: input.editor,
+      output: io.terminal.editorOutput,
+      terminal: true,
+      historySize: 0,
+      history: this.#history,
+      completer: (line: string) => complete(line),
+      prompt: PROMPT,
+    });
     this.#editor.on("line", (line) => void this.#submit(line));
     // I2: Ctrl+C at the prompt ends the session, whatever is being edited.
     this.#editor.on("SIGINT", () => void this.#end(EXIT.success));
@@ -221,6 +235,7 @@ class Session {
   async #submit(line: string): Promise<void> {
     if (this.#ending) return;
     this.#input.setBusy(true);
+    this.#remember(line);
     const ending = await this.#line(line);
     if (ending !== null) {
       await this.#end(ending);
@@ -232,6 +247,18 @@ class Session {
       return;
     }
     await this.#prompt();
+  }
+
+  /**
+   * Records a submitted line before it is parsed or run (U7): as typed, but
+   * not a blank line, a comment, or the same line as the one just before;
+   * the oldest goes past the latest 100.
+   */
+  #remember(line: string): void {
+    const trimmed = line.trim();
+    if (trimmed === "" || trimmed.startsWith("#") || this.#history[0] === line) return;
+    this.#history.unshift(line);
+    if (this.#history.length > HISTORY_ENTRIES) this.#history.length = HISTORY_ENTRIES;
   }
 
   /** Runs one submitted line; returns the session's exit code when the line ends the session, null otherwise. */

@@ -240,6 +240,63 @@ describe("device commands on the session's connection", () => {
   }, 20_000);
 });
 
+describe("history and completion (U1, U2, U7)", () => {
+  it("recall submitted lines, a refused one included, but no comment, blank line or repeat of the one before", async () => {
+    const at = await unit();
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    for (const [line, count] of [
+      ["frobnicate", 2],
+      ["# a note", 3],
+      ["   ", 4],
+      ["channel fader get --channel 1", 5],
+      ["channel fader get --channel 1", 6],
+    ] as const) {
+      console_.type(`${line}\r`);
+      await console_.prompts(count);
+    }
+    // Up once is the read, twice the refused line: the comment, the blank line and the repeat were not kept.
+    console_.type("\x1b[A\x1b[A\r");
+    await console_.prompts(7);
+    expect(console_.stderr().match(/urx: invalid_input: Unknown command\./g)).toHaveLength(2);
+    expect(at.requests.filter((request) => request === get("139:0:0"))).toHaveLength(2);
+    console_.type("exit\r");
+    expect(await console_.exit).toBe(0);
+  });
+
+  it("keep the latest 100 entries", async () => {
+    const at = await unit();
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    for (let index = 1; index <= 101; index += 1) {
+      console_.type(`x${index}\r`);
+      await console_.prompts(index + 1);
+    }
+    const typed = console_.editor().length;
+    console_.type("\x1b[A".repeat(101));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    // Recalled lines are redrawn whole: x101 back to x2, never x1, which went past the bound.
+    const recalled = [...console_.editor().slice(typed).matchAll(/urx> (x\d+)\x1b\[/g)].map((match) => match[1]);
+    expect(recalled).toEqual(Array.from({ length: 100 }, (_, index) => `x${101 - index}`));
+    console_.type("\x03");
+    expect(await console_.exit).toBe(0);
+  }, 30_000);
+
+  it("complete a command word with Tab, and run it only at Enter", async () => {
+    const at = await unit();
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    console_.type("device cu\t");
+    await expect.poll(() => console_.editor()).toMatch(/device current ?(\x1b\[\d+G)?$/);
+    expect(console_.stdout()).toBe("");
+    console_.type("\r");
+    await console_.prompts(2);
+    expect(console_.stdout()).toBe("<id-a>  URX44\n");
+    console_.type("exit\r");
+    expect(await console_.exit).toBe(0);
+  });
+});
+
 describe("a paste at the prompt (U8)", () => {
   it("insert a one-line paste without running it, and refuse a multiline one whole, keeping the line", async () => {
     const at = await unit();
