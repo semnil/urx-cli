@@ -327,3 +327,139 @@ describe("device selection for a setting command (D13)", () => {
     expect(peer.requests.filter((line) => line.includes("/vd/parameters/") || line.endsWith("/vd/device"))).toEqual([]);
   });
 });
+
+describe("the channel processing settings (F04)", () => {
+  const value = (uri: string) => `<id-a> post /vd/parameters/${uri}?operation=value`;
+
+  it("write one band of the EQ at its own address, rounded on the band's grid, and read it back with the band in its target (F04-E-A)", async () => {
+    const at = await unit({ parameters: { "63:0:0": 0 } });
+    const set = await urx(["channel", "eq", "band", "gain", "set", "--channel", "1", "--band", "high-mid", "--value", "3.005", "--json"], at.listPort);
+    expect(set.exit).toBe(0);
+    expect(JSON.parse(set.stdout).data).toMatchObject({
+      target: { channel: 1, band: "high-mid" },
+      requested: { value: 3.005, state: "finite", unit: "dB" },
+      planned: { value: 3, state: "finite", unit: "dB" },
+      outcome: "accepted",
+    });
+    expect(at.requests).toEqual([...CONNECT, ...guarded(value("63:0:0"))]);
+    const read = await urx(["channel", "eq", "band", "gain", "get", "--channel", "1", "--band", "high-mid"], at.listPort);
+    expect(read.stdout).toMatch(/^channel 1 band high-mid: 3 dB \(observed .+\)\n$/);
+  });
+
+  it("write and read an infinite COMP ratio as inf, and a finite one as N:1 (F04-D-B, O6)", async () => {
+    const at = await unit({ parameters: { "36:0:0": 400 } });
+    const finite = await urx(["channel", "comp", "ratio", "get", "--channel", "1", "--json"], at.listPort);
+    expect(JSON.parse(finite.stdout).data.reading).toMatchObject({ value: 4, state: "finite", unit: "ratio" });
+    expect((await urx(["channel", "comp", "ratio", "get", "--channel", "1"], at.listPort)).stdout).toMatch(/^channel 1: 4:1 \(observed/);
+    expect((await urx(["channel", "comp", "ratio", "set", "--channel", "1", "--value", "inf"], at.listPort)).stdout).toBe("channel 1: inf accepted\n");
+    const infinite = await urx(["channel", "comp", "ratio", "get", "--channel", "1", "--json"], at.listPort);
+    expect(JSON.parse(infinite.stdout).data.reading).toMatchObject({ value: null, state: "positive_infinity", unit: "ratio" });
+    expect((await urx(["channel", "comp", "ratio", "get", "--channel", "1"], at.listPort)).stdout).toMatch(/^channel 1: inf \(observed/);
+  });
+
+  it("write and read an SSMCS preset by its number, as four ASCII digits on the wire (F04-M-A)", async () => {
+    const at = await unit({ parameters: { "91:0:0": "0007" } });
+    const read = await urx(["channel", "ssmcs", "preset", "get", "--channel", "1", "--json"], at.listPort);
+    expect(JSON.parse(read.stdout).data.reading).toMatchObject({ value: 7, state: "finite", unit: null });
+    expect((await urx(["channel", "ssmcs", "preset", "set", "--channel", "1", "--value", "12"], at.listPort)).stdout).toBe("channel 1: 12 accepted\n");
+    expect((await urx(["channel", "ssmcs", "preset", "get", "--channel", "1"], at.listPort)).stdout).toMatch(/^channel 1: 12 \(observed/);
+    // A preset number is a selector: a fraction is refused, not rounded, and nothing is sent.
+    const before = at.requests.length;
+    const fraction = await urx(["channel", "ssmcs", "preset", "set", "--channel", "1", "--value", "7.5", "--json"], at.listPort);
+    expect(JSON.parse(fraction.stdout).error.code).toBe("invalid_input");
+    expect(at.requests.slice(before + CONNECT.length)).toEqual([]);
+  });
+
+  it("write and read a DUCKER key source on a stereo channel by its token, none included (F04-U-A)", async () => {
+    const at = await unit({ parameters: { "259:0:0": 4294967295 } });
+    expect((await urx(["channel", "ducker", "key-source", "get", "--channel", "5"], at.listPort)).stdout).toMatch(/^channel 5: none \(observed/);
+    expect((await urx(["channel", "ducker", "key-source", "set", "--channel", "5", "--value", "mix-1"], at.listPort)).stdout).toBe("channel 5: mix-1 accepted\n");
+    expect((await urx(["channel", "ducker", "key-source", "get", "--channel", "5"], at.listPort)).stdout).toMatch(/^channel 5: mix-1 \(observed/);
+    // A token no model has is invalid; one another model has is unsupported here. Neither is sent.
+    const before = at.requests.length;
+    const unknown = await urx(["channel", "ducker", "key-source", "set", "--channel", "5", "--value", "channel-6", "--json"], at.listPort);
+    expect(JSON.parse(unknown.stdout).error.code).toBe("invalid_input");
+    expect(at.requests.slice(before).filter((line) => line.includes("/vd/parameters/"))).toEqual([]);
+  });
+
+  it("refuse a channel, band or value the setting lacks as unsupported, sending no parameter request", async () => {
+    const at = await unit();
+    for (const args of [
+      // Mono only, on a stereo channel; stereo only, on a mono one.
+      ["channel", "comp", "on", "get", "--channel", "5"],
+      ["channel", "ducker", "on", "get", "--channel", "1"],
+      // The EQ's middle bands have no type, the SSMCS EQ's low band no Q.
+      ["channel", "eq", "band", "type", "get", "--channel", "1", "--band", "low-mid"],
+      ["channel", "eq", "band", "type", "set", "--channel", "1", "--band", "high-mid", "--value", "peaking"],
+      ["channel", "ssmcs", "eq", "band", "q", "get", "--channel", "1", "--band", "low"],
+      // A filter type another band has.
+      ["channel", "eq", "band", "type", "set", "--channel", "1", "--band", "low", "--value", "lpf"],
+    ]) {
+      const before = at.requests.length;
+      const result = await urx([...args, "--json"], at.listPort);
+      expect(JSON.parse(result.stdout).error.code, args.join(" ")).toBe("unsupported_operation");
+      expect(at.requests.slice(before + CONNECT.length), args.join(" ")).toEqual([]);
+    }
+    // A write at a band without the setting still shows the value it was asked to take.
+    const middle = await urx(["channel", "eq", "band", "type", "set", "--channel", "1", "--band", "high-mid", "--value", "shelving", "--json"], at.listPort);
+    expect(JSON.parse(middle.stdout).data).toMatchObject({ requested: "shelving", planned: null, outcome: "not_sent" });
+  });
+
+  it("refuse a band the setting does not name, or a value out of its range, before any parameter request", async () => {
+    const at = await unit();
+    const band = await urx(["channel", "eq", "band", "gain", "get", "--channel", "1", "--band", "mid", "--json"], at.listPort);
+    expect(JSON.parse(band.stdout).error).toEqual({ code: "invalid_input", message: "--band takes low, low-mid, high-mid or high." });
+    expect(at.requests).toEqual([]);
+    for (const args of [
+      ["channel", "comp", "ratio", "set", "--channel", "1", "--value", "600"],
+      ["channel", "hpf", "frequency", "set", "--channel", "1", "--value", "121"],
+      ["channel", "gate", "range", "set", "--channel", "1", "--value", "-73"],
+    ]) {
+      const before = at.requests.length;
+      const result = await urx([...args, "--json"], at.listPort);
+      expect(JSON.parse(result.stdout).error.code, args.join(" ")).toBe("invalid_input");
+      expect(at.requests.slice(before + CONNECT.length), args.join(" ")).toEqual([]);
+    }
+  });
+
+  it("keep the value a refused target was asked to take, for a write and its dry run, sending nothing", async () => {
+    const at = await unit();
+    for (const [args, requested] of [
+      [["channel", "fader", "set", "--channel", "bad", "--value=-6"], { value: -6, state: "finite", unit: "dB" }],
+      [["channel", "polarity", "set", "--channel", "5", "--side", "up", "--value", "normal"], "normal"],
+      [["channel", "comp", "ratio", "set", "--channel", "bad", "--value", "inf"], { value: null, state: "positive_infinity", unit: "ratio" }],
+      // A band the setting lacks still reads the value of a setting that has one rule for every band.
+      [["channel", "eq", "band", "gain", "set", "--channel", "1", "--band", "mid", "--value", "3"], { value: 3, state: "finite", unit: "dB" }],
+      [["channel", "eq", "band", "type", "set", "--channel", "bad", "--band", "low", "--value", "hpf"], "hpf"],
+      // A band the setting lacks, with a value every band rule that reads it shows alike.
+      [["channel", "eq", "band", "type", "set", "--channel", "1", "--band", "mid", "--value", "peaking"], "peaking"],
+      [["channel", "ssmcs", "eq", "band", "frequency", "set", "--channel", "1", "--band", "high-mid", "--value", "1000"], { value: 1000, state: "finite", unit: "Hz" }],
+      // ...and one no band rule reads.
+      [["channel", "eq", "band", "type", "set", "--channel", "1", "--band", "mid", "--value", "typo"], null],
+    ] as const) {
+      for (const extra of [[], ["--dry-run"]]) {
+        const result = await urx([...args, ...extra, "--json"], at.listPort);
+        expect(result.exit, args.join(" ")).toBe(2);
+        expect(JSON.parse(result.stdout).data, `${args.join(" ")} ${extra.join(" ")}`).toMatchObject({ requested, planned: null, outcome: "not_sent" });
+        expect(JSON.parse(result.stdout).error.code).toBe("invalid_input");
+      }
+    }
+    expect(at.requests).toEqual([]);
+  });
+
+  it("refuse a key source no model has before looking for a device, whether one is online or not (F04-U-A)", async () => {
+    const at = await unit();
+    for (const text of ["mix-3", "", "MIX-1", "channel-6"]) {
+      const result = await urx(["channel", "ducker", "key-source", "set", "--channel", "5", "--value", text, "--json"], at.listPort);
+      expect(JSON.parse(result.stdout).error.code, text).toBe("invalid_input");
+    }
+    expect(at.requests).toEqual([]);
+  });
+
+  it("refuse a key source the model lacks as unsupported, while another model has it (F04-U-A)", async () => {
+    const at = await unit({ model: "URX22" });
+    const result = await urx(["channel", "ducker", "key-source", "set", "--channel", "3", "--value", "channel-4", "--json"], at.listPort);
+    expect(JSON.parse(result.stdout).error.code).toBe("unsupported_operation");
+    expect(at.requests.filter((line) => line.includes("/vd/parameters/"))).toEqual([]);
+  });
+});

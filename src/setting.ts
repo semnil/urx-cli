@@ -29,7 +29,7 @@ import type { AddonCheck } from "./native/addon.js";
 import { AddonTransport } from "./native/transport.js";
 import type { OutputStream } from "./output.js";
 import { baseExitCode, EXIT, type CauseCode, type ResultError } from "./result.js";
-import { isSupported, parseValue, sameValue, valueJson, valueRuleOf, valueText } from "./values.js";
+import { bandsOf, isSupported, parseValue, sameValue, valueJson, valueRuleOf, valueText } from "./values.js";
 
 export interface SettingIo {
   readonly stdout: OutputStream;
@@ -46,15 +46,25 @@ export interface SettingRequest {
   readonly arguments: ReadonlyMap<string, string | true>;
 }
 
-type Target = { readonly channel: number; readonly side?: "left" | "right" };
+type Target = { readonly channel: number; readonly side?: "left" | "right"; readonly band?: string };
 
 /** A channel number: ASCII digits, leading zeros allowed (C6, C12); the model's list decides the rest. */
 const CHANNEL = /^[0-9]+$/;
+
+/** `a, b or c`. */
+const alternatives = (words: readonly string[]): string => (words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} or ${words[words.length - 1]}`);
 
 /** The target the arguments name, or the refusal of the argument that names none. */
 function targetOf(request: SettingRequest): Target | ResultError {
   const channel = request.arguments.get("channel");
   if (typeof channel !== "string" || !CHANNEL.test(channel)) return { code: "invalid_input", message: "--channel takes a channel number." };
+  // A band setting names exactly one of its bands (C12); the command accepts --band only then.
+  const bands = bandsOf(request.binding.setting);
+  if (bands !== undefined) {
+    const band = request.arguments.get("band");
+    if (typeof band !== "string" || !bands.includes(band)) return { code: "invalid_input", message: `--band takes ${alternatives(bands)}.` };
+    return { channel: Number(channel), band };
+  }
   const side = request.arguments.get("side");
   if (side === undefined) return { channel: Number(channel) };
   if (side !== "left" && side !== "right") return { code: "invalid_input", message: "--side takes left or right." };
@@ -71,16 +81,25 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
   const { binding, verb } = request;
   const command = [...binding.path, verb].join(" ");
   const run = new CommandRun(io.diagnostics, io.interruption);
-  const rule = valueRuleOf(binding.setting);
   const dryRun = request.arguments.has("dry-run");
 
   // The arguments are read before anything else: a refusal sends nothing.
   const parsedTarget = targetOf(request);
   const target = isError(parsedTarget) ? null : parsedTarget;
   if (isError(parsedTarget)) run.stop(parsedTarget);
+  // The rule of the band the arguments name, for a band setting: a band without the setting has
+  // none. It comes from --band itself, so the value is read whether or not the target is: a refused
+  // target still shows the value it was asked to take.
+  const named = request.arguments.get("band");
+  const band = typeof named === "string" && (bandsOf(binding.setting) ?? []).includes(named) ? named : undefined;
+  const rule = valueRuleOf(binding.setting, band);
   let requested: unknown = undefined;
-  if (verb === "set" && isSupported(rule)) {
-    requested = parseValue(rule, request.arguments.get("value") as string);
+  if (verb === "set") {
+    const text = request.arguments.get("value") as string;
+    requested = isSupported(rule) ? parseValue(rule, text) : undefined;
+    // A value another band takes, or any value at a band without the setting, goes to urx-device as
+    // read there, so it tells a setting or value this band lacks (unsupported) from one no band takes.
+    if (requested === undefined && band !== undefined) requested = otherBandValue(binding, band, text);
     if (requested === undefined && run.first() === null) run.stop({ code: "invalid_input", message: `--value is not one of the values \`${command}\` takes.` });
   }
 
@@ -160,8 +179,14 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
   }
 
   const deviceJson = device === null ? null : { id: device.id, model: device.model };
-  const where = target === null ? command : `${binding.path[0]} ${target.channel}${target.side === undefined ? "" : ` ${target.side}`}`;
+  const where =
+    target === null
+      ? command
+      : `${binding.path[0]} ${target.channel}${target.side === undefined ? "" : ` ${target.side}`}${target.band === undefined ? "" : ` band ${target.band}`}`;
   const present = (value: unknown) => (value === undefined || value === null || !isSupported(rule) ? null : valueJson(rule, value));
+  // A requested value shown even where the named band gives no rule: as every band rule that reads it shows it.
+  const shownRequested = (value: unknown) =>
+    isSupported(rule) || verb !== "set" ? present(value) : (bandRequestedJson(binding, request.arguments.get("value") as string) ?? null);
   return run.finish(
     io.stdout,
     json,
@@ -178,7 +203,7 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
       const outcome = dryRun ? "not_sent" : (written?.outcome ?? "not_sent");
       const data = {
         ...base,
-        requested: present(written?.requested ?? requested),
+        requested: shownRequested(written?.requested ?? requested),
         planned: present(written?.planned),
         outcome,
         // A single setting's dry run has no earlier unsent write, so each condition has no step (O13).
@@ -201,6 +226,41 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
     // A write sent without a confirmed answer is uncertain acceptance (E1).
     (error: ResultError) => ((progress as WriteProgress<unknown> | null)?.outcome === "uncertain" ? EXIT.uncertain : baseExitCode(error.code)),
   );
+}
+
+/**
+ * `text` as another band of a band setting reads it, where one does; the
+ * text itself where the target's band has no rule. Undefined when no band
+ * reads it.
+ */
+function otherBandValue(binding: SettingBinding, band: string, text: string): unknown {
+  if (valueRuleOf(binding.setting, band) === undefined) return text;
+  for (const other of bandsOf(binding.setting) ?? []) {
+    const rule = valueRuleOf(binding.setting, other);
+    const value = other === band || !isSupported(rule) ? undefined : parseValue(rule, text);
+    if (value !== undefined) return value;
+  }
+  return undefined;
+}
+
+/**
+ * The JSON of `text` as the setting's band rules read it, where every one that
+ * reads it shows it the same: a band setting's requested value when the band
+ * the arguments name, or the band itself, gives no rule. For the result only;
+ * no target is checked and nothing is planned with it. Undefined when no
+ * band reads it, or two show it apart.
+ */
+function bandRequestedJson(binding: SettingBinding, text: string): unknown {
+  const shown = new Map<string, unknown>();
+  for (const band of bandsOf(binding.setting) ?? []) {
+    const rule = valueRuleOf(binding.setting, band);
+    const value = isSupported(rule) ? parseValue(rule, text) : undefined;
+    if (isSupported(rule) && value !== undefined) {
+      const json = valueJson(rule, value);
+      shown.set(JSON.stringify(json), json);
+    }
+  }
+  return shown.size === 1 ? [...shown.values()][0] : undefined;
 }
 
 /** A reading's value fields: O6 numbers keep their fields, other values become `value`. */

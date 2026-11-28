@@ -2,6 +2,7 @@
 // named arguments it accepts. The parser and help read this table and nothing
 // else, so a command or argument exists in both or in neither.
 
+import { bandsOf } from "../values.js";
 import { channelHelp, SETTING_BINDINGS, type SettingBinding } from "./settings.js";
 
 /** Where a command line comes from: the OS shell, the console prompt or a command file. */
@@ -78,9 +79,13 @@ const command = (spec: CommandSpec): CommandSpec =>
 
 /** The `get` and `set` commands of one bound setting (K35). */
 function settingCommands(setting: SettingBinding): CommandSpec[] {
-  const target: ArgumentSpec[] = [{ name: "channel", kind: "value", placeholder: "<n>", description: channelHelp(), required: true }];
+  const target: ArgumentSpec[] = [{ name: "channel", kind: "value", placeholder: "<n>", description: channelHelp(setting.setting), required: true }];
   if (setting.target === "channel-side") {
     target.push({ name: "side", kind: "value", placeholder: "left|right", description: "The side of a stereo channel: required for a stereo channel, refused for a mono one" });
+  }
+  if (setting.target === "channel-band") {
+    const bands = bandsOf(setting.setting) ?? [];
+    target.push({ name: "band", kind: "value", placeholder: bands.join("|"), description: `The band: ${bands.slice(0, -1).join(", ")} or ${bands[bands.length - 1]}`, required: true });
   }
   const modes: Mode[] = ["one-shot", "console", "command-file"];
   return [

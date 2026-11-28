@@ -158,10 +158,11 @@ describe("modes", () => {
       exit: ["exit"],
       run: ["run", "f"],
     };
-    // Each setting command, with its required target and value.
-    for (const { path } of SETTING_BINDINGS) {
-      sample[[...path, "get"].join(" ")] = [...path, "get", "--channel", "1"];
-      sample[[...path, "set"].join(" ")] = [...path, "set", "--channel", "1", "--value", "1"];
+    // Each setting command, with its required target (a band setting's band too) and value.
+    for (const { path, target } of SETTING_BINDINGS) {
+      const named = target === "channel-band" ? ["--channel", "1", "--band", "low"] : ["--channel", "1"];
+      sample[[...path, "get"].join(" ")] = [...path, "get", ...named];
+      sample[[...path, "set"].join(" ")] = [...path, "set", ...named, "--value", "1"];
     }
     expect(Object.keys(sample).sort()).toEqual(COMMANDS.map((command) => command.path.join(" ")).sort());
     for (const command of COMMANDS) {
