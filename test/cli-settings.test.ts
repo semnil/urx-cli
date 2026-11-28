@@ -1,4 +1,4 @@
-// One-shot `get` and `set` of the basic channel controls through the built
+// One-shot `get` and `set` of the bound settings through the built
 // CLI, the addon and the production Rust transport, against a controlled
 // local peer (K30). Each case compares the requests the command sent. Needs
 // `pnpm build` and `pnpm build:native`.
