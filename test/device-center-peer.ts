@@ -48,6 +48,8 @@ export interface PeerUnit {
    * `readResponses` for that path.
    */
   readonly readSequences?: Readonly<Record<string, readonly (number | string | { readonly code: number })[]>>;
+  /** Parameter write paths, such as `/vd/parameters/771:0:6`, whose replies are held until `Peer.answerHeld`. */
+  readonly holdWrites?: readonly string[];
 }
 
 export interface PeerOptions {
@@ -74,7 +76,7 @@ export interface Peer {
    * with `current_value` when `value` is given.
    */
   notify(id: string, uri: string, value?: number | string): void;
-  /** Sends the registration, unregistration and parameter read replies held so far, in order. */
+  /** Sends the registration, unregistration, parameter read and write replies held so far, in order. */
   answerHeld(): void;
   close(): Promise<void>;
 }
@@ -207,8 +209,12 @@ function unitServer(unit: PeerUnit, requests: string[], held: (() => void)[], ..
         else answer();
       } else if (vdp.method === "post") {
         const code = unit.writeResponses?.[path] ?? unit.writeResponse ?? 200;
-        if (code === 200) parameters.set(key, vdp.data?.current_value as number | string);
-        socket.write(line({ vdp: { method: "post", uri: vdp.uri, data: { response_code: code } } }));
+        const answer = () => {
+          if (code === 200) parameters.set(key, vdp.data?.current_value as number | string);
+          socket.write(line({ vdp: { method: "post", uri: vdp.uri, data: { response_code: code } } }));
+        };
+        if (unit.holdWrites?.includes(path) === true) held.push(answer);
+        else answer();
       }
       return;
     }
