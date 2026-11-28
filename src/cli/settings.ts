@@ -27,8 +27,10 @@ export type TargetSyntax =
   | "bus"
   | "bus-side"
   | "bus-band"
+  | "bus-side-band"
   | "fx-parameter"
   | "output"
+  | "output-side"
   | "device";
 
 export interface SettingBinding {
@@ -205,6 +207,7 @@ export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
   ruled(["bus", "geq", "on"], "bus.geq.on", "bus-side", "One side's GEQ of a bus on or off", GEQ_WRITE),
   ruled(["bus", "geq", "link"], "bus.geq.link", "bus", "How the two sides of a bus's GEQ are linked; linking can copy one side's settings to the other on the device", GEQ_WRITE),
   ruled(["bus", "geq", "limit"], "bus.geq.limit", "bus-side", "The gain range (Limit) of one side's GEQ of a bus", GEQ_WRITE),
+  ruled(["bus", "geq", "gain"], "bus.geq.gain", "bus-side-band", "The gain of one band of one side's GEQ of a bus; a write is checked against that side's Limit"),
   // Output PEQ (F07-P-A): no EQ type, 1-knob or band state is read first.
   ruled(["bus", "peq", "band", "on"], "bus.peq.band.on", "bus-band", "One band of a bus's output PEQ on or off"),
   ruled(["bus", "peq", "band", "type"], "bus.peq.band.type", "bus-band", "The filter type of the low or high band of a bus's output PEQ; the low-mid and high-mid bands are fixed peaking"),
@@ -222,6 +225,9 @@ export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
   ruled(["bus", "mono"], "bus.mono", "bus", "A MONITOR bus's mono on or off"),
   ruled(["bus", "cue-interrupt"], "bus.cue-interrupt", "bus", "Whether CUE interrupts a MONITOR bus, on or off"),
   ruled(["output", "level"], "output.level", "output", "The level of a PHONES output"),
+  // Routing sources (F07-R-A, F08-M-A): one side at a time; a write takes fewer sources than a read shows.
+  ruled(["output", "source"], "output.source", "output-side", "The source that feeds one side of a physical or USB output"),
+  ruled(["bus", "source"], "bus.source", "bus-side", "The source that feeds one side of the STREAMING or a MONITOR bus"),
   ruled(["channel", "cue"], "channel.cue", "channel", "The channel's CUE on or off"),
   ruled(["bus", "cue"], "bus.cue", "bus", "A bus's CUE on or off"),
   ruled(["cue", "mode"], "cue.mode", "device", "The device's CUE mode"),
@@ -316,6 +322,18 @@ export function pairHelp(setting: SettingId): string {
   return `The first channel of a mono pair: ${byModel((model) => (primaries[model] ?? []).map((first) => `${first} (CH ${first}/${first + 1})`))}. The pair's second channel, and a stereo channel, do not have this setting`;
 }
 
+/**
+ * The help text of `--band` (C12, F07): the bands, and where a bus writes
+ * only some of them (a GEQ gain, F07-G), the bands each such bus writes.
+ */
+export function bandHelp(setting: SettingId, bands: readonly string[], verb: SettingVerb): string {
+  const address = (settingDefinitions[setting].rule as { readonly address?: Readonly<Record<string, { readonly writableBands?: readonly string[] } | undefined>> }).address ?? {};
+  const partial = verb === "get" ? [] : Object.entries(address).flatMap(([bus, entry]) =>
+    entry?.writableBands !== undefined && entry.writableBands.length < bands.length ? [`on ${bus}, a write is defined at ${all(entry.writableBands)} only`] : [],
+  );
+  return `The band: ${bands.slice(0, -1).join(", ")} or ${bands[bands.length - 1]}${partial.length === 0 ? "" : `; ${partial.join("; ")}, another band being refused as unsupported`}`;
+}
+
 /** A send route of the shared rule (F05-S): its source kind, destination kind and write gate. */
 interface SendRoute {
   readonly from: "mono" | "stereo" | "fx";
@@ -396,7 +414,9 @@ export function busHelp(setting: SettingId, verb: SettingVerb): string {
   if (verb === "get") return has;
   // A band setting's bus holds a gate for each band: the bus is written on a model where one of its bands is.
   const gates = (entry: unknown): readonly (boolean | readonly Model[] | undefined)[] => {
-    const own = entry as { readonly write?: boolean | readonly Model[] } | undefined;
+    const own = entry as { readonly write?: boolean | readonly Model[]; readonly writableBands?: readonly string[] } | undefined;
+    // A GEQ gain's bus names the bands it writes, on every model.
+    if (own?.writableBands !== undefined) return [own.writableBands.length > 0];
     if (own === undefined || Object.hasOwn(own, "write")) return [own?.write];
     return Object.values(own as Readonly<Record<string, { readonly write?: boolean | readonly Model[] }>>).map((band) => band?.write);
   };
@@ -405,7 +425,7 @@ export function busHelp(setting: SettingId, verb: SettingVerb): string {
     return models.length === 0 ? [] : [[bus, models] as const];
   });
   const writes = entries.length === 0 ? "A write is defined for no bus" : `A write is defined for ${tokensByModels(entries)}`;
-  const banded = Object.values(address).some((entry) => entry !== undefined && !Object.hasOwn(entry, "write"));
+  const banded = Object.values(address).some((entry) => entry !== undefined && (!Object.hasOwn(entry, "write") || Object.hasOwn(entry, "writableBands")));
   return `${has}. ${writes}${banded ? " (at one band or more)" : ""}; a write to another bus, or on another model, is refused as unsupported`;
 }
 
@@ -414,14 +434,19 @@ export function busHelp(setting: SettingId, verb: SettingVerb): string {
  * setting has, and for `set` the outputs and models a write is defined for.
  */
 export function outputHelp(setting: SettingId, verb: SettingVerb): string {
-  const address = (settingDefinitions[setting].rule as unknown as { readonly address: Readonly<Record<string, { readonly write?: boolean | readonly Model[] }>> }).address;
+  const address = (settingDefinitions[setting].rule as unknown as {
+    readonly address: Readonly<Record<string, { readonly write?: boolean | readonly Model[]; readonly models?: readonly Model[] }>>;
+  }).address;
   const outputs = Object.keys(address);
-  const has = `The output, one this setting has: ${alternativesOf(outputs)}; another output is refused as unsupported`;
+  // An output an address names models for exists on those models only.
+  const present = (output: string): readonly Model[] => address[output]?.models ?? MODELS;
+  const has = `The output, one this setting has: ${tokensByModels(outputs.map((output) => [output, present(output)] as const))}; another output is refused as unsupported`;
   if (verb === "get") return has;
   const entries = outputs.flatMap((output) => {
-    // An address without a write gate is written on every model.
+    // An address without a write gate is written on every model it is on.
     const write = address[output]?.write ?? true;
-    const models = write === true ? MODELS : Array.isArray(write) ? (write as readonly Model[]) : [];
+    const gated = write === true ? MODELS : Array.isArray(write) ? (write as readonly Model[]) : [];
+    const models = gated.filter((model) => present(output).includes(model));
     return models.length === 0 ? [] : [[output, models] as const];
   });
   const writes = entries.length === 0 ? "A write is defined for no output" : `A write is defined for ${tokensByModels(entries)}`;

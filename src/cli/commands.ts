@@ -4,6 +4,7 @@
 
 import { bandsOf } from "../values.js";
 import {
+  bandHelp,
   busHelp,
   channelHelp,
   fxBusHelp,
@@ -106,13 +107,18 @@ function targetArguments(setting: SettingBinding, verb: SettingVerb): ArgumentSp
   }
   if (setting.target === "bus") return [{ name: "bus", kind: "value", placeholder: "<bus>", description: busHelp(setting.setting, verb), required: true }];
   if (setting.target === "device") return [];
-  if (setting.target === "output") return [{ name: "output", kind: "value", placeholder: "<output>", description: outputHelp(setting.setting, verb), required: true }];
-  if (setting.target === "bus-side" || setting.target === "bus-band") {
+  if (setting.target === "output" || setting.target === "output-side") {
+    const target: ArgumentSpec[] = [{ name: "output", kind: "value", placeholder: "<output>", description: outputHelp(setting.setting, verb), required: true }];
+    if (setting.target === "output-side") target.push({ name: "side", kind: "value", placeholder: "left|right", description: "The side of the output", required: true });
+    return target;
+  }
+  if (setting.target === "bus-side" || setting.target === "bus-band" || setting.target === "bus-side-band") {
     const target: ArgumentSpec[] = [{ name: "bus", kind: "value", placeholder: "<bus>", description: busHelp(setting.setting, verb), required: true }];
-    if (setting.target === "bus-side") target.push({ name: "side", kind: "value", placeholder: "left|right", description: "The side of the bus", required: true });
-    else {
+    if (setting.target !== "bus-band") target.push({ name: "side", kind: "value", placeholder: "left|right", description: "The side of the bus", required: true });
+    if (setting.target !== "bus-side") {
       const bands = bandsOf(setting.setting) ?? [];
-      target.push({ name: "band", kind: "value", placeholder: bands.join("|"), description: `The band: ${bands.slice(0, -1).join(", ")} or ${bands[bands.length - 1]}`, required: true });
+      const placeholder = bands.join("|").length <= 32 ? bands.join("|") : "<band>";
+      target.push({ name: "band", kind: "value", placeholder, description: bandHelp(setting.setting, bands, verb), required: true });
     }
     return target;
   }

@@ -45,7 +45,50 @@ type DefinedRule =
   | { readonly kind: "by-band"; readonly rules: { readonly [band: string]: ValueRule | undefined } }
   | { readonly kind: "by-kind"; readonly rules: { readonly [kind: string]: ValueRule | undefined } };
 
-const definedRuleOf = (setting: SettingId): DefinedRule | undefined => (settingDefinitions[setting].rule as { readonly value?: DefinedRule }).value;
+const definedRuleOf = (setting: SettingId): DefinedRule | undefined => {
+  const rule = settingDefinitions[setting].rule as { readonly value?: DefinedRule };
+  return rule.value ?? geqGainRuleOf(setting);
+};
+
+/** A GEQ band gain's rule (F07-G): its range depends on the side's Limit, and urx-device reads both first. */
+interface GeqGainRule {
+  readonly unit: "dB";
+  readonly scale: number;
+  readonly step: number;
+  readonly limits: readonly { readonly token: string; readonly min: number; readonly max: number }[];
+  readonly eqType: { readonly required: string };
+}
+
+const geqRuleOf = (setting: SettingId): GeqGainRule | undefined => {
+  const rule = settingDefinitions[setting].rule as Partial<GeqGainRule> & { readonly target?: string };
+  return rule.target === "bus-side-band" && rule.limits !== undefined && rule.eqType !== undefined ? (rule as GeqGainRule) : undefined;
+};
+
+/**
+ * The value rule the CLI reads and shows a GEQ band gain with: dB from the
+ * lowest to the highest any Limit takes, on its write step. urx-device checks
+ * a value against the side's Limit, which it reads first; this rule is never
+ * sent to it.
+ */
+function geqGainRuleOf(setting: SettingId): ValueRule | undefined {
+  const geq = geqRuleOf(setting);
+  if (geq === undefined) return undefined;
+  const min = Math.min(...geq.limits.map((limit) => limit.min));
+  const max = Math.max(...geq.limits.map((limit) => limit.max));
+  return { kind: "grid", unit: geq.unit, min, max, scale: geq.scale, step: geq.step } as ValueRule;
+}
+
+/**
+ * The value rule of a setting at the bus or output its target names, where
+ * that address has a rule of its own (F06-F, F07-R, F08-M); otherwise the
+ * setting's own.
+ */
+export function addressRuleOf(setting: SettingId, key: string | undefined): ValueRule | undefined {
+  const address = (settingDefinitions[setting].rule as { readonly address?: Readonly<Record<string, { readonly value?: ValueRule } | undefined>> }).address ?? {};
+  const own = key !== undefined && Object.hasOwn(address, key) ? address[key]?.value : undefined;
+  const shared = definedRuleOf(setting);
+  return own ?? (shared?.kind === "by-band" || shared?.kind === "by-kind" ? undefined : shared);
+}
 
 /** The bands a band setting's target names (C12), or undefined for a setting with no band. */
 export function bandsOf(setting: SettingId): readonly string[] | undefined {
@@ -253,6 +296,7 @@ export function ruleHelp(rule: Supported): { readonly value: string; readonly pl
       };
     }
     case "port-choice": {
+      if (rule.writes !== undefined) return { value: routingHelp(rule), placeholder: "<source>" };
       const named = rule.known.filter((token) => !/^channel-[0-9]+$/.test(token));
       const byModel = MODELS.map((model) => {
         const channels = (rule.byModel[model] ?? []).map((each) => each.token).filter((token) => token.startsWith("channel-")).map((token) => token.slice("channel-".length));
@@ -334,16 +378,33 @@ function limitsHelp(rule: Selector): string {
 export function settingValueHelp(setting: SettingId): { readonly value: string; readonly placeholder: string } {
   if (fxRuleOfSetting(setting) !== undefined) return fxValueHelp(setting);
   const rule = definedRuleOf(setting);
-  // A bus setting whose buses have rules of their own (F06-F): each bus's, with one placeholder for them all.
-  const buses = (settingDefinitions[setting].rule as { readonly address?: Readonly<Record<string, { readonly value?: ValueRule }>> }).address ?? {};
+  const geq = geqRuleOf(setting);
+  if (geq !== undefined) {
+    const limits = geq.limits.map((limit) => `${withUnit(decimalText(limit.min), geq.unit)} to ${withUnit(decimalText(limit.max), geq.unit)} under ${limit.token}`);
+    return {
+      value: `A gain in steps of ${withUnit(decimalText(geq.step), geq.unit)} within the side's Limit: ${all(limits)}. A write, and its dry run, first reads the bus's EQ type, refused (precondition_failed) unless it is ${geq.eqType.required}, then the side's Limit, a value outside it being invalid; \`bus geq limit get\` reads the Limit`,
+      placeholder: "<dB>",
+    };
+  }
+  // A setting whose buses or outputs have rules of their own (F06-F, F07-R, F08-M): each one's, keys whose help
+  // reads alike together, with one placeholder for them all.
+  const keys = (settingDefinitions[setting].rule as { readonly address?: Readonly<Record<string, { readonly value?: ValueRule }>> }).address ?? {};
   const single = rule?.kind === "by-band" || rule?.kind === "by-kind" ? undefined : rule;
-  if (isSupported(single) && Object.values(buses).some((entry) => entry?.value !== undefined)) {
-    const each = Object.entries(buses).map(([bus, entry]) => {
+  if (Object.values(keys).some((entry) => entry?.value !== undefined)) {
+    const groups: { readonly text: string; readonly keys: string[]; readonly placeholder: string }[] = [];
+    for (const [key, entry] of Object.entries(keys)) {
       const own = entry.value ?? single;
-      if (!isSupported(own)) throw new Error(`the value of ${setting} on ${bus} is not one this CLI reads`);
-      return `on ${bus}, ${lowerFirst(ruleHelp(own).value)}`;
-    });
-    return { value: upperFirst(each.join("; ")), placeholder: ruleHelp(single).placeholder };
+      if (!isSupported(own)) throw new Error(`the value of ${setting} at ${key} is not one this CLI reads`);
+      const help = ruleHelp(own);
+      const group = groups.find((each) => each.text === help.value);
+      if (group === undefined) groups.push({ text: help.value, keys: [key], placeholder: help.placeholder });
+      else group.keys.push(key);
+    }
+    const placeholders = [...new Set(groups.map((group) => group.placeholder))];
+    return {
+      value: upperFirst(groups.map(({ text, keys }) => `on ${all(keys)}, ${lowerFirst(text)}`).join("; ")),
+      placeholder: isSupported(single) ? ruleHelp(single).placeholder : placeholders.length === 1 ? (placeholders[0] as string) : "<value>",
+    };
   }
   if (rule?.kind === "by-kind") {
     const kinds = Object.entries(rule.rules).filter((entry): entry is [string, Supported & ValueRule] => isSupported(entry[1]));
@@ -430,4 +491,25 @@ export function fxValueHelp(setting: SettingId): { readonly value: string; reado
     else group.effects.push(effect);
   }
   return { value: `The parameter's value. ${groups.map(({ text, effects }) => `For ${all(effects)}: ${text}`).join(". ")}`, placeholder: "<value>" };
+}
+
+/**
+ * A routing source's help (F07-R-A, F08-M-A): the tokens it reads on each
+ * model, and the ones a write takes; another known one is refused as
+ * unsupported.
+ */
+function routingHelp(rule: Extract<ValueRule, { kind: "port-choice" }>): string {
+  const tokens = [rule.none.value, ...rule.known.filter((token) => token !== rule.none.value)];
+  const modelsOf = (token: string): readonly Model[] =>
+    token === rule.none.value ? MODELS : MODELS.filter((model) => (rule.byModel[model] ?? []).some((each) => each.token === token));
+  const groups: { readonly models: readonly Model[]; readonly tokens: string[] }[] = [];
+  for (const token of tokens) {
+    const models = modelsOf(token);
+    if (models.length === 0) continue;
+    const group = groups.find((each) => each.models.length === models.length && each.models.every((model) => models.includes(model)));
+    if (group === undefined) groups.push({ models, tokens: [token] });
+    else group.tokens.push(token);
+  }
+  const reads = groups.map(({ models, tokens }) => `${all(tokens)} on ${models.length === MODELS.length ? "every model" : all(MODELS.filter((model) => models.includes(model)))}`).join("; ");
+  return `One of ${reads}. A write takes only ${all(rule.writes ?? [])}; another of these is refused as unsupported`;
 }
