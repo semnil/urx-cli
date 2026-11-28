@@ -227,7 +227,9 @@ export function sourceHelp(setting: SettingId, verb: SettingVerb): string {
 function channelKindsOf(setting: SettingId): { readonly mono: boolean; readonly stereo: boolean } {
   const rule = settingDefinitions[setting].rule as { readonly address?: Record<string, unknown>; readonly bands?: readonly string[] };
   const addresses = rule.bands === undefined ? [rule.address ?? {}] : rule.bands.map((band) => (rule.address?.[band] ?? {}) as Record<string, unknown>);
-  return { mono: addresses.some((each) => Object.hasOwn(each, "mono")), stereo: addresses.some((each) => Object.hasOwn(each, "stereo")) };
+  // A stereo channel's address is one for the channel, or one for each side.
+  const stereo = (each: Record<string, unknown>) => Object.hasOwn(each, "stereo") || Object.hasOwn(each, "left") || Object.hasOwn(each, "right");
+  return { mono: addresses.some((each) => Object.hasOwn(each, "mono")), stereo: addresses.some(stereo) };
 }
 
 /**
