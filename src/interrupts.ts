@@ -42,16 +42,20 @@ export class CommandInterruption {
   #interrupted = false;
   #abandoned = false;
   readonly #handlers: (() => void)[] = [];
-  #abandon: () => void = () => {};
-  /** Settles at the second interruption: the command stops waiting for the device. */
-  readonly #stopWaiting = new Promise<typeof ABANDONED>((resolve) => (this.#abandon = () => resolve(ABANDONED)));
+  /**
+   * The waits under way, each ended by the second interruption. A wait leaves
+   * once its work settles, so what is kept grows with the waits at one time,
+   * not with every wait a long command such as a watch has made.
+   */
+  readonly #waits = new Set<() => void>();
   readonly #unsubscribe: () => void;
 
   constructor(interrupts: Interrupts) {
     this.#unsubscribe = interrupts.subscribe((count) => {
       if (count > 1) {
         this.#abandoned = true;
-        this.#abandon();
+        for (const abandon of [...this.#waits]) abandon();
+        this.#waits.clear();
         return;
       }
       this.#interrupted = true;
@@ -76,7 +80,26 @@ export class CommandInterruption {
 
   /** `work`, or ABANDONED once a second interruption stops the wait for it. */
   race<T>(work: Promise<T>): Promise<T | typeof ABANDONED> {
-    return this.#abandoned ? Promise.resolve(ABANDONED) : Promise.race([work, this.#stopWaiting]);
+    if (this.#abandoned) return Promise.resolve(ABANDONED);
+    return new Promise((resolve, reject) => {
+      const abandon = () => resolve(ABANDONED);
+      this.#waits.add(abandon);
+      work.then(
+        (value) => {
+          this.#waits.delete(abandon);
+          resolve(value);
+        },
+        (error: unknown) => {
+          this.#waits.delete(abandon);
+          reject(error);
+        },
+      );
+    });
+  }
+
+  /** The waits a second interruption would end now. */
+  get waits(): number {
+    return this.#waits.size;
   }
 
   /** Stops listening; the command's result has been written. */

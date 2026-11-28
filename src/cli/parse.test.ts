@@ -159,7 +159,7 @@ describe("modes", () => {
       run: ["run", "f"],
     };
     // Each setting command, with its required target (a band setting's band too) and value; a
-    // read-only setting has no set.
+    // read-only setting has no set, and every setting has a watch.
     const targets: Record<string, string[]> = {
       input: ["--input", "1"],
       source: ["--source", "aux"],
@@ -182,6 +182,7 @@ describe("modes", () => {
     for (const { path, setting, target } of SETTING_BINDINGS) {
       const named = targets[target] as string[];
       sample[[...path, "get"].join(" ")] = [...path, "get", ...named];
+      sample[[...path, "watch"].join(" ")] = [...path, "watch", ...named];
       const values = target === "knob" ? ["--function", "No Assign", "--parameter1=", "--parameter2="] : ["--value", "1"];
       if (isWritable(setting)) sample[[...path, "set"].join(" ")] = [...path, "set", ...named, ...values];
     }
@@ -192,6 +193,17 @@ describe("modes", () => {
         expect(kind(parse(tokens, mode)), `${tokens.join(" ")} in ${mode}`).toBe(command.modes.includes(mode) ? "command" : "error");
       }
     }
+  });
+
+  it("refuse a watch in a command file, and take one from the shell and the console (M2)", () => {
+    for (const binding of SETTING_BINDINGS) {
+      const watch = COMMANDS.find((command) => command.path.join(" ") === [...binding.path, "watch"].join(" "));
+      expect(watch?.modes, binding.path.join(" ")).toEqual(["one-shot", "console"]);
+    }
+    expect(kind(parse(["channel", "fader", "watch", "--channel", "1"], "command-file"))).toBe("error");
+    expect(args(parse(["channel", "fader", "watch", "--channel", "1", "--json"], "console"))).toEqual({ channel: "1", json: true });
+    // A watch takes no value, as a read does.
+    expect(kind(shell("channel fader watch --channel 1 --value 0"))).toBe("error");
   });
 
   it("accept --verbose from the shell only (P5)", () => {

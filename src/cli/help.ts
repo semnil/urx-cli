@@ -4,11 +4,18 @@
 import { acceptsArgument, COMMANDS, type ArgumentSpec, type CommandSpec, type Mode } from "./commands.js";
 import { commandPrefix } from "./parse.js";
 
-const ONLY_IN: Record<Mode, string> = {
-  "one-shot": "shell only",
-  console: "console only",
-  "command-file": "command file only",
+const PLACE: Record<Mode, string> = {
+  "one-shot": "shell",
+  console: "console",
+  "command-file": "command file",
 };
+
+/** Where a command runs, for help in a mode it does not: `console only`, `shell and console only`. */
+function onlyIn(modes: readonly Mode[]): string {
+  const places = modes.map((mode) => PLACE[mode]);
+  const listed = places.length < 2 ? places.join("") : `${places.slice(0, -1).join(", ")} and ${places[places.length - 1]}`;
+  return `${listed} only`;
+}
 
 /** Help for the root (`path` empty), a group of commands, or one command. */
 export function renderHelp(path: readonly string[], mode: Mode): string {
@@ -20,7 +27,7 @@ function renderGroup(path: readonly string[], mode: Mode): string {
   const prefix = commandPrefix(mode);
   const members = COMMANDS.filter((command) => sameWords(command.path.slice(0, path.length), path));
   const rows = members.map((command) => {
-    const note = command.modes.includes(mode) ? "" : ` (${command.modes.map((m) => ONLY_IN[m]).join(", ")})`;
+    const note = command.modes.includes(mode) ? "" : ` (${onlyIn(command.modes)})`;
     return [command.path.join(" "), `${command.summary}${note}`] as const;
   });
   const lines = [`Usage: ${prefix}${[...path, "<command>"].join(" ")} [arguments]`, "", "Commands:", ...table(rows), ""];
@@ -38,7 +45,7 @@ function renderCommand(command: CommandSpec, mode: Mode): string {
     ...accepted.map((argument) => (argument.required === true ? written(argument) : `[${written(argument)}]`)),
   ].join(" ");
   const lines = [`Usage: ${usage}`, "", command.summary + "."];
-  if (!command.modes.includes(mode)) lines.push(`Available ${command.modes.map((m) => ONLY_IN[m]).join(", ")}.`);
+  if (!command.modes.includes(mode)) lines.push(`Available ${onlyIn(command.modes)}.`);
   const rows = [
     ...(command.positional === undefined ? [] : [[command.positional.name, command.positional.description] as const]),
     ...accepted.map((argument) => [written(argument), argument.description] as const),

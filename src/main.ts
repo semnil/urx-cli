@@ -24,6 +24,8 @@ export interface DeviceIo {
   readonly now: () => number;
   /** A local peer's list port, for tests; Device Center's own when absent. */
   readonly listPort?: number;
+  /** The wait between a watch's reads, for tests; 1 second when absent (M4). */
+  readonly watchIntervalMs?: number;
 }
 
 export interface Io {
@@ -79,7 +81,7 @@ export async function main(args: readonly string[], io: Io): Promise<number> {
           const json = parsed.arguments.has("json");
           const shared = { stdout: io.stdout, diagnostics, addon, interruption, listPort: device.listPort };
           if (setting === undefined) return await runDeviceList(shared, json);
-          return await runSetting(shared, { binding: setting.binding, verb: setting.verb, arguments: parsed.arguments }, json);
+          return await runSetting({ ...shared, watchIntervalMs: device.watchIntervalMs }, { binding: setting.binding, verb: setting.verb, arguments: parsed.arguments }, json);
         } finally {
           interruption.dispose();
         }

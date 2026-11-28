@@ -1,0 +1,289 @@
+// One-shot setting watches through the built CLI, the addon and the
+// production Rust transport, against a controlled local peer (K30): the
+// initial read and the changed values after it (M1, M4), the latest value
+// kept and the omissions counted while output is slow (M3, O7, O15), and the
+// ends of a watch: Ctrl+C, a failed read and a failed output. Needs
+// `pnpm build` and `pnpm build:native`.
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { startPeer, type Peer, type PeerUnit } from "./device-center-peer.js";
+
+const dist = new URL("../dist/", import.meta.url);
+
+let peer: Peer | undefined;
+afterEach(async () => {
+  await peer?.close();
+  peer = undefined;
+});
+
+/** Ctrl+C a test sends itself, counted like SIGINT. */
+function interrupts() {
+  const handlers = new Set<(count: number) => void>();
+  let count = 0;
+  return {
+    value: { subscribe: (handler: (count: number) => void) => (handlers.add(handler), () => handlers.delete(handler)) },
+    send: () => {
+      count += 1;
+      for (const handler of [...handlers]) handler(count);
+    },
+  };
+}
+
+/** Standard output whose writes a test holds or fails by their index, from 0. */
+function output() {
+  const chunks: string[] = [];
+  const held = new Map<number, () => void>();
+  let writes = 0;
+  const control = {
+    chunks,
+    hold: new Set<number>(),
+    fail: new Set<number>(),
+    /** The writes started so far. */
+    writes: () => writes,
+    release(index: number) {
+      held.get(index)?.();
+      held.delete(index);
+    },
+    stream: {
+      write: (chunk: string, done: (error?: Error | null) => void) => {
+        const index = writes;
+        writes += 1;
+        const finish = () => {
+          if (control.fail.has(index)) {
+            done(new Error("the reader went away"));
+            return;
+          }
+          chunks.push(chunk);
+          done(null);
+        };
+        if (control.hold.has(index)) held.set(index, finish);
+        else finish();
+        return true;
+      },
+    },
+  };
+  return control;
+}
+
+interface Options {
+  readonly interrupts?: ReturnType<typeof interrupts>;
+  readonly stdout?: ReturnType<typeof output>;
+  /** The wait between reads; 5 ms unless a test measures the real one. */
+  readonly intervalMs?: number | null;
+}
+
+/** Runs the built `main` with `args` against Device Center at `listPort`. */
+async function urx(args: string[], listPort: number, options: Options = {}) {
+  const { main } = (await import(new URL("main.js", dist).href)) as typeof import("../src/main.js");
+  const { BUILD_INFO } = (await import(new URL("build-info.js", dist).href)) as typeof import("../src/build-info.js");
+  const stdout = options.stdout ?? output();
+  const stderr: string[] = [];
+  const exit = await main(args, {
+    stdout: stdout.stream,
+    stderr: { write: (chunk: string, done: (error?: Error | null) => void) => (stderr.push(chunk), done(null), true) },
+    build: BUILD_INFO,
+    runtime: { version: process.versions.node, platform: process.platform, arch: process.arch },
+    device: {
+      interrupts: options.interrupts?.value ?? { subscribe: () => () => {} },
+      now: () => performance.now(),
+      listPort,
+      ...(options.intervalMs === null ? {} : { watchIntervalMs: options.intervalMs ?? 5 }),
+    },
+  });
+  return { exit, stdout: stdout.chunks.join(""), stderr: stderr.join("") };
+}
+
+const UNIT = { id: "<id-a>", model: "URX44", firmware: "1.5.0.1" };
+const FADER = "/vd/parameters/139:0:0";
+const records = (text: string) => text.split("\n").filter((line) => line !== "").map((line) => JSON.parse(line) as Record<string, any>);
+
+async function unit(settings: Partial<PeerUnit> = {}) {
+  peer = await startPeer([{ ...UNIT, ...settings }]);
+  return peer;
+}
+
+/** Waits for `check`, long enough for the first command of a run to load the CLI and the addon. */
+const until = (check: () => void) => vi.waitFor(check, { timeout: 5000 });
+
+/** The GETs of `path` the unit has received. */
+const reads = (at: Peer, path: string) => at.requests.filter((line) => line === `<id-a> get ${path}`).length;
+
+describe("a setting watch (M1, M3, M4, O15)", () => {
+  it("show the first read, then only the reads whose value changed, and end on Ctrl+C with the counts", async () => {
+    const at = await unit({ readSequences: { [FADER]: [-600, -600, -1000, -1000, -1200] } });
+    const interrupt = interrupts();
+    const pending = urx(["channel", "fader", "watch", "--channel", "1", "--json"], at.listPort, { interrupts: interrupt });
+    // Two reads past the last change: the repeated value is no observation.
+    await until(() => expect(reads(at, FADER)).toBeGreaterThanOrEqual(7));
+    interrupt.send();
+    const result = await pending;
+    expect(result.exit).toBe(130);
+    const lines = records(result.stdout);
+    expect(lines.map((line) => line.type)).toEqual(["observation", "observation", "observation", "result"]);
+    expect(lines.slice(0, 3).map((line) => line.data.reading.value)).toEqual([-6, -10, -12]);
+    expect(lines[0]).toEqual({
+      type: "observation",
+      command: "channel fader watch",
+      data: {
+        mode: "execute",
+        device: { id: "<id-a>", model: "URX44" },
+        target: { channel: 1 },
+        reading: { value: -6, state: "finite", unit: "dB", observed_at: expect.any(String) },
+        omitted_total: { value: 0 },
+      },
+      error: null,
+    });
+    expect(lines[3]).toEqual({
+      type: "result",
+      command: "channel fader watch",
+      data: { mode: "execute", device: { id: "<id-a>", model: "URX44" }, target: { channel: 1 }, reading: null, omitted_total: { value: 0 } },
+      error: { code: "interrupted", message: expect.any(String) },
+    });
+    // Reads only: no registration, lock read or write.
+    expect(at.requests.filter((line) => line.includes("/vd/parameters/") && line !== `<id-a> get ${FADER}`)).toEqual([]);
+  });
+
+  it("keep only the latest value while a row is being written, counting each one replaced, and freeze a row's count when its output starts", async () => {
+    const at = await unit({ readSequences: { [FADER]: [-100, -200, -200, -300, -400, -500, -600, -700] }, holdReads: [FADER] });
+    const interrupt = interrupts();
+    const stdout = output();
+    stdout.hold.add(0);
+    stdout.hold.add(1);
+    const pending = urx(["channel", "fader", "watch", "--channel", "1", "--json"], at.listPort, { interrupts: interrupt, stdout });
+    // One read answered at a time: the next GET arrives only once the CLI has taken the previous reply.
+    const answer = async (count: number) => {
+      await until(() => expect(reads(at, FADER)).toBe(count));
+      at.answerHeld();
+    };
+    await answer(1); // -100: the initial row, held in output
+    await until(() => expect(stdout.writes()).toBe(1));
+    await answer(2); // -200: held for output
+    await answer(3); // -200 again: unchanged, no observation
+    await answer(4); // -300 replaces -200: 1 omitted
+    await answer(5); // -400 replaces -300: 2 omitted
+    await until(() => expect(reads(at, FADER)).toBe(6));
+    stdout.release(0); // -400's row starts, with 2
+    await until(() => expect(stdout.writes()).toBe(2));
+    at.answerHeld(); // -500: held for output
+    await answer(7); // -600 replaces -500: 3 omitted
+    await until(() => expect(reads(at, FADER)).toBe(8));
+    interrupt.send();
+    at.answerHeld(); // -700 arrives after the stop, and is not adopted
+    // The terminal result waits for the row being written and the one held: nothing else is written,
+    // and the connection stays open, meanwhile.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(stdout.writes()).toBe(2);
+    expect(at.openSockets()).toBe(1);
+    stdout.release(1);
+    const result = await pending;
+    expect(result.exit).toBe(130);
+    const lines = records(result.stdout);
+    expect(lines.map((line) => [line.type, line.data.reading?.value ?? null, line.data.omitted_total.value])).toEqual([
+      ["observation", -1, 0],
+      ["observation", -4, 2],
+      ["observation", -6, 3],
+      ["result", null, 3],
+    ]);
+  });
+
+  it("end on a failed read with that error and no value, after the rows already out", async () => {
+    const at = await unit({ readSequences: { [FADER]: [-600, { code: 404 }] } });
+    const result = await urx(["channel", "fader", "watch", "--channel", "1", "--json"], at.listPort);
+    const lines = records(result.stdout);
+    expect(lines.map((line) => line.type)).toEqual(["observation", "result"]);
+    expect(lines[1]).toMatchObject({ data: { reading: null, omitted_total: { value: 0 } }, error: { code: "device_rejected" } });
+    expect(result.exit).toBe(4);
+    // No retry: the watch ends at the failed read.
+    expect(reads(at, FADER)).toBe(2);
+  });
+
+  it("end when a row cannot be written, cancelling the read in flight and writing nothing more (U5, O7)", async () => {
+    const at = await unit({ readSequences: { [FADER]: [-100, -200, -300] }, holdReads: [FADER] });
+    const stdout = output();
+    stdout.fail.add(1);
+    const pending = urx(["channel", "fader", "watch", "--channel", "1", "--json"], at.listPort, { stdout });
+    await until(() => expect(reads(at, FADER)).toBe(1));
+    at.answerHeld();
+    await until(() => expect(reads(at, FADER)).toBe(2));
+    stdout.hold.add(2);
+    at.answerHeld(); // -200's row fails
+    const result = await pending;
+    expect(result.exit).toBe(1);
+    expect(records(result.stdout).map((line) => line.data.reading.value)).toEqual([-1]);
+    // The terminal result is not written to the output that failed; its failure is on standard error.
+    expect(stdout.writes()).toBe(2);
+    expect(result.stderr).toContain("urx: output_error: ");
+    expect(reads(at, FADER)).toBeLessThanOrEqual(3);
+  });
+
+  it("show each observation and the end to a person, with the counts so far", async () => {
+    const at = await unit({ readSequences: { [FADER]: [-600, -1000] } });
+    const interrupt = interrupts();
+    const pending = urx(["channel", "fader", "watch", "--channel", "1"], at.listPort, { interrupts: interrupt });
+    await until(() => expect(reads(at, FADER)).toBeGreaterThanOrEqual(3));
+    interrupt.send();
+    const result = await pending;
+    expect(result.exit).toBe(130);
+    expect(result.stdout).toMatch(
+      /^channel 1: -6 dB \(observed [^;]+; omitted so far: 0\)\nchannel 1: -10 dB \(observed [^;]+; omitted so far: 0\)\nchannel 1: watch ended; omitted in total: 0\n$/,
+    );
+    expect(result.stderr).toContain("urx: interrupted: ");
+  });
+
+  it("watch a knob assignment as one pass of its three components, and end at the component a read failed at (O12)", async () => {
+    const at = await unit({
+      parameters: { "770:0:6": "Phones", "772:0:6": "Level" },
+      readSequences: { "/vd/parameters/771:0:6": ["Phones 1", "Phones 1", "Phones 2", { code: 404 }] },
+    });
+    const result = await urx(["knob", "assignment", "watch", "--bank", "2", "--knob", "c", "--json"], at.listPort);
+    const lines = records(result.stdout);
+    expect(lines.map((line) => line.type)).toEqual(["observation", "observation", "result"]);
+    expect(lines.slice(0, 2).map((line) => line.data.reading.components.parameter1.value)).toEqual(["Phones 1", "Phones 2"]);
+    expect(Object.keys(lines[0]?.data.reading.components)).toEqual(["function", "parameter1", "parameter2"]);
+    expect(lines[2]).toMatchObject({ data: { reading: null, failed_component: "parameter1", omitted_total: { value: 0 } }, error: { code: "device_rejected" } });
+    // The failed pass reads no later component.
+    expect(at.requests.filter((line) => line.includes("772:0:6"))).toHaveLength(3);
+  });
+
+  it("wait 1 second after each read completes before the next starts", async () => {
+    const at = await unit({ readSequences: { [FADER]: [-600] } });
+    const interrupt = interrupts();
+    const pending = urx(["channel", "fader", "watch", "--channel", "1", "--json"], at.listPort, { interrupts: interrupt, intervalMs: null });
+    await until(() => expect(reads(at, FADER)).toBe(1));
+    const first = performance.now();
+    await until(() => expect(reads(at, FADER)).toBe(2));
+    // waitFor polls every 50 ms, so the first GET may have arrived up to that much earlier.
+    expect(performance.now() - first).toBeGreaterThanOrEqual(950);
+    interrupt.send();
+    expect((await pending).exit).toBe(130);
+  });
+
+  it("stop at a second Ctrl+C while a row waits for output, writing nothing more (I3)", async () => {
+    const at = await unit({ readSequences: { [FADER]: [-600] } });
+    const interrupt = interrupts();
+    const stdout = output();
+    stdout.hold.add(0);
+    const pending = urx(["channel", "fader", "watch", "--channel", "1", "--json"], at.listPort, { interrupts: interrupt, stdout });
+    await until(() => expect(stdout.writes()).toBe(1));
+    interrupt.send();
+    interrupt.send();
+    const result = await pending;
+    expect(result.exit).toBe(130);
+    expect(stdout.writes()).toBe(1);
+  });
+
+  it("refuse a target before looking for a device, with the counts at zero", async () => {
+    const at = await unit();
+    const result = await urx(["channel", "fader", "watch", "--channel", "x", "--json"], at.listPort);
+    expect(result.exit).toBe(2);
+    expect(records(result.stdout)).toEqual([
+      {
+        type: "result",
+        command: "channel fader watch",
+        data: { mode: "execute", device: null, target: null, reading: null, omitted_total: { value: 0 } },
+        error: { code: "invalid_input", message: expect.any(String) },
+      },
+    ]);
+    expect(at.requests).toEqual([]);
+  });
+});

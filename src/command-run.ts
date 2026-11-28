@@ -46,6 +46,8 @@ export class CommandRun {
   /** A Ctrl+C is a stop only until the result is decided; after that it sets the exit code alone. */
   #decided = false;
   #stderrNoted = false;
+  /** A watch row's failed output (U5): standard output is not written again, the result included. */
+  #stdoutBroken: OutputFailure | null = null;
 
   constructor(diagnostics: Diagnostics, interruption: CommandInterruption) {
     this.#diagnostics = diagnostics;
@@ -79,6 +81,13 @@ export class CommandRun {
       this.#stderrNoted = true;
       this.#stops.stop(stderrFailure(broken));
     }
+  }
+
+  /** A watch row that could not be written: the stop, and no later write to standard output (U5, O7). */
+  outputFailed(failure: OutputFailure): void {
+    if (this.#stdoutBroken !== null) return;
+    this.#stdoutBroken = failure;
+    this.#stops.stop(stdoutFailureOf(failure));
   }
 
   /** A position in the stops, taken when a stage starts. */
@@ -115,16 +124,18 @@ export class CommandRun {
     const outcome = decide(error);
     const record = { type: "result" as const, command, data: outcome.data, error };
     // JSON carries a failure in its record; human-readable output reports it on standard error,
-    // beside whatever the result still has to show.
-    const text = json ? jsonLine(record) : outcome.human;
+    // beside whatever the result still has to show. Once standard output has failed, nothing is written to it.
+    const broken = this.#stdoutBroken;
+    const text = broken !== null ? null : json ? jsonLine(record) : outcome.human;
     const written = text === null ? null : await interruption.race(writeWithDeadline(stdout, text));
     if (written === ABANDONED) return EXIT.interrupted;
     // A failed write of the result stops the command where the CLI detects it, after any earlier stop.
     const stdoutFailure: { readonly failure: OutputFailure; readonly error: ResultError } | null =
       written === null ? null : { failure: written, error: stdoutFailureOf(written) };
     if (stdoutFailure !== null) this.#stops.stop(stdoutFailure.error);
-    // Every failure line carries its cause code, so none is reported without it.
-    if (!json && error !== null) await diagnostics.line(failureLine(error));
+    // Every failure line carries its cause code, so none is reported without it. A JSON record that
+    // could not be written leaves its failure to standard error too.
+    if ((!json || broken !== null) && error !== null) await diagnostics.line(failureLine(error));
     // Every stop besides the recorded one, once each, in the order found (E3). After a result
     // without an error, the first of them is the command's own failure. No stop is added while
     // these lines are written.
@@ -132,7 +143,8 @@ export class CommandRun {
       if (error === null && index === 0) await diagnostics.line(failureLine(stop));
       else await diagnostics.additional(stop);
     }
-    await diagnostics.stage("result output", stdoutFailure === null ? "finished" : "failed", stdoutFailure?.failure);
+    const outputFailure = stdoutFailure?.failure ?? broken ?? undefined;
+    await diagnostics.stage("result output", outputFailure === undefined ? "finished" : "failed", outputFailure);
     // Ctrl+C during the command takes precedence (E1), even once its result is out.
     if (interruption.interrupted || interruption.abandoned) return EXIT.interrupted;
     if (error !== null) return exitOf(error);

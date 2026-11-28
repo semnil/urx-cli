@@ -22,7 +22,7 @@ import {
   type WriteProgress,
   type WriteResult,
 } from "@urx/device-control/operations";
-import { sideOptional, type SettingBinding, type SettingVerb } from "./cli/settings.js";
+import { sideOptional, type SettingBinding, type SettingCommandVerb, type SettingVerb } from "./cli/settings.js";
 import { CommandRun } from "./command-run.js";
 import { connect, disconnect, type VerifiedDevice } from "./connect.js";
 import type { Diagnostics } from "./diagnostics.js";
@@ -30,9 +30,10 @@ import { ABANDONED, type CommandInterruption } from "./interrupts.js";
 import { addonFailure, failure, laterFailure, operationFailure } from "./messages.js";
 import type { AddonCheck } from "./native/addon.js";
 import { AddonTransport } from "./native/transport.js";
-import type { OutputStream } from "./output.js";
-import { baseExitCode, EXIT, type CauseCode, type ResultError } from "./result.js";
+import type { OutputFailure, OutputStream } from "./output.js";
+import { baseExitCode, EXIT, jsonLine, type CauseCode, type ResultError } from "./result.js";
 import { addressRuleOf, bandsOf, fxCandidateRules, fxRuleOfSetting, fxValueRuleOf, isSupported, parseValue, quoted, sameValue, valueJson, valueRuleOf, valueText } from "./values.js";
+import { Pause, WATCH_INTERVAL_MS, WatchOutput } from "./watch.js";
 
 export interface SettingIo {
   readonly stdout: OutputStream;
@@ -40,11 +41,13 @@ export interface SettingIo {
   readonly addon: () => AddonCheck;
   readonly interruption: CommandInterruption;
   readonly listPort?: number;
+  /** The wait between a watch's reads, for tests; M4's 1 second otherwise. */
+  readonly watchIntervalMs?: number;
 }
 
 export interface SettingRequest {
   readonly binding: SettingBinding;
-  readonly verb: SettingVerb;
+  readonly verb: SettingCommandVerb;
   /** The parsed named arguments: flags map to `true`. */
   readonly arguments: ReadonlyMap<string, string | true>;
 }
@@ -236,6 +239,9 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
   const keyText = request.arguments.get(binding.target.startsWith("output") ? "output" : "bus");
   const keyed = band === undefined && typeof keyText === "string" ? addressRuleOf(binding.setting, keyText) : undefined;
   const rule = fx ? fxValueRuleOf(binding.setting, effect, parameter) : (keyed ?? valueRuleOf(binding.setting, band));
+  // A device-wide setting has no target to name: its command path names it.
+  const where = target === null ? command : Object.keys(target).length === 0 ? binding.path.join(" ") : targetText(target);
+  const present = (value: unknown) => (value === undefined || value === null || !isSupported(rule) ? null : valueJson(rule, value));
   let requested: unknown = undefined;
   // Whether the value goes to urx-device as given, unread: for a target no model has.
   let unread = false;
@@ -273,6 +279,9 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
   let intended: WritePlan<unknown> | null = null;
   // A composite read's failed component (O12): null on success and where no component is to blame.
   let failedComponent: string | null = null;
+  // A watch's output, once its first read has started (M1); the cause of a cancellation the watch asked for itself.
+  let watching: WatchOutput<Reading<unknown>> | null = null;
+  let cancelled: OutputFailure | null = null;
   // A composite write's own failure, for the step it stopped at (O11): kept apart from the command's first stop.
   let stepError: ResultError | null = null;
 
@@ -307,9 +316,9 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
             if ("steps" in evidence) stepError = operationFailure(operation as OperationFailure);
           }
           const read = operation.progress as CompositeReadProgress | null;
-          if (verb === "get" && read !== null && typeof read === "object" && typeof read.failedComponent === "string") failedComponent ??= read.failedComponent;
-          // The cancellation a Ctrl+C asked for is that Ctrl+C, already the stop.
-          const asked = (code: string) => code === "interrupted" && run.interruption.interrupted;
+          if (verb !== "set" && read !== null && typeof read === "object" && typeof read.failedComponent === "string") failedComponent ??= read.failedComponent;
+          // The cancellation a Ctrl+C asked for is that Ctrl+C, already the stop, as a watch's failed output is.
+          const asked = (code: string) => (code === "interrupted" && run.interruption.interrupted) || code === cancelled;
           if (!asked(operation.code)) run.stop(operationFailure(operation as OperationFailure));
           // A cause found after the first stop, such as a sent lock read's own failure after a
           // Ctrl+C, is reported beside it once (E3), even with the stop's own code.
@@ -325,6 +334,47 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
           } else if (verb === "get") {
             const read = await run.interruption.race(readSetting(context, binding.setting as never, target as never));
             if (read !== ABANDONED) reading = read;
+          } else if (verb === "watch") {
+            const deviceShown = { id: device.id, model: device.model };
+            // An observation's record or lines, with the omissions counted when its output starts (O15).
+            const row = (observation: Reading<unknown>, omitted: number) =>
+              json
+                ? jsonLine({
+                    type: "observation",
+                    command,
+                    data: { mode: "execute", device: deviceShown, target, reading: readingJson(knob, present, observation), omitted_total: { value: omitted } },
+                    error: null,
+                  })
+                : readingLines(knob, rule, where, observation, `; omitted so far: ${omitted}`);
+            // A row that cannot be written ends the watch (U5): its read in flight is cancelled with that cause.
+            const pause = new Pause();
+            run.interruption.onInterrupt(() => pause.wake());
+            const output = new WatchOutput<Reading<unknown>>(io.stdout, run.interruption, row, (failure) => {
+              cancelled = failure;
+              run.outputFailed(failure);
+              context.cancel(failure);
+              transport.cancelAll(failure);
+              pause.wake();
+            });
+            watching = output;
+            try {
+              // The first read is the initial observation; later ones are output only when their value
+              // changed from the previous read's, whatever their observation times (M1, M4).
+              let previous: string | undefined;
+              while (run.first() === null) {
+                const read = await run.interruption.race(readSetting(context, binding.setting as never, target as never));
+                // A read that completes once the watch is ending is not adopted.
+                if (read === ABANDONED || run.first() !== null) break;
+                const key = valueKey(knob, present, read);
+                if (key !== previous) output.offer(read);
+                previous = key;
+                await run.interruption.race(pause.for(io.watchIntervalMs ?? WATCH_INTERVAL_MS));
+              }
+            } catch (error) {
+              stopped(error);
+            }
+            // On the way out: the row being written, then the one held for output (O7).
+            await output.drain();
           } else {
             // A dry run takes the same guard as the write it previews and sends no setting (F20-L-A, O13).
             const operate = (): Promise<VerifiedPlan<unknown> | WriteResult<unknown>> =>
@@ -351,9 +401,6 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
   }
 
   const deviceJson = device === null ? null : { id: device.id, model: device.model };
-  // A device-wide setting has no target to name: its command path names it.
-  const where = target === null ? command : Object.keys(target).length === 0 ? binding.path.join(" ") : targetText(target);
-  const present = (value: unknown) => (value === undefined || value === null || !isSupported(rule) ? null : valueJson(rule, value));
   // A requested value shown even where the named band gives no rule: as every band rule that reads it shows it.
   const givenValue = request.arguments.get("value") as string;
   const shownRequested = (value: unknown) =>
@@ -366,6 +413,12 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
     command,
     (error) => {
       const base = { mode: dryRun ? "dry_run" : "execute", device: deviceJson, target };
+      if (verb === "watch") {
+        // The terminal result carries the counts and no value (O15); a composite setting, the component a failed read stopped at (O12).
+        const omitted = watching?.omitted ?? 0;
+        const data = { ...base, reading: null, omitted_total: { value: omitted }, ...(knob ? { failed_component: failedComponent } : {}) };
+        return { data, human: watching === null ? null : `${where}: watch ended; omitted in total: ${omitted}\n` };
+      }
       if (knob) {
         const written = (plan ?? progress ?? intended) as { steps?: readonly CompositeStep[] } | null;
         // A dry run whose guard or prerequisites passed has its verified plan; one that did not stopped before any step.
@@ -373,8 +426,8 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
       }
       if (verb === "get") {
         // A value read before a later failure, such as a failed close, is still the result's.
-        const data = { ...base, reading: reading === null ? null : { ...asReading(present(reading.value)), observed_at: reading.observedAt } };
-        const human = reading === null || !isSupported(rule) ? null : `${where}: ${valueText(rule, reading.value)} (observed ${reading.observedAt})\n`;
+        const data = { ...base, reading: reading === null ? null : readingJson(false, present, reading) };
+        const human = reading === null || !isSupported(rule) ? null : readingLines(false, rule, where, reading, "");
         return { data, human };
       }
       const written = (plan ?? progress ?? intended) as { requested: unknown; planned: unknown; outcome?: string } | null;
@@ -414,6 +467,27 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
   );
 }
 
+/** A knob assignment's components as read (O12): each with its own value and time. */
+type Components = Readonly<Record<string, { readonly value: string; readonly observedAt: string }>>;
+
+/** A read's `reading` (O10): the value's fields and its time, or a composite setting's components, each with its own (O12). */
+function readingJson(composite: boolean, present: (value: unknown) => unknown, reading: Reading<unknown>): Record<string, unknown> {
+  if (!composite) return { ...asReading(present(reading.value)), observed_at: reading.observedAt };
+  return { components: Object.fromEntries(Object.entries(reading.value as Components).map(([name, each]) => [name, { value: each.value, observed_at: each.observedAt }])) };
+}
+
+/** A read for a person: one line, or one line a component, with `note` after each time. */
+function readingLines(composite: boolean, rule: Parameters<typeof valueText>[0] | undefined, where: string, reading: Reading<unknown>, note: string): string {
+  if (!composite) return `${where}: ${valueText(rule as Parameters<typeof valueText>[0], reading.value)} (observed ${reading.observedAt}${note})\n`;
+  return Object.entries(reading.value as Components).map(([name, each]) => `${where} ${name}: ${quoted(each.value)} (observed ${each.observedAt}${note})\n`).join("");
+}
+
+/** What a watch compares between reads (M1): the values as shown, without their times. */
+function valueKey(composite: boolean, present: (value: unknown) => unknown, reading: Reading<unknown>): string {
+  if (!composite) return JSON.stringify(present(reading.value));
+  return JSON.stringify(Object.entries(reading.value as Components).map(([name, each]) => [name, each.value]));
+}
+
 /**
  * A knob assignment's result (F12-K-A): a read as its three components, each
  * with its own observation time (O12); a write, or its dry run, as its three
@@ -434,10 +508,9 @@ export function knobResult(
   where: string,
 ): { data: Readonly<Record<string, unknown>>; human: string | null } {
   if (verb === "get") {
-    const value = reading?.value as Readonly<Record<string, { readonly value: string; readonly observedAt: string }>> | undefined;
-    const components = value === undefined ? null : Object.fromEntries(Object.entries(value).map(([name, each]) => [name, { value: each.value, observed_at: each.observedAt }]));
-    const human = value === undefined ? null : Object.entries(value).map(([name, each]) => `${where} ${name}: ${quoted(each.value)} (observed ${each.observedAt})\n`).join("");
-    return { data: { ...base, reading: components === null ? null : { components }, failed_component: failedComponent }, human };
+    const shown = reading === null ? null : readingJson(true, () => null, reading);
+    const human = reading === null ? null : readingLines(true, undefined, where, reading, "");
+    return { data: { ...base, reading: shown, failed_component: failedComponent }, human };
   }
   const steps = written?.steps ?? [];
   // A dry run that stopped before its verified plan, as at a locked Console Lock, could not have started a step.
