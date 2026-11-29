@@ -18,7 +18,7 @@ import {
   PLAN_ITEM_LIMIT,
   type ApplyResult,
   type CurrentPlan,
-  type PlannedStep,
+  type PendingEffects,
   type StepResult,
 } from "@urx/device-control/operations";
 import { readBounded, type BoundedRead } from "./bounded-file.js";
@@ -163,7 +163,7 @@ export class ApplyCommand {
       if (shared !== null) {
         const guard = await run.interruption.race(shared.guard());
         if (guard === ABANDONED || guard === null || run.first() !== null) return;
-        await this.#apply(run, context, plan, guard);
+        await this.#apply(run, context, plan, guard, shared.pending);
         return;
       }
       const guard = await run.interruption.race(ConsoleLockGuard.open(context));
@@ -179,8 +179,8 @@ export class ApplyCommand {
     }
   }
 
-  async #apply(run: CommandRun, context: OperationContext, plan: CurrentPlan, guard: ConsoleLockGuard): Promise<void> {
-    const applied = await run.interruption.race(applyCurrent(context, plan, { guard, dryRun: this.dryRun }));
+  async #apply(run: CommandRun, context: OperationContext, plan: CurrentPlan, guard: ConsoleLockGuard, pending?: PendingEffects): Promise<void> {
+    const applied = await run.interruption.race(applyCurrent(context, plan, { guard, dryRun: this.dryRun, ...(pending === undefined ? {} : { pending }) }));
     if (applied === ABANDONED) return;
     this.#applied = applied;
     // The cancellation a Ctrl+C or the console's ended input asked for is already the stop.
@@ -203,11 +203,6 @@ export class ApplyCommand {
   /** The steps as they stand: the applied ones, the plan's not sent where nothing was applied, or none without a plan (O11). */
   get steps(): readonly StepResult[] {
     return this.#applied?.steps ?? this.#plan?.steps.map((step) => ({ ...step, outcome: "not_sent" as const, error: null, unverified: [] })) ?? [];
-  }
-
-  /** The planned writes, for a dry run's later lines (O13): what each one names. */
-  get planned(): readonly PlannedStep[] {
-    return this.#plan?.steps ?? [];
   }
 
   /** The result's data and human text for the decided `error` (O9, O11, O13, F18-R-A). */

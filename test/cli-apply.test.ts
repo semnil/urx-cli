@@ -342,6 +342,31 @@ describe("an apply line in a command file (F18-U-B, T2)", () => {
     expect(writesOf(at.requests)).toEqual([]);
   }, 60_000);
 
+  it("in a dry run, leave the file's rate unverified on its first step after an earlier unsent write that can change the rate (O13, L3)", async () => {
+    const params = currentOf("URX22");
+    // The unit runs at 96 kHz, not the file's 48 kHz, with Follow USB off.
+    const at = await unit("URX22", { ...deviceValuesOf(params), "766:0:0": 96000, "848:0:0": 0 });
+    file(fileBytes(chunkBytes("CURRENT", params)), "setup.urxf");
+    for (const [line, error] of [
+      ["device sample-rate set --value 48000", null],
+      ["device follow-usb set --value on", null],
+      // Turning Follow USB off cannot change the rate: the rate read decides it.
+      ["device follow-usb set --value off", "precondition_failed"],
+    ] as const) {
+      const commands = file(`${line}\nsettings apply setup.urxf\n`, `commands-${Math.random().toString(36).slice(2)}.urx`);
+      const run = await urx(["run", commands, "--json", "--dry-run"], at.listPort);
+      const apply = records(run.stdout)[1];
+      expect(apply?.command, line).toBe("settings apply");
+      expect(apply?.error?.code ?? null, line).toBe(error);
+      if (error === null) {
+        expect(run.exit, line).toBe(0);
+        const rate = (apply?.data.unverified as { code: string; step: number }[]).filter((entry) => entry.code === "file_rate_matches");
+        expect(rate.map((entry) => entry.step), line).toEqual([1]);
+      }
+    }
+    expect(writesOf(at.requests)).toEqual([]);
+  }, 60_000);
+
   it("fail the line of a missing file, keep the earlier result and leave the later lines unrun", async () => {
     const at = await unit("URX22", { "139:0:0": -600 });
     const commands = file("channel fader get --channel 1\nsettings apply missing.urxf\nchannel fader get --channel 1\n", "commands.urx");

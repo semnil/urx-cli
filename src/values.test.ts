@@ -196,7 +196,7 @@ describe("the physical inputs and source gain (F02-B, F03-G)", () => {
     expect(renderHelp(["source", "gain", "get"], "one-shot")).toContain(`--source <source>     ${sources}\n`);
     // A write names the sources and models its write is defined for (F03-G).
     expect(renderHelp(["source", "gain", "set"], "one-shot")).toContain(
-      `--source <source>     ${sources}. A write is defined for usb-daw-1-2, usb-daw-3-4, usb-daw-5-6, usb-daw-7-8 and usb-daw-9-10 on every model; usb-daw-11-12 on URX44 and URX44V; usb-main-a and usb-sub on URX22; a write to another source, or on another model, is refused as unsupported\n`,
+      `--source <source>     ${sources}. A write is defined for aux, usb-daw-1-2, usb-daw-3-4, usb-daw-5-6, usb-daw-7-8, usb-daw-9-10, usb-main-a, usb-main-b, usb-main-c and usb-sub on every model; sd-playback and usb-daw-11-12 on URX44 and URX44V; hdmi on URX44V; a write to another source, or on another model, is refused as unsupported\n`,
     );
   });
 

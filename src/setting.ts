@@ -18,6 +18,7 @@ import {
   type CompositeReadProgress,
   type CompositeStep,
   type OperationFailure,
+  type PendingEffects,
   type Reading,
   type UnverifiedCondition,
   type VerifiedPlan,
@@ -84,14 +85,14 @@ type Target =
  * that is exactly a safe integer, so the target a result shows is the number
  * given; the model's list decides the rest. Undefined for any other text.
  */
-function numberOf(text: string | true | undefined): number | undefined {
+export function numberOf(text: string | true | undefined): number | undefined {
   if (typeof text !== "string" || !/^[0-9]+$/.test(text)) return undefined;
   const number = Number(text);
   return Number.isSafeInteger(number) ? number : undefined;
 }
 
 /** `a, b or c`. */
-const alternatives = (words: readonly string[]): string => (words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} or ${words[words.length - 1]}`);
+export const alternatives = (words: readonly string[]): string => (words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} or ${words[words.length - 1]}`);
 
 /** The target the arguments name, or the refusal of the argument that names none. */
 function targetOf(request: SettingRequest): Target | ResultError {
@@ -245,6 +246,8 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
 export interface SharedRun {
   guard(): Promise<ConsoleLockGuard | null>;
   readonly affected?: ReadonlySet<UnverifiedCondition>;
+  /** A dry run's earlier unsent writes, for a settings application to read and add its own steps to (O13). */
+  readonly pending?: PendingEffects;
 }
 
 /**
@@ -580,8 +583,9 @@ export class SettingCommand {
   }
 
   /** The write the command would make, for a dry run's later lines (O13): its setting and target. */
-  get step(): { readonly setting: string; readonly target: Target | null } {
-    return { setting: this.binding.setting, target: this.target };
+  /** The write this line plans: its setting, its target and the value it requests (a dry run's effects, O13). */
+  get step(): { readonly setting: string; readonly target: Target | null; readonly requested: unknown } {
+    return { setting: this.binding.setting, target: this.target, requested: this.#requested };
   }
 }
 

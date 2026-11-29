@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import { addonUrl, checkIdentity, expectedIdentity, loadAddon, openAddon, type ExpectedIdentity } from "./addon.js";
 
 const commit = "0123456789abcdef0123456789abcdef01234567";
-const expected: ExpectedIdentity = { bridgeRevision: 5, commonVersion: "0.1.0", commonCommit: commit };
-const reported = (overrides: Record<string, unknown> = {}) => ({ bridgeRevision: 5, commonVersion: "0.1.0", commonCommit: commit, ...overrides });
+const expected: ExpectedIdentity = { bridgeRevision: 6, commonVersion: "0.1.0", commonCommit: commit };
+const reported = (overrides: Record<string, unknown> = {}) => ({ bridgeRevision: 6, commonVersion: "0.1.0", commonCommit: commit, ...overrides });
 const url = new URL("file:///nowhere/urx-native.node");
 /** An addon module with every export the loader requires. */
 /** A connection class with every method the loader requires. */
@@ -11,7 +11,7 @@ const method = () => undefined;
 class CompleteConnection {
   close = method;
 }
-for (const name of ["close", "createOperation", "newRequestTicket", "getNumeric", "getText", "getName", "setNumeric", "setText", "adoptResult", "failDelivery", "terminate", "prepareSubscription", "adoptNotifications"]) {
+for (const name of ["close", "createOperation", "newRequestTicket", "getNumeric", "getText", "getName", "setNumeric", "setText", "adoptResult", "failDelivery", "terminate", "prepareSubscription", "adoptNotifications", "notificationCutoff", "hasAdoptedNotifications"]) {
   (CompleteConnection.prototype as unknown as Record<string, unknown>)[name] = method;
 }
 const addonWith = (buildIdentity: () => unknown, Connection: unknown = CompleteConnection) => ({
@@ -86,7 +86,9 @@ describe("addon loading", () => {
     // As either revision-4 addon, each without the other's change: the firmware refusal, or the
     // request phase in lifecycle cause records.
     expect(openAddon(expected, url, () => addonWith(() => reported({ bridgeRevision: 4 })))).toEqual({ ok: false, problem: "bridge_mismatch" });
-    expect(openAddon(expected, url, () => ({ buildIdentity: () => reported({ bridgeRevision: 6 }) }))).toEqual({ ok: false, problem: "bridge_mismatch" });
+    // As the revision-5 addon: its connections have no notification cutoff.
+    expect(openAddon(expected, url, () => addonWith(() => reported({ bridgeRevision: 5 })))).toEqual({ ok: false, problem: "bridge_mismatch" });
+    expect(openAddon(expected, url, () => ({ buildIdentity: () => reported({ bridgeRevision: 7 }) }))).toEqual({ ok: false, problem: "bridge_mismatch" });
   });
 
   it("refuse an addon of this revision that lacks an export or a connection method as malformed", () => {

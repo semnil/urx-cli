@@ -5,7 +5,7 @@
 // it. The file is read once: what runs is what was checked.
 
 import { dirname } from "node:path";
-import { ConsoleLockGuard, OperationContext } from "@urx/device-control/operations";
+import { ConsoleLockGuard, OperationContext, PendingEffects } from "@urx/device-control/operations";
 import { ApplyCommand } from "./apply.js";
 import { parse } from "./cli/parse.js";
 import { settingCommandOf } from "./cli/settings.js";
@@ -17,7 +17,6 @@ import { addonFailure, failureLine } from "./messages.js";
 import { AddonTransport } from "./native/transport.js";
 import { writeWithDeadline } from "./output.js";
 import { baseExitCode, EXIT, jsonLine, type ResultError } from "./result.js";
-import { PendingEffects } from "./run-effects.js";
 import { SettingCommand, type SettingIo, type SharedRun } from "./setting.js";
 
 export interface RunRequest {
@@ -188,9 +187,9 @@ async function runLines(
       // The file is read, checked and planned as its line runs; a failure is this line's (F18-U-B).
       await setting.capture(lineRun);
       setting.plan(lineRun, (setting.device as VerifiedDevice).model);
-      await setting.execute(lineRun, transport, { guard });
-      // A dry run's later lines are planned after every write this one planned and did not send (O13, W4).
-      if (dryRun) for (const step of setting.planned) effects.add(step);
+      // A dry run's application is previewed after the earlier lines' unsent writes, and adds its own for the later
+      // lines (O13, W4).
+      await setting.execute(lineRun, transport, { guard, ...(dryRun ? { pending: effects } : {}) });
     } else {
       const shared: SharedRun = {
         guard,
