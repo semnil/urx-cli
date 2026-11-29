@@ -10,6 +10,7 @@ import { renderHelp } from "./cli/help.js";
 import { identifiedCommand, parse } from "./cli/parse.js";
 import { settingCommandOf } from "./cli/settings.js";
 import { renderVersion, type Runtime } from "./cli/version.js";
+import { LINE_BYTES } from "./command-file.js";
 import { Diagnostics } from "./diagnostics.js";
 import { ABANDONED, CommandInterruption, processInterrupts, type Interrupts } from "./interrupts.js";
 import type { AddonCheck } from "./native/addon.js";
@@ -40,7 +41,9 @@ export interface Io {
 
 /** Runs one one-shot invocation and returns its exit code. */
 export async function main(args: readonly string[], io: Io): Promise<number> {
-  const parsed = parse(args, "one-shot");
+  // The arguments' bound (C9): their UTF-8 bytes and one separator between each two, checked before anything else.
+  const bytes = args.reduce((sum, arg) => sum + Buffer.byteLength(arg, "utf8"), Math.max(args.length - 1, 0));
+  const parsed: ReturnType<typeof parse> = bytes > LINE_BYTES ? { kind: "error", message: `The arguments are longer than ${LINE_BYTES} bytes.` } : parse(args, "one-shot");
   switch (parsed.kind) {
     case "empty": // only a console or command-file line can be empty
       return EXIT.success;
@@ -68,7 +71,7 @@ export async function main(args: readonly string[], io: Io): Promise<number> {
       const path = parsed.command.path.join(" ");
       const setting = settingCommandOf(parsed.command.path);
       const meter = path === "meter level watch" ? "level" : path === "meter reduction watch" ? "reduction" : undefined;
-      if (path === "device list" || setting !== undefined || meter !== undefined) {
+      if (path === "device list" || path === "run" || setting !== undefined || meter !== undefined) {
         const device = io.device ?? { interrupts: processInterrupts(), now: () => performance.now() };
         // From here until the result is written, Ctrl+C belongs to the command.
         const interruption = new CommandInterruption(device.interrupts);
@@ -77,12 +80,15 @@ export async function main(args: readonly string[], io: Io): Promise<number> {
             { stderr: io.stderr, verbose: parsed.arguments.has("verbose"), build: io.build, runtime: io.runtime, now: device.now, interruption },
             path,
           );
-          const modules = await interruption.race(Promise.all([import("./device-list.js"), import("./setting.js"), import("./meter.js"), import("./native/addon.js")]));
+          const modules = await interruption.race(
+            Promise.all([import("./device-list.js"), import("./setting.js"), import("./meter.js"), import("./run.js"), import("./native/addon.js")]),
+          );
           if (modules === ABANDONED) return EXIT.interrupted;
-          const [{ runDeviceList }, { runSetting }, { runMeter }, { expectedIdentity, openAddon }] = modules;
+          const [{ runDeviceList }, { runSetting }, { runMeter }, { runFile }, { expectedIdentity, openAddon }] = modules;
           const addon = device.addon ?? (() => openAddon(expectedIdentity(io.build)));
           const json = parsed.arguments.has("json");
           const shared = { stdout: io.stdout, diagnostics, addon, interruption, listPort: device.listPort };
+          if (path === "run") return await runFile({ ...shared, watchIntervalMs: device.watchIntervalMs }, { file: parsed.positional as string, arguments: parsed.arguments }, json);
           if (meter !== undefined) return await runMeter({ ...shared, meterTiming: device.meterTiming }, { kind: meter, arguments: parsed.arguments }, json);
           if (setting === undefined) return await runDeviceList(shared, json);
           return await runSetting({ ...shared, watchIntervalMs: device.watchIntervalMs }, { binding: setting.binding, verb: setting.verb, arguments: parsed.arguments }, json);

@@ -1,0 +1,230 @@
+// `urx run <file>` (B1, B2, O3, O14, J1, F20-L-A): a command file's lines
+// checked as a whole before anything is sent, then run in order over one
+// connection, each line's result written with its line number, and a summary
+// of every line's outcome at the end. The first failure stops the lines after
+// it. The file is read once: what runs is what was checked.
+
+import { ConsoleLockGuard, OperationContext, PendingEffects } from "@urx/device-control/operations";
+import { parse } from "./cli/parse.js";
+import { settingCommandOf } from "./cli/settings.js";
+import { CommandRun } from "./command-run.js";
+import { linesOf, readCommandFile } from "./command-file.js";
+import { connect, disconnect, type VerifiedDevice } from "./connect.js";
+import { ABANDONED } from "./interrupts.js";
+import { addonFailure, failureLine } from "./messages.js";
+import { AddonTransport } from "./native/transport.js";
+import { writeWithDeadline } from "./output.js";
+import { baseExitCode, EXIT, jsonLine, type ResultError } from "./result.js";
+import { SettingCommand, type SettingIo, type SharedRun } from "./setting.js";
+
+export interface RunRequest {
+  /** The command file, as given; a relative path is the working directory's (T2). */
+  readonly file: string;
+  /** The parsed named arguments of `run`: `--device`, `--json`, `--dry-run`. */
+  readonly arguments: ReadonlyMap<string, string | true>;
+}
+
+type LineOutcome = "succeeded" | "failed" | "not_run";
+
+/** Runs one command file and returns its exit code. */
+export async function runFile(io: SettingIo, request: RunRequest, json: boolean): Promise<number> {
+  const dryRun = request.arguments.has("dry-run");
+  const mode = dryRun ? "dry_run" : "execute";
+  const { interruption, diagnostics } = io;
+  // The run's own stops: reading and checking the file, the connection, the guard and the teardown.
+  const run = new CommandRun(diagnostics, interruption);
+  let device: VerifiedDevice | null = null;
+  let inventory: number[] | null = null;
+  let outcomes = new Map<number, LineOutcome>();
+  let failureLine_: number | null = null;
+  let error: ResultError | null = null;
+  let exit: number = EXIT.success;
+  let stdoutBroken = false;
+  const fail = (cause: ResultError, line: number | null) => {
+    error ??= cause;
+    if (failureLine_ === null) failureLine_ = line;
+  };
+
+  const bytes = await interruption.race(readCommandFile(request.file));
+  const text = bytes === ABANDONED ? null : bytes instanceof Uint8Array ? linesOf(bytes) : bytes;
+  const settings: { readonly line: number; readonly setting: SettingCommand }[] = [];
+  if (bytes === ABANDONED) return EXIT.interrupted;
+  if (text !== null && "code" in text) {
+    fail({ code: text.code, message: text.message }, null);
+  } else if (text !== null) {
+    inventory = [...text.inventory];
+    outcomes = new Map(inventory.map((line) => [line, "not_run"]));
+    // The whole file is checked before anything is sent (B2): the first line that cannot run is the failure.
+    for (const { line, tokens } of text.commands) {
+      if (text.invalid !== null && text.invalid.line < line) break;
+      const parsed = parse(tokens, "command-file");
+      if (parsed.kind !== "command") {
+        fail({ code: "invalid_input", message: `Line ${line}: ${parsed.kind === "error" ? parsed.message : "the line is not a command."}` }, line);
+        break;
+      }
+      const found = settingCommandOf(parsed.command.path);
+      if (found === undefined) {
+        fail({ code: "invalid_input", message: `Line ${line}: \`${parsed.command.path.join(" ")}\` does not run in a command file.` }, line);
+        break;
+      }
+      const setting = new SettingCommand({ binding: found.binding, verb: found.verb, arguments: parsed.arguments }, dryRun);
+      if (setting.refusal !== null) {
+        fail({ code: setting.refusal.code, message: `Line ${line}: ${setting.refusal.message}` }, line);
+        break;
+      }
+      settings.push({ line, setting });
+    }
+    if (error === null && text.invalid !== null) fail({ code: "invalid_input", message: text.invalid.message }, text.invalid.line);
+  }
+
+  // A file of blank and comment lines needs no device.
+  if (error === null && settings.length > 0) {
+    const check = io.addon();
+    if (!check.ok) fail(addonFailure(check.problem), null);
+    else {
+      const deviceId = request.arguments.get("device");
+      const connected = await connect(run, diagnostics, check.addon, typeof deviceId === "string" ? deviceId : undefined, io.listPort);
+      if (connected !== null) device = connected.device;
+      if (connected !== null && run.first() === null) {
+        const transport = new AddonTransport(connected.opened.connection, connected.opened.notifications);
+        // The model's checks of every line, still before anything is sent (B2).
+        for (const { line, setting } of settings) {
+          setting.device = connected.device;
+          const refused = setting.check(connected.device.model);
+          if (refused !== null) {
+            fail({ code: refused.code, message: `Line ${line}: ${refused.message}` }, line);
+            break;
+          }
+        }
+        if (error === null) {
+          const result = await runLines(io, json, run, transport, settings, outcomes, dryRun);
+          stdoutBroken = result.stdoutBroken;
+          if (result.failed !== null) fail(result.failed.error, result.failed.line);
+          exit = result.exit;
+        }
+      }
+      if (connected !== null) await disconnect(run, connected);
+    }
+  }
+
+  // A stop of the run itself (the connection, an interruption between lines, the guard's release) is its failure
+  // where no line failed; beside one, it is reported once on standard error (E3).
+  const stops = run.stops();
+  if (error === null && stops.length > 0) fail(stops[0] as ResultError, null);
+  // A Ctrl+C during a line is that line's error and the run's own stop too: it is reported once.
+  const later = stops.filter((stop) => stop !== error && !(stop.code === "interrupted" && (error as ResultError | null)?.code === "interrupted"));
+  // The exit, by one precedence (E1): a Ctrl+C; else the failed line's own exit, which already counts an earlier
+  // line's success as a partial success; else, for a failure of the run itself (the guard's release, the
+  // connection's end) or a failed write of the summary, a partial success where a line succeeded and the cause's
+  // own code where none did.
+  const partial = [...outcomes.values()].includes("succeeded");
+  if (interruption.interrupted) exit = EXIT.interrupted;
+  else if (error !== null && exit === EXIT.success) exit = partial ? EXIT.partial : baseExitCode((error as ResultError).code);
+  if (stdoutBroken || interruption.abandoned) {
+    for (const stop of later) await diagnostics.additional(stop);
+    return interruption.interrupted || interruption.abandoned ? EXIT.interrupted : exit === EXIT.success ? (partial ? EXIT.partial : EXIT.failure) : exit;
+  }
+  const commands = inventory === null ? null : inventory.map((line) => ({ line, outcome: outcomes.get(line) as LineOutcome }));
+  const summary = { type: "summary" as const, command: "run", data: { mode, device: device === null ? null : { id: device.id, model: device.model }, commands, failure_line: failureLine_ }, error };
+  const written = await interruption.race(writeWithDeadline(io.stdout, json ? jsonLine(summary) : summaryText(commands, failureLine_)));
+  if (written === ABANDONED) return EXIT.interrupted;
+  if (!json && error !== null) await diagnostics.line(failureLine(error));
+  for (const stop of later) await diagnostics.additional(stop);
+  if (written !== null) {
+    await diagnostics.line(failureLine({ code: written, message: written === "output_timeout" ? "Standard output did not accept the output within 5 seconds." : "Standard output could not be written." }));
+    return interruption.interrupted ? EXIT.interrupted : exit !== EXIT.success ? exit : partial ? EXIT.partial : EXIT.failure;
+  }
+  // A Ctrl+C while the summary was written sets the exit code alone (E1).
+  return interruption.interrupted ? EXIT.interrupted : exit;
+}
+
+/** A summary for a person (O14): the counts, and the line that failed. */
+function summaryText(commands: readonly { readonly outcome: LineOutcome }[] | null, line: number | null): string {
+  if (commands === null) return "run: the command lines are unknown; nothing ran\n";
+  const count = (outcome: LineOutcome) => commands.filter((each) => each.outcome === outcome).length;
+  const failed = line === null ? "" : `; line ${line} failed`;
+  return `run: ${count("succeeded")} succeeded, ${count("failed")} failed, ${count("not_run")} not run${failed}\n`;
+}
+
+/**
+ * Runs the checked lines in order over one connection. Each line is its own
+ * command with its own result; a write line takes the run's one Console Lock
+ * guard, opened before the first write line and released after the last
+ * line (F20-L-A). The first line that fails stops the rest.
+ */
+async function runLines(
+  io: SettingIo,
+  json: boolean,
+  run: CommandRun,
+  transport: AddonTransport,
+  settings: readonly { readonly line: number; readonly setting: SettingCommand }[],
+  outcomes: Map<number, LineOutcome>,
+  dryRun: boolean,
+): Promise<{ readonly failed: { readonly line: number; readonly error: ResultError } | null; readonly exit: number; readonly stdoutBroken: boolean }> {
+  const { interruption, diagnostics } = io;
+  const guardContext = new OperationContext(transport, (settings[0]?.setting.device as VerifiedDevice).model);
+  interruption.onInterrupt(() => guardContext.cancel("interrupted"));
+  let opening: Promise<ConsoleLockGuard> | null = null;
+  const effects = new PendingEffects();
+  let succeeded = false;
+  let failed: { readonly line: number; readonly error: ResultError } | null = null;
+  let exit: number = EXIT.success;
+  let stdoutBroken = false;
+  for (const { line, setting } of settings) {
+    // An interruption between lines stops the run: no later line starts.
+    if (interruption.interrupted || run.first() !== null) break;
+    const lineRun = new CommandRun(diagnostics, interruption);
+    const shared: SharedRun = {
+      guard: () => (opening ??= ConsoleLockGuard.open(guardContext)),
+      // A dry run's write is planned after the earlier lines' unsent writes, whose effects stay unverified (O13, W4).
+      ...(dryRun && setting.writes ? { affected: effects.affecting(setting.step) } : {}),
+    };
+    await lineRun.note("execution", "started");
+    const executing = lineRun.mark();
+    await setting.execute(lineRun, io, json, transport, shared);
+    await lineRun.ended("execution", executing);
+    if (dryRun && setting.writes) effects.add(setting.step);
+    const lineExit = await lineRun.finish(
+      io.stdout,
+      json,
+      setting.command,
+      (error) => {
+        const outcome = setting.outcome(error);
+        // A file line's result names its line (O14).
+        return { ...outcome, data: outcome.data === null ? null : { ...outcome.data, line } };
+      },
+      (error) => (succeeded && error.code !== "interrupted" ? EXIT.partial : setting.exit(error)),
+    );
+    const own = lineRun.first();
+    if (lineRun.outputFailure !== null) stdoutBroken = true;
+    // A line whose result was decided without a failure and written succeeded, though a Ctrl+C came while it was
+    // written: that Ctrl+C stops the run before the next line, and is the run's, not this line's (E1, O14).
+    const interruptedAfter = lineExit === EXIT.interrupted && interruption.interrupted && !interruption.abandoned;
+    if (own === null && !stdoutBroken && (lineExit === EXIT.success || interruptedAfter)) {
+      outcomes.set(line, "succeeded");
+      succeeded = true;
+      continue;
+    }
+    outcomes.set(line, "failed");
+    failed = { line, error: own ?? { code: "internal_error", message: "An internal error occurred." } };
+    // After an earlier line's success, a failure that is no interruption, a failed write of this line's result
+    // included, is a partial success (E1).
+    exit = lineExit !== EXIT.interrupted && succeeded ? EXIT.partial : lineExit;
+    break;
+  }
+  // Assigned by a line's first write, which TypeScript cannot follow into the closure.
+  const opened = opening as Promise<ConsoleLockGuard> | null;
+  if (opened !== null) {
+    // The guard is released whatever happened; a failed release is the run's, beside any line's failure (E3).
+    const released = await interruption.race(
+      opened.then(
+        (guard) => guard.release().then(() => null, (error: unknown) => error),
+        () => null,
+      ),
+    );
+    if (released !== ABANDONED && released !== null) run.stopWith(released);
+  }
+  guardContext.finish();
+  return { failed, exit, stdoutBroken };
+}
+

@@ -87,10 +87,10 @@ export interface ResultError {
   readonly message: string;
 }
 
-/** One JSON record (O9): a command's result, or a watch's observation. `data` is null only when there is no result information. */
+/** One JSON record (O9): a command's result, a watch's observation, or a command file's summary. `data` is null only when there is no result information. */
 export interface ResultRecord {
-  /** `result` ends one command; `observation` carries one of a watch's observations (O9, O15). */
-  readonly type: "result" | "observation";
+  /** `result` ends one command; `observation` carries one of a watch's observations (O9, O15); `summary` ends a command file (O14). */
+  readonly type: "result" | "observation" | "summary";
   /** The canonical command path, or null when the input cannot be identified. */
   readonly command: string | null;
   readonly data: Readonly<Record<string, unknown>> | null;

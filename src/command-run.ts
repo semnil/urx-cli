@@ -5,7 +5,8 @@
 
 import type { Diagnostics, Stage } from "./diagnostics.js";
 import { ABANDONED, type CommandInterruption } from "./interrupts.js";
-import { failure, failureLine, stderrFailure, stdoutFailure as stdoutFailureOf } from "./messages.js";
+import { operationFailureOf, type OperationFailure } from "@urx/device-control/operations";
+import { failure, failureLine, operationFailure, stderrFailure, stdoutFailure as stdoutFailureOf } from "./messages.js";
 import { writeWithDeadline, type OutputFailure, type OutputStream } from "./output.js";
 import { baseExitCode, EXIT, jsonLine, type CauseCode, type ResultError } from "./result.js";
 
@@ -48,11 +49,15 @@ export class CommandRun {
   #stderrNoted = false;
   /** A watch row's failed output (U5): standard output is not written again, the result included. */
   #stdoutBroken: OutputFailure | null = null;
+  /** The result's own failed write. */
+  #resultFailure: OutputFailure | null = null;
+  /** Removes this command's Ctrl+C handler once its result is out. */
+  readonly #unsubscribe: () => void;
 
   constructor(diagnostics: Diagnostics, interruption: CommandInterruption) {
     this.#diagnostics = diagnostics;
     this.#interruption = interruption;
-    interruption.onInterrupt(() => {
+    this.#unsubscribe = interruption.onInterrupt(() => {
       if (!this.#decided) this.#stops.stop(failure("interrupted"));
     });
   }
@@ -90,6 +95,22 @@ export class CommandRun {
     this.#stops.stop(stdoutFailureOf(failure));
   }
 
+  /** Every stop so far, in the order found. */
+  stops(): readonly ResultError[] {
+    return this.#stops.all();
+  }
+
+  /** An operation's failure as a stop: its cause, or an internal error for anything else. */
+  stopWith(error: unknown): void {
+    const operation = operationFailureOf(error);
+    this.#stops.stop(operation === undefined ? { code: "internal_error", message: "An internal error occurred." } : operationFailure(operation as OperationFailure));
+  }
+
+  /** Standard output's failure, once the result or a watch row could not be written; nothing is written to it after. */
+  get outputFailure(): OutputFailure | null {
+    return this.#stdoutBroken ?? this.#resultFailure;
+  }
+
   /** A position in the stops, taken when a stage starts. */
   mark(): number {
     return this.#stops.all().length;
@@ -118,8 +139,10 @@ export class CommandRun {
     await this.note("result output", "started");
     // A second Ctrl+C stops every wait, and nothing more is written (I3).
     if (interruption.abandoned) return EXIT.interrupted;
-    // The result is decided here. The only stop found after it is a failed write of the result.
+    // The result is decided here. The only stop found after it is a failed write of the result; a Ctrl+C from here
+    // on sets the exit code alone, which `interruption` keeps.
     this.#decided = true;
+    this.#unsubscribe();
     const error = this.first();
     const outcome = decide(error);
     const record = { type: "result" as const, command, data: outcome.data, error };
@@ -132,7 +155,10 @@ export class CommandRun {
     // A failed write of the result stops the command where the CLI detects it, after any earlier stop.
     const stdoutFailure: { readonly failure: OutputFailure; readonly error: ResultError } | null =
       written === null ? null : { failure: written, error: stdoutFailureOf(written) };
-    if (stdoutFailure !== null) this.#stops.stop(stdoutFailure.error);
+    if (stdoutFailure !== null) {
+      this.#resultFailure = stdoutFailure.failure;
+      this.#stops.stop(stdoutFailure.error);
+    }
     // Every failure line carries its cause code, so none is reported without it. A JSON record that
     // could not be written leaves its failure to standard error too.
     if ((!json || broken !== null) && error !== null) await diagnostics.line(failureLine(error));
