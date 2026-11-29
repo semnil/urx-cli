@@ -586,8 +586,9 @@ export class SettingCommand {
   }
 
   /** The write the command would make, for a dry run's later lines (O13): its setting and target. */
-  get step(): { readonly setting: string; readonly target: Target | null } {
-    return { setting: this.binding.setting, target: this.target };
+  /** The write this line plans: its setting, its target and the value it requests (a dry run's effects, O13). */
+  get step(): { readonly setting: string; readonly target: Target | null; readonly requested: unknown } {
+    return { setting: this.binding.setting, target: this.target, requested: this.#requested };
   }
 }
 

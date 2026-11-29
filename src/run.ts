@@ -4,7 +4,7 @@
 // of every line's outcome at the end. The first failure stops the lines after
 // it. The file is read once: what runs is what was checked.
 
-import { ConsoleLockGuard, OperationContext } from "@urx/device-control/operations";
+import { ConsoleLockGuard, OperationContext, PendingEffects } from "@urx/device-control/operations";
 import { parse } from "./cli/parse.js";
 import { settingCommandOf } from "./cli/settings.js";
 import { CommandRun } from "./command-run.js";
@@ -15,7 +15,6 @@ import { addonFailure, failureLine } from "./messages.js";
 import { AddonTransport } from "./native/transport.js";
 import { writeWithDeadline } from "./output.js";
 import { baseExitCode, EXIT, jsonLine, type ResultError } from "./result.js";
-import { PendingEffects } from "./run-effects.js";
 import { SettingCommand, type SettingIo, type SharedRun } from "./setting.js";
 
 export interface RunRequest {
