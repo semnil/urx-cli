@@ -486,9 +486,13 @@ describe("the channel source, pair, name, color and Rec Point settings (F03-I, F
     expect(at.requests.slice(before)).toEqual([]);
   });
 
-  it("read a pair's link and write its PAN or balance mode at its first channel, refusing its second channel and a stereo channel (F03-J-B)", async () => {
-    const at = await unit({ parameters: { "23:0:0": 1, "891:0:2": 0 } });
+  it("read a pair's link and write it and its PAN or balance mode at its first channel, refusing its second channel and a stereo channel (F03-J-B)", async () => {
+    const at = await unit({ parameters: { "23:0:0": 1, "23:0:2": 1, "891:0:2": 0 } });
     expect((await urx(["channel", "stereo-link", "get", "--channel", "1"], at.listPort)).stdout).toMatch(/^channel 1: on \(observed/);
+    // One write of the link, at the pair's first channel only (urx-device v0.9.0).
+    const unlink = await urx(["channel", "stereo-link", "set", "--channel", "3", "--value", "off", "--json"], at.listPort);
+    expect(JSON.parse(unlink.stdout).data).toMatchObject({ target: { channel: 3 }, planned: false, outcome: "accepted" });
+    expect(at.requests.slice(-4)).toEqual(guarded(value("23:0:2")));
     const set = await urx(["channel", "pan-mode", "set", "--channel", "3", "--value", "balance", "--json"], at.listPort);
     expect(JSON.parse(set.stdout).data).toMatchObject({ target: { channel: 3 }, planned: "balance", outcome: "accepted" });
     expect(at.requests.slice(-4)).toEqual(guarded(value("891:0:2")));
@@ -497,15 +501,17 @@ describe("the channel source, pair, name, color and Rec Point settings (F03-I, F
     for (const [args, code] of [
       [["channel", "pan-mode", "set", "--channel", "2", "--value", "pan"], "invalid_input"],
       [["channel", "stereo-link", "get", "--channel", "4"], "invalid_input"],
+      [["channel", "stereo-link", "set", "--channel", "4", "--value", "on"], "invalid_input"],
+      [["channel", "stereo-link", "set", "--channel", "5", "--value", "on"], "unsupported_operation"],
       [["channel", "pan-mode", "get", "--channel", "5"], "unsupported_operation"],
     ] as const) {
       const result = await urx([...args, "--json"], at.listPort);
       expect(JSON.parse(result.stdout).error.code, args.join(" ")).toBe(code);
     }
     expect(parameterRequests(at.requests.slice(before))).toEqual([]);
-    // The link has no write while its write sequence is not established, and a pair takes no side.
+    // A pair takes no side.
     for (const args of [
-      ["channel", "stereo-link", "set", "--channel", "1", "--value", "on"],
+      ["channel", "stereo-link", "set", "--channel", "1", "--value", "on", "--side", "left"],
       ["channel", "pan-mode", "get", "--channel", "1", "--side", "left"],
     ]) {
       const result = await urx([...args, "--json"], at.listPort);
