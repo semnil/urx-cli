@@ -337,6 +337,79 @@ describe("failures beside the import's own (E3)", () => {
   }, 30_000);
 });
 
+describe("each failure of an application once, the first stopping cause first (E3)", () => {
+  /** The codes of the failures reported beside the result. */
+  const also = (stderr: string) => stderr.split("\n").filter((line) => line.startsWith("urx: also: ")).map((line) => line.slice("urx: also: ".length).split(":")[0]);
+  /** `settings apply` given alone, or as a command file's line. */
+  const apply = (how: "alone" | "line", listPort: number, options: { readonly interrupts?: ReturnType<typeof interrupts> } = {}) => {
+    const settings = file(fileBytes(chunkBytes("CURRENT", currentOf("URX22"))), "setup.urxf");
+    const args = how === "alone" ? ["settings", "apply", settings, "--json"] : ["run", file("settings apply setup.urxf\n", "commands.urx"), "--json"];
+    return urx(args, listPort, options);
+  };
+
+  it.each([
+    ["alone", false],
+    ["alone", true],
+    ["line", false],
+    ["line", true],
+  ] as const)("report a Ctrl+C during the lock registration once, and its refused release beside it (D30) (%s, refused: %s)", async (how, refused) => {
+    const params = currentOf("URX22");
+    const at = await unit("URX22", deviceValuesOf(params), { holdRegistrations: true, ...(refused ? { registrationResponses: { [`${LOCK}?operation=unregist`]: 403 } } : {}) });
+    const interrupt = interrupts();
+    const pending = apply(how, at.listPort, { interrupts: interrupt });
+    await vi.waitFor(() => expect(at.requests).toContain(`<id-a> post ${LOCK}?operation=regist`));
+    interrupt.send();
+    const timer = setInterval(() => at.answerHeld(), 10);
+    const result = await pending;
+    clearInterval(timer);
+    expect(result.exit).toBe(130);
+    expect(records(result.stdout)[0]?.error?.code).toBe("interrupted");
+    // The refused release, then the guard's own release, which finds the connection the transport closed once it
+    // could not release what it had registered, as a single write's guard reports them.
+    expect(also(result.stderr)).toEqual(refused ? ["device_rejected", "not_connected"] : []);
+    expect(writesOf(at.requests)).toEqual([]);
+  }, 30_000);
+
+  it.each(["alone", "line"] as const)("report a refused release of the lock once beside the lock's stop (%s)", async (how) => {
+    const params = currentOf("URX22");
+    const at = await unit("URX22", deviceValuesOf(params), { parameters: { "895:0:0": 1 }, registrationResponses: { [`${LOCK}?operation=unregist`]: 404 } });
+    const result = await apply(how, at.listPort);
+    expect(records(result.stdout)[0]?.error?.code).toBe("precondition_failed");
+    expect(also(result.stderr)).toEqual(["device_rejected"]);
+    expect(at.requests.filter((request) => request === `<id-a> post ${LOCK}?operation=unregist`)).toHaveLength(1);
+    expect(writesOf(at.requests)).toEqual([]);
+  }, 30_000);
+
+  it.each(["alone", "line"] as const)("keep the rate read's refusal first though a Ctrl+C came while the rate observation was released (%s)", async (how) => {
+    const params = currentOf("URX22");
+    const at = await unit("URX22", deviceValuesOf(params), { holdRegistrations: true, holdReads: [RATE], readResponses: { [RATE]: 404 } });
+    const interrupt = interrupts();
+    const pending = apply(how, at.listPort, { interrupts: interrupt });
+    // Held replies are answered until the rate read has come, which is answered alone: its refusal stops the import,
+    // whose release of the rate observation then waits on its held reply. No request arrives while a check runs.
+    const until = (request: string) =>
+      vi.waitFor(
+        () => {
+          if (at.requests.includes(request)) return;
+          at.answerHeld();
+          throw new Error(`waiting for ${request}`);
+        },
+        { timeout: 10_000, interval: 10 },
+      );
+    await until(`<id-a> get ${RATE}`);
+    at.answerHeld();
+    await vi.waitFor(() => expect(at.requests).toContain(`<id-a> post ${RATE}?operation=unregist`), { timeout: 10_000, interval: 10 });
+    interrupt.send();
+    const answering = setInterval(() => at.answerHeld(), 10);
+    const result = await pending;
+    clearInterval(answering);
+    expect(result.exit).toBe(130);
+    expect(records(result.stdout)[0]?.error?.code).toBe("device_rejected");
+    expect(also(result.stderr)).toEqual(["interrupted"]);
+    expect(writesOf(at.requests)).toEqual([]);
+  }, 30_000);
+});
+
 describe("the result in bounded writes (F18-Z-A)", () => {
   it("write a result larger than 64 KiB in writes of at most 64 KiB that join to one JSON line", async () => {
     const params = currentOf("URX44V");
@@ -454,22 +527,6 @@ describe("an apply line in a command file (F18-U-B, T2)", () => {
     }
     expect(writesOf(at.requests)).toEqual([]);
   }, 60_000);
-
-  it("report a refused release of the lock registration a Ctrl+C stopped beside that Ctrl+C, once (D30, E3)", async () => {
-    const params = currentOf("URX22");
-    const at = await unit("URX22", deviceValuesOf(params), { holdRegistrations: true, registrationResponses: { [`${LOCK}?operation=unregist`]: 403 } });
-    const interrupt = interrupts();
-    const pending = urx(["settings", "apply", file(fileBytes(chunkBytes("CURRENT", params))), "--json"], at.listPort, { interrupts: interrupt });
-    await vi.waitFor(() => expect(at.requests).toContain(`<id-a> post ${LOCK}?operation=regist`));
-    interrupt.send();
-    const timer = setInterval(() => at.answerHeld(), 10);
-    const result = await pending;
-    clearInterval(timer);
-    expect(result.exit).toBe(130);
-    expect(records(result.stdout)[0]?.error?.code).toBe("interrupted");
-    expect(result.stderr.split("\n").filter((line) => line.startsWith("urx: also: device_rejected:"))).toHaveLength(1);
-    expect(writesOf(at.requests)).toEqual([]);
-  }, 30_000);
 
   it("fail the line of a missing file, keep the earlier result and leave the later lines unrun", async () => {
     const at = await unit("URX22", { "139:0:0": -600 });

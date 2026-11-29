@@ -186,14 +186,17 @@ export class ApplyCommand {
   }
 
   async #apply(run: CommandRun, context: OperationContext, plan: CurrentPlan, guard: ConsoleLockGuard, pending?: PendingEffects): Promise<void> {
+    const since = run.mark();
     const applied = await run.interruption.race(applyCurrent(context, plan, { guard, dryRun: this.dryRun, ...(pending === undefined ? {} : { pending }) }));
     if (applied === ABANDONED) return;
     this.#applied = applied;
     // The cancellation a Ctrl+C asked for is that Ctrl+C, already the stop.
     const asked = (code: string) => code === "interrupted" && run.interruption.interrupted;
     // The import's own stop, a cause found after it, then the rate observation's failed release, each once (E3):
-    // the release is told apart from the stop by where it failed, not by its code.
-    if (applied.stop !== null && !asked(applied.stop)) run.stop(failure(applied.stop as CauseCode));
+    // the release is told apart from the stop by where it failed, not by its code. A stop the Ctrl+C did not cause
+    // came before that Ctrl+C reached the import, though the import returned after it, releasing its rate
+    // observation: it stays the first.
+    if (applied.stop !== null && !asked(applied.stop)) run.stopBefore(failure(applied.stop as CauseCode), since);
     if (applied.later !== null && !asked(applied.later.code)) run.stop(laterFailure(applied.later));
     if (applied.cleanup !== null) run.stop(failure(applied.cleanup as CauseCode));
   }

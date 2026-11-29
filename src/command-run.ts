@@ -5,7 +5,7 @@
 
 import type { Diagnostics, Stage } from "./diagnostics.js";
 import { ABANDONED, type CommandInterruption } from "./interrupts.js";
-import { cleanupFailureOf, operationFailureOf, type OperationFailure } from "@urx/device-control/operations";
+import { operationFailureOf, type OperationFailure } from "@urx/device-control/operations";
 import { failure, failureLine, laterFailure, operationFailure, stderrFailure, stdoutFailure as stdoutFailureOf } from "./messages.js";
 import { writeChunksWithDeadline, type OutputFailure, type OutputStream } from "./output.js";
 import { baseExitCode, EXIT, jsonLinePieces, type CauseCode, type ResultError } from "./result.js";
@@ -23,6 +23,18 @@ class Stops {
   stop(error: ResultError): void {
     if (this.#first === null) this.#first = error;
     else this.#later.push(error);
+  }
+
+  /** `error` placed before the stops from `index` on, in the order found. */
+  stopBefore(error: ResultError, index: number): void {
+    const all = this.all();
+    if (index >= all.length) {
+      this.stop(error);
+      return;
+    }
+    all.splice(index, 0, error);
+    this.#first = all[0] as ResultError;
+    this.#later.splice(0, this.#later.length, ...all.slice(1));
   }
 
   /** Every stop, in the order found. */
@@ -77,6 +89,16 @@ export class CommandRun {
   }
 
   /**
+   * A stop an operation found before a Ctrl+C reached it, though that Ctrl+C
+   * was recorded first while the operation still ran its cleanup: it goes
+   * before the stops found since `since`, a mark taken when the operation
+   * started, so the first stopping cause stays first (E3).
+   */
+  stopBefore(error: ResultError, since: number): void {
+    this.#stops.stopBefore(error, since);
+  }
+
+  /**
    * A stage event in the diagnostics. Standard error that stops accepting
    * lines is an output failure: it stops the command (U5).
    */
@@ -101,18 +123,25 @@ export class CommandRun {
     return this.#stops.all();
   }
 
-  /** An operation's failure as a stop: its cause, or an internal error for anything else. */
+  /**
+   * An operation's failure as a stop: its cause, or an internal error for
+   * anything else. The cancellation a Ctrl+C asked for is that Ctrl+C,
+   * already the stop. A cause found after it, and the release a Console Lock
+   * guard could not make after its registration failed (its `progress.cleanup`
+   * code), are reported beside it once each (E3). A failed release's own
+   * cleanup is that release's failure, which is the stop already.
+   */
   stopWith(error: unknown): void {
     const operation = operationFailureOf(error);
     if (operation === undefined) {
       this.#stops.stop({ code: "internal_error", message: "An internal error occurred." });
       return;
     }
-    this.#stops.stop(operationFailure(operation as OperationFailure));
-    // A cause found after it, and what the operation's own cleanup could not undo, once each beside it (E3).
-    if (operation.later !== undefined) this.#stops.stop(laterFailure(operation.later));
-    const cleanup = cleanupFailureOf(operation.progress);
-    if (cleanup !== undefined && (cleanup.code !== operation.later?.code || cleanup.phase !== operation.later?.phase)) this.#stops.stop(laterFailure(cleanup));
+    const asked = (code: string) => code === "interrupted" && this.#interruption.interrupted;
+    if (!asked(operation.code)) this.#stops.stop(operationFailure(operation as OperationFailure));
+    if (operation.later !== undefined && !asked(operation.later.code)) this.#stops.stop(laterFailure(operation.later));
+    const cleanup = (operation.progress as { readonly cleanup?: unknown } | null)?.cleanup;
+    if (typeof cleanup === "string") this.#stops.stop(failure(cleanup as CauseCode));
   }
 
   /** Standard output's failure, once the result or a watch row could not be written; nothing is written to it after. */
