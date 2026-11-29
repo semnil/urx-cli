@@ -160,6 +160,9 @@ jobs:
   coverage:
     needs: [typescript]
     runs-on: ubuntu-latest
+    # A failure anywhere in this job fails a pull request, where `ci-required` requires it,
+    # and leaves a push to main's run green, as its upload step does.
+    continue-on-error: ${{ github.event_name != 'pull_request' }}
     permissions:
       contents: read
       id-token: write
