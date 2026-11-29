@@ -426,6 +426,8 @@ class SelfTestCommand {
   #baseline = 0;
   /** Each item by its setting and target, for the values that decide which settings the unit drives. */
   #byKey = new Map<string, Item>();
+  /** The levels and gains the run writes to their lowest value first. */
+  #silence: readonly Item[] = [];
   /** Whether the recorder has read other than `stopped` since the capture. */
   #recording = false;
   /** The count of setting writes sent, for the controls read again before a setting they may drive is written. */
@@ -708,6 +710,15 @@ class SelfTestCommand {
     return false;
   }
 
+  /** Whether every level and gain the run floors holds its lowest value by the newest the run saw of it: a read, or a later notification. */
+  #floored(): boolean {
+    return this.#silence.every((item) => {
+      if (item.observation === undefined) return false;
+      const latest = this.#latest(item, item.observation);
+      return latest.known && same(latest.value, item.test?.planned);
+    });
+  }
+
   /** Takes a read sent at event `at` as what the item holds: its value in the form a write takes. */
   #observe(item: Item, at: number, read: unknown): void {
     item.current = writeValueOf(item, read);
@@ -810,6 +821,11 @@ class SelfTestCommand {
     for (const item of batch) {
       // After a lock or a Ctrl+C the next write is refused, and its refusal is the run's stop.
       if (run.first() !== null) return false;
+      // No test write is sent once a floored level or gain is known to have left its lowest value: the run stops there.
+      if (testing && phase !== "silence" && !this.#floored()) {
+        run.stop({ code: "precondition_failed", message: "An output level, a bus master or an input gain was notified above its lowest value, so the run stopped before its next test write; nothing was written back." });
+        return false;
+      }
       // Nothing is written that the unit drives, nor a recorder source once the recorder has left stopped: a test write is
       // then not made, and a write back is left owed.
       const stopped = item.setting === "recorder.source" ? await this.#recorderStopped(run, context, phase) : true;
@@ -1022,7 +1038,8 @@ class SelfTestCommand {
     // Silence first, each level or gain read back at its lowest value before anything that can make a sound is written.
     if (!(await this.#phase(run, context, "silence", silence, "test"))) return;
     const owedBack = (item: Item) => item.written || this.#unrestored(item);
-    if (!silence.every((item) => item.written && item.verdict === null && same(item.current, item.test?.planned))) {
+    this.#silence = silence;
+    if (!silence.every((item) => item.written && item.verdict === null) || !this.#floored()) {
       if (!(await this.#phase(run, context, "unsilence", silence.filter(owedBack), "back"))) return;
       run.stop({ code: "precondition_failed", message: "An output level, a bus master or an input gain did not read back at its lowest value, so no other setting was written; the levels were written back." });
       return;

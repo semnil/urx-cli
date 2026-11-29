@@ -366,6 +366,58 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     expectAsRead(state(), values);
   });
 
+  it("writes the levels back and nothing else when one is notified above its lowest value after its read", async () => {
+    const values = { ...fullUnit("URX22"), "725:0:0": 50 };
+    const silence = keysOf("URX22", SILENCE_SETTINGS);
+    // The phones level's read after its floor write is answered at its lowest value; the unit then raises it to 3 and notifies it.
+    let levelReads = 0;
+    const { peer } = await unit("URX22", values, {
+      onRead: (key, parameters) => {
+        if (key !== "725:0:0" || ++levelReads !== 2) return;
+        queueMicrotask(() => {
+          (parameters as Map<string, number | string>).set("725:0:0", 30);
+          peer?.notify("<id-a>", "/vd/parameters/725:0:0", 30);
+        });
+      },
+    });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(1);
+    const record = result(run.stdout);
+    expect(levelReads).toBeGreaterThanOrEqual(2);
+    expect(record.error).toMatchObject({ code: "precondition_failed" });
+    const writes = writesOf(peer.requests);
+    expect(writes.length).toBeGreaterThan(0);
+    expect(writes.every((key) => silence.has(key))).toBe(true);
+  });
+
+  it("stops before its next test write once a floored level is notified above its lowest value", async () => {
+    const values = { ...fullUnit("URX22"), "725:0:0": 50 };
+    const oneKnob = keyOf("URX22", "channel.comp.one-knob.on", { channel: 1 }) as string;
+    const threshold = keyOf("URX22", "channel.comp.threshold", { channel: 1 }) as string;
+    // The 1-knob's reads: the capture, its round trip's two, then the one before the Threshold's test write, while
+    // which the unit raises the phones level to 3 and notifies it.
+    let oneKnobReads = 0;
+    let before = -1;
+    const { peer, writes } = await unit("URX22", values, {
+      onRead: (key, parameters) => {
+        if (key !== oneKnob || ++oneKnobReads !== 4) return;
+        before = writes.length;
+        (parameters as Map<string, number | string>).set("725:0:0", 30);
+        peer?.notify("<id-a>", "/vd/parameters/725:0:0", 30);
+      },
+    });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(6);
+    const record = result(run.stdout);
+    expect(record.error).toMatchObject({ code: "precondition_failed" });
+    expect(before).toBeGreaterThan(0);
+    // The notification reaches the run with the read's answer or just after; at most the write then being sent, the
+    // Threshold's, follows it.
+    expect(writes.slice(before).map((write) => write.key).every((key) => key === threshold)).toBe(true);
+    expect(writes.length - before).toBeLessThanOrEqual(1);
+    expect((record.data.restore_lines as string[]).length).toBeGreaterThan(0);
+  });
+
   it("writes no setting whose write changes others when any setting could not be read", async () => {
     const pan = keyOf("URX22", "channel.pan", { channel: 1 }) as string;
     const values = { ...fullUnit("URX22"), [pan]: undecodable("URX22", "channel.pan", { channel: 1 }) };
