@@ -43,11 +43,25 @@ function file(text: string | Buffer): string {
   return path;
 }
 
-async function urx(args: string[], listPort: number, options: { readonly interrupts?: ReturnType<typeof interrupts> } = {}) {
+interface Options {
+  readonly interrupts?: ReturnType<typeof interrupts>;
+  /** Called with each standard-output write and its index before it completes; an error fails that write. */
+  readonly stdout?: (chunk: string, index: number) => Error | null;
+}
+
+async function urx(args: string[], listPort: number, options: Options = {}) {
   const { main } = (await import(new URL("main.js", dist).href)) as typeof import("../src/main.js");
   const { BUILD_INFO } = (await import(new URL("build-info.js", dist).href)) as typeof import("../src/build-info.js");
   const chunks = { stdout: [] as string[], stderr: [] as string[] };
-  const stream = (name: "stdout" | "stderr") => ({ write: (chunk: string, done: (error?: Error | null) => void) => (chunks[name].push(chunk), done(null), true) });
+  let writes = 0;
+  const stream = (name: "stdout" | "stderr") => ({
+    write: (chunk: string, done: (error?: Error | null) => void) => {
+      const error = name === "stdout" ? (options.stdout?.(chunk, writes++) ?? null) : null;
+      if (error === null) chunks[name].push(chunk);
+      done(error);
+      return error === null;
+    },
+  });
   const exit = await main(args, {
     stdout: stream("stdout"),
     stderr: stream("stderr"),
@@ -239,5 +253,93 @@ describe("a command file (B1, B2, O3, O14, J1)", () => {
     const run = await urx(["run", file("channel on get --channel 1\nchannel on set --channel 1 --value off\n")], at.listPort);
     expect(run.exit).toBe(0);
     expect(run.stdout).toMatch(/^channel 1: on \(observed [^)]+\)\nchannel 1: off accepted\nrun: 2 succeeded, 0 failed, 0 not run\n$/);
+  });
+});
+
+describe("a Ctrl+C, or a failed write, while the output is written (E1, O14, U5)", () => {
+  const parameters = { "140:0:0": 1, "140:0:1": 1, "140:0:2": 1 };
+
+  it("keep a line whose result was decided as it was, and stop before the next line, at a Ctrl+C while that result is written", async () => {
+    for (const first of ["channel on get --channel 1", "channel on set --channel 1 --value on"]) {
+      const at = await unit({ parameters });
+      const interrupt = interrupts();
+      const run = await urx(["run", file(`${first}\nchannel on get --channel 2\n`), "--json"], at.listPort, {
+        interrupts: interrupt,
+        stdout: (_chunk, index) => {
+          if (index === 0) interrupt.send();
+          return null;
+        },
+      });
+      expect(run.exit, first).toBe(130);
+      const lines = records(run.stdout);
+      expect(lines[0], first).toMatchObject({ type: "result", data: { line: 1 }, error: null });
+      expect(lines.at(-1), first).toMatchObject({
+        type: "summary",
+        data: { commands: [{ line: 1, outcome: "succeeded" }, { line: 2, outcome: "not_run" }], failure_line: null },
+        error: { code: "interrupted" },
+      });
+      expect(at.requests, first).not.toContain(get("140:0:1"));
+      await at.close();
+      peer = undefined;
+    }
+  });
+
+  it("exit 130 at a Ctrl+C while the summary is written, whatever the summary says", async () => {
+    const at = await unit({ parameters });
+    for (const [text, summary] of [
+      ["channel on get --channel 1\nchannel on get --channel 2\n", 2],
+      ["# nothing\n", 0],
+      ["channel on get --channel 1\nfrobnicate\n", 0],
+    ] as const) {
+      const interrupt = interrupts();
+      const run = await urx(["run", file(text), "--json"], at.listPort, {
+        interrupts: interrupt,
+        stdout: (_chunk, index) => {
+          if (index === summary) interrupt.send();
+          return null;
+        },
+      });
+      expect(run.exit, text).toBe(130);
+      expect(records(run.stdout).at(-1)?.type, text).toBe("summary");
+    }
+  });
+
+  it("keep exit 6 after an earlier line's success when a later result or the summary cannot be written, and exit 1 without one (E1)", async () => {
+    const at = await unit({ parameters });
+    const closed = () => Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+    for (const [text, failing, exit] of [
+      // The second line's result, after an accepted write.
+      ["channel on set --channel 1 --value on\nchannel on get --channel 2\n", 1, 6],
+      // The summary, after two lines that succeeded.
+      ["channel on get --channel 1\nchannel on get --channel 2\n", 2, 6],
+      // The first line's own result: nothing succeeded before it.
+      ["channel on get --channel 1\nchannel on get --channel 2\n", 0, 1],
+      // The summary of a file of comments.
+      ["# nothing\n", 0, 1],
+    ] as const) {
+      const run = await urx(["run", file(text), "--json"], at.listPort, { stdout: (_chunk, index) => (index === failing ? closed() : null) });
+      expect(run.exit, `${failing}: ${text}`).toBe(exit);
+      expect(run.stderr, `${failing}: ${text}`).toContain("output_error");
+    }
+  });
+
+  it("cancel the connection's operations once at a Ctrl+C, however many lines ran before it (U5)", async () => {
+    const at = await unit({ parameters, holdReads: ["/vd/parameters/140:0:2"] });
+    const { AddonTransport } = (await import(new URL("native/transport.js", dist).href)) as typeof import("../src/native/transport.js");
+    const cancels = vi.spyOn(AddonTransport.prototype, "cancelAll");
+    try {
+      const interrupt = interrupts();
+      const pending = urx(["run", file("channel on get --channel 1\nchannel on get --channel 2\nchannel on get --channel 3\n"), "--json"], at.listPort, { interrupts: interrupt });
+      await vi.waitFor(() => expect(at.requests).toContain(get("140:0:2")));
+      interrupt.send();
+      const timer = setInterval(() => at.answerHeld(), 10);
+      const run = await pending;
+      clearInterval(timer);
+      expect(run.exit).toBe(130);
+      expect(records(run.stdout).at(-1)).toMatchObject({ data: { failure_line: 3 }, error: { code: "interrupted" } });
+      expect(cancels).toHaveBeenCalledTimes(1);
+    } finally {
+      cancels.mockRestore();
+    }
   });
 });

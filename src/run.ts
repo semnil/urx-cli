@@ -116,9 +116,11 @@ export async function runFile(io: SettingIo, request: RunRequest, json: boolean)
   if (interruption.interrupted) exit = EXIT.interrupted;
   else if (error !== null && exit === EXIT.success) exit = baseExitCode((error as ResultError).code);
 
+  // A line that succeeded makes a later failure, a failed write of the summary included, a partial success (E1).
+  const partial = [...outcomes.values()].includes("succeeded");
   if (stdoutBroken || interruption.abandoned) {
     for (const stop of later) await diagnostics.additional(stop);
-    return interruption.abandoned ? EXIT.interrupted : exit === EXIT.success ? EXIT.failure : exit;
+    return interruption.interrupted || interruption.abandoned ? EXIT.interrupted : exit === EXIT.success ? (partial ? EXIT.partial : EXIT.failure) : exit;
   }
   const commands = inventory === null ? null : inventory.map((line) => ({ line, outcome: outcomes.get(line) as LineOutcome }));
   const summary = { type: "summary" as const, command: "run", data: { mode, device: device === null ? null : { id: device.id, model: device.model }, commands, failure_line: failureLine_ }, error };
@@ -128,9 +130,10 @@ export async function runFile(io: SettingIo, request: RunRequest, json: boolean)
   for (const stop of later) await diagnostics.additional(stop);
   if (written !== null) {
     await diagnostics.line(failureLine({ code: written, message: written === "output_timeout" ? "Standard output did not accept the output within 5 seconds." : "Standard output could not be written." }));
-    return interruption.interrupted ? EXIT.interrupted : EXIT.failure;
+    return interruption.interrupted ? EXIT.interrupted : partial ? EXIT.partial : EXIT.failure;
   }
-  return exit;
+  // A Ctrl+C while the summary was written sets the exit code alone (E1).
+  return interruption.interrupted ? EXIT.interrupted : exit;
 }
 
 /** A summary for a person (O14): the counts, and the line that failed. */
@@ -192,14 +195,19 @@ async function runLines(
     );
     const own = lineRun.first();
     if (lineRun.outputFailure !== null) stdoutBroken = true;
-    if (own === null && lineExit === EXIT.success && !stdoutBroken) {
+    // A line whose result was decided without a failure and written succeeded, though a Ctrl+C came while it was
+    // written: that Ctrl+C stops the run before the next line, and is the run's, not this line's (E1, O14).
+    const interruptedAfter = lineExit === EXIT.interrupted && interruption.interrupted && !interruption.abandoned;
+    if (own === null && !stdoutBroken && (lineExit === EXIT.success || interruptedAfter)) {
       outcomes.set(line, "succeeded");
       succeeded = true;
       continue;
     }
     outcomes.set(line, "failed");
     failed = { line, error: own ?? { code: "internal_error", message: "An internal error occurred." } };
-    exit = lineExit;
+    // After an earlier line's success, a failure that is no interruption, a failed write of this line's result
+    // included, is a partial success (E1).
+    exit = lineExit !== EXIT.interrupted && succeeded ? EXIT.partial : lineExit;
     break;
   }
   // Assigned by a line's first write, which TypeScript cannot follow into the closure.
