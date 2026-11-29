@@ -437,9 +437,28 @@ describe("the oscillator, device, integration, panel, scene and recorder setting
     expect([parseValue(selection, "channel-3-right"), parseValue(selection, "")]).toEqual(["channel-3-right", ""]);
     expect([valueJson(selection, "unmapped"), valueText(selection, "channel-5-left")]).toEqual(["unmapped", "channel-5-left"]);
     expect(settingValueHelp("panel.stereo-selection")).toEqual({
-      value: "channel-N-left or channel-N-right, where N is a fixed stereo channel by its first number: 3, 5, 7, 9 on URX22; 5, 7, 9, 11 on URX44; 5, 7, 9, 11 on URX44V; a read can also be unmapped",
+      value: "channel-N-left or channel-N-right, where N is a fixed stereo channel by its first number: 3, 5, 7, 9 on URX22; 5, 7, 9, 11 on URX44; 5, 7, 9, 11 on URX44V; or unmapped, for any other selection, which this command does not name",
       placeholder: "channel-<n>-left|right",
     });
+  });
+
+  it("write a panel selection from --channel and --side, with no --value, and say what a read gives (F13-L-A)", () => {
+    const set = renderHelp(["panel", "stereo-selection", "set"], "one-shot");
+    expect(set).toContain("Usage: urx panel stereo-selection set --channel <n> --side left|right [--device <device-id>] [--json] [--verbose] [--dry-run]\n");
+    expect(set).not.toContain("--value");
+    expect(set).toContain(
+      "--channel <n>         The fixed stereo channel to select, by its first number: 3, 5, 7, 9 on URX22; 5, 7, 9, 11 on URX44 and URX44V. A mono channel is refused as unsupported; a stereo channel's second number, or a channel the model lacks, as invalid\n",
+    );
+    expect(set).toContain("\nA write changes the LCD's selection only, no audio setting and no other command's target; an accepted write does not show which page the LCD shows.\n");
+    for (const verb of ["get", "watch"]) {
+      const read = renderHelp(["panel", "stereo-selection", verb], "one-shot");
+      expect(read, verb).toContain(
+        "\nA read gives channel-N-left or channel-N-right, where N is a fixed stereo channel by its first number: 3, 5, 7, 9 on URX22; 5, 7, 9, 11 on URX44; 5, 7, 9, 11 on URX44V; or unmapped, for any other selection, which this command does not name.\n",
+      );
+      // A read takes no target: the selection is the unit's one.
+      expect(read, verb).not.toContain("--channel");
+    }
+    expect(parse(["panel", "stereo-selection", "get", "--channel", "5"], "one-shot").kind).toBe("error");
   });
 
   it("say what a write reads first, and the models a setting is on, from the shared rule (F11-C-A, F11-U-A)", () => {

@@ -279,6 +279,8 @@ export class SettingCommand {
   readonly #requested: unknown;
   /** Whether the value goes to urx-device as given, unread: for a target no model has. */
   readonly #unread: boolean;
+  /** The target the result shows (O10): a panel selection's write shows the channel and side it selects (F13-L-A). */
+  readonly #shown: Target | null;
 
   device: VerifiedDevice | null = null;
   #reading: Reading<unknown> | null = null;
@@ -334,6 +336,7 @@ export class SettingCommand {
     this.where = target === null ? command : Object.keys(target).length === 0 ? binding.path.join(" ") : targetText(target);
     let requested: unknown = undefined;
     let unread = false;
+    let shown: Target | null = target;
     // A knob assignment's three strings, as given (F12-K-A): urx-device takes or refuses the triple.
     const knob = binding.target === "knob";
     this.knob = knob;
@@ -343,6 +346,17 @@ export class SettingCommand {
       const given = requested as Readonly<Record<string, unknown>>;
       const listed = KNOB_RULE.triples.some(([name, first, second]) => given.function === name && given.parameter1 === first && given.parameter2 === second);
       if (!listed) refuse({ code: "invalid_input", message: `--function, --parameter1 and --parameter2 are not one of the assignments \`${command}\` takes.` });
+    } else if (verb === "set" && binding.selection === true) {
+      // The channel and side to select, as their token (F13-L-A): urx-device maps it on the model, or refuses it.
+      const channel = numberOf(request.arguments.get("channel"));
+      const side = request.arguments.get("side");
+      shown = null;
+      if (channel === undefined) refuse({ code: "invalid_input", message: "--channel takes a channel number." });
+      else if (side !== "left" && side !== "right") refuse({ code: "invalid_input", message: "--side takes left or right." });
+      else {
+        requested = `channel-${channel}-${side}`;
+        shown = { channel, side };
+      }
     } else if (verb === "set") {
       const text = request.arguments.get("value") as string;
       // An identifier is ASCII digits only (F11-U-A): `139.0`, `-0` and `+1` are no index, though decimal text reads them.
@@ -363,6 +377,7 @@ export class SettingCommand {
     }
     this.#requested = requested;
     this.#unread = unread;
+    this.#shown = shown;
     this.refusal = refusal;
   }
 
@@ -513,13 +528,13 @@ export class SettingCommand {
 
   /** The result's data and human text for the decided `error` (O10–O13, O15). */
   outcome(error: ResultError | null): Outcome {
-    const { binding, verb, knob, where, dryRun, target } = this;
+    const { binding, verb, knob, where, dryRun } = this;
     const rule = this.#rule;
     const reading = this.#reading;
     const plan = this.#plan;
     const present = (value: unknown) => this.#present(value);
     const device = this.device;
-    const base = { mode: dryRun ? "dry_run" : "execute", device: device === null ? null : { id: device.id, model: device.model }, target };
+    const base = { mode: dryRun ? "dry_run" : "execute", device: device === null ? null : { id: device.id, model: device.model }, target: this.#shown };
     if (verb === "watch") {
       // The terminal result carries the counts and no value (O15); a composite setting, the component a failed read stopped at (O12).
       const omitted = this.#watching?.omitted ?? 0;

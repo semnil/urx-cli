@@ -308,7 +308,7 @@ export function ruleHelp(rule: Supported): { readonly value: string; readonly pl
     case "stereo-selection": {
       const byModel = MODELS.map((model) => `${STEREO_CHANNELS[model].join(", ")} on ${model}`);
       return {
-        value: `channel-N-left or channel-N-right, where N is a fixed stereo channel by its first number: ${byModel.join("; ")}; a read can also be ${rule.unmapped}`,
+        value: `channel-N-left or channel-N-right, where N is a fixed stereo channel by its first number: ${byModel.join("; ")}; or ${rule.unmapped}, for any other selection, which this command does not name`,
         placeholder: "channel-<n>-left|right",
       };
     }
