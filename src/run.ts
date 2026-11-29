@@ -187,9 +187,9 @@ async function runLines(
       // The file is read, checked and planned as its line runs; a failure is this line's (F18-U-B).
       await setting.capture(lineRun);
       setting.plan(lineRun, (setting.device as VerifiedDevice).model);
-      await setting.execute(lineRun, transport, { guard });
-      // A dry run's later lines are planned after every write this one planned and did not send (O13, W4).
-      if (dryRun) for (const step of setting.planned) effects.add(step);
+      // A dry run's application is previewed after the earlier lines' unsent writes, and adds its own for the later
+      // lines (O13, W4).
+      await setting.execute(lineRun, transport, { guard, ...(dryRun ? { pending: effects } : {}) });
     } else {
       const shared: SharedRun = {
         guard,

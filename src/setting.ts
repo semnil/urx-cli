@@ -18,6 +18,7 @@ import {
   type CompositeReadProgress,
   type CompositeStep,
   type OperationFailure,
+  type PendingEffects,
   type Reading,
   type UnverifiedCondition,
   type VerifiedPlan,
@@ -251,6 +252,8 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
 export interface SharedRun {
   guard(): Promise<ConsoleLockGuard | null>;
   readonly affected?: ReadonlySet<UnverifiedCondition>;
+  /** A dry run's earlier unsent writes, for a settings application to read and add its own steps to (O13). */
+  readonly pending?: PendingEffects;
 }
 
 /**
