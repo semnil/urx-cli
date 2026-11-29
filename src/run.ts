@@ -4,7 +4,6 @@
 // of every line's outcome at the end. The first failure stops the lines after
 // it. The file is read once: what runs is what was checked.
 
-import { dirname } from "node:path";
 import { ConsoleLockGuard, OperationContext, PendingEffects } from "@urx/device-control/operations";
 import { ApplyCommand } from "./apply.js";
 import { parse } from "./cli/parse.js";
@@ -76,7 +75,7 @@ export async function runFile(io: SettingIo, request: RunRequest, json: boolean)
       // A settings file is read when its line runs (F18-U-B), a relative path from the command file's folder (T2).
       const setting =
         found === undefined
-          ? new ApplyCommand(parsed.positional as string, dryRun, dirname(request.file))
+          ? new ApplyCommand(parsed.positional as string, dryRun, request.file)
           : new SettingCommand({ binding: found.binding, verb: found.verb, arguments: parsed.arguments }, dryRun);
       if (setting.refusal !== null) {
         fail({ code: setting.refusal.code, message: `Line ${line}: ${setting.refusal.message}` }, line);

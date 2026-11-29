@@ -7,7 +7,7 @@
 // outcome, and every known setting the file's values are not applied to,
 // with the reason.
 
-import { isAbsolute, sep } from "node:path";
+import { posix, win32 } from "node:path";
 import { isModel, parseUrxf, URXF_MAX_BYTES, UrxfError, type SettingId, type UrxfFault, type UrxfFile } from "@urx/device-control/catalog";
 import {
   applyCurrent,
@@ -94,13 +94,12 @@ export class ApplyCommand {
   #applied: ApplyResult | null = null;
 
   /**
-   * `path` is the file as given; a relative one is taken from `base`, a
-   * command file's folder (T2), else the working directory. It is joined as
-   * text, its `..` and links left to the system to follow, so a path opens
-   * the file it opens when given alone.
+   * `path` is the file as given; a command file's line takes it from that
+   * file's folder (`commandFile`, T2), as `fromCommandFile` does, and a path
+   * given alone from the working directory.
    */
-  constructor(path: string, dryRun: boolean, base?: string) {
-    this.#path = base === undefined || isAbsolute(path) ? path : `${base}${sep}${path}`;
+  constructor(path: string, dryRun: boolean, commandFile?: string) {
+    this.#path = commandFile === undefined ? path : fromCommandFile(path, commandFile);
     this.dryRun = dryRun;
     this.refusal = path === "" || path.includes("\0") ? { code: "invalid_input", message: "The settings file path is empty or holds a NUL character." } : null;
   }
@@ -275,6 +274,22 @@ export class ApplyCommand {
     if (steps.some((step) => step.outcome === "uncertain")) return error.code === "interrupted" ? EXIT.interrupted : EXIT.uncertain;
     return baseExitCode(error.code);
   }
+}
+
+/**
+ * The path a command file's line names, from the command file's folder (T2),
+ * as the system opens that path given alone from the folder. On Windows, whose
+ * paths Node resolves before opening them (`..` taken off as text), it is
+ * resolved with Windows' rules against the folder of the command file as Node
+ * resolves that file (`C:run.urx` from drive C's current folder): a
+ * drive-relative path such as `C:setup.urxf` is taken from the folder when it
+ * is on drive C, and one from the root such as `\setup.urxf` from the root of
+ * the folder's drive. Elsewhere a relative path is joined to the folder as
+ * text, its `..` and links left to the system to follow.
+ */
+export function fromCommandFile(path: string, commandFile: string, platform: string = process.platform, cwd: string = process.cwd()): string {
+  if (platform === "win32") return win32.resolve(win32.dirname(win32.resolve(cwd, commandFile)), path);
+  return posix.isAbsolute(path) ? path : `${posix.dirname(commandFile)}/${path}`;
 }
 
 export interface ApplyRequest {
