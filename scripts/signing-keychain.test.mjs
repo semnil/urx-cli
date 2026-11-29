@@ -119,6 +119,16 @@ describe.skipIf(process.platform === "win32")("the signing keychain", () => {
     }
   });
 
+  it("stops before touching a keychain, naming nothing, when the name holds a line break", () => {
+    for (const identity of [`${IDENTITY}\n`, `${HASH}\n`, `${IDENTITY}\r\n`, `${IDENTITY}\r`, `${IDENTITY}\n${OTHER}`, `\n${IDENTITY}`]) {
+      const { result, lines, githubEnv } = run({ identity, held: [[HASH, IDENTITY], [OTHER_HASH, OTHER]] });
+      expect(result.status, JSON.stringify(identity)).toBe(1);
+      expect(result.stderr).toContain("MACOS_SIGNING_IDENTITY holds a line break");
+      expect(lines).toEqual([]);
+      expect(readFileSync(githubEnv, "utf8")).toBe("");
+    }
+  });
+
   it("stops before touching a keychain when a secret is missing", () => {
     for (const name of ["MACOS_SIGNING_CERT", "MACOS_SIGNING_CERT_PASSWORD"]) {
       const { result, lines } = run({ unset: name });

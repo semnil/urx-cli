@@ -25,6 +25,13 @@ for name in MACOS_SIGNING_CERT MACOS_SIGNING_CERT_PASSWORD RUNNER_TEMP GITHUB_EN
   fi
 done
 named="${MACOS_SIGNING_IDENTITY:-}"
+# One identity on one line: what is matched below and written to GITHUB_ENV, a file of lines.
+case "${named}" in
+  *$'\n'* | *$'\r'*)
+    echo "signing-keychain: MACOS_SIGNING_IDENTITY holds a line break; it names one identity" >&2
+    exit 1
+    ;;
+esac
 
 keychain="${RUNNER_TEMP}/urx-signing.keychain-db"
 certificate="${RUNNER_TEMP}/urx-signing.p12"
