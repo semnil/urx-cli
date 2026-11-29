@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { appendFileSync, chmodSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -42,10 +41,12 @@ const write = (root, path, contents) => {
 const IDENTITY = "Developer ID Application: Example Developer (ABCDE12345)";
 const NODE_IDENTITY = "Developer ID Application: Node.js Foundation (HX7739G8FX)";
 const OTHER_IDENTITY = "Developer ID Application: Someone Else (ZZZZZ99999)";
-/** The certificate of `identity` as the fake codesign writes it out, and its SHA-1 hash, by which an identity can be named. */
+/** The certificate of `identity` as the fake codesign writes it out. */
 const certificate = (identity) => `certificate of ${identity}`;
-const hashOf = (identity) => createHash("sha1").update(certificate(identity)).digest("hex").toUpperCase();
-const IDENTITY_HASH = hashOf(IDENTITY);
+// The SHA-1 fingerprints of those certificates, the form in which `security find-identity` lists an identity
+// and codesign takes one, worked out once rather than by the code under test.
+const IDENTITY_HASH = "5491CA8B54C22A3DA35CF48C9FD14B4480BDE060";
+const OTHER_HASH = "7C13368679634275C34D25A88DF46CB9D91A127A";
 const INPUTS = JSON.parse(readFileSync(new URL("../build-inputs.json", import.meta.url), "utf8"));
 const COMMIT = "a".repeat(40);
 /** What the bundle has to be of: the commit, and the Node archive build-inputs.json records with its signer. */
@@ -125,8 +126,8 @@ describe("signatures as codesign shows them", () => {
     const developerId = { ...signatureOf(DEVELOPER_ID_DISPLAY), leafHash: IDENTITY_HASH };
     expect(signatureProblems(developerId, expected)).toEqual([]);
     expect(signatureProblems(developerId, { ...expected, identity: IDENTITY_HASH.toLowerCase() })).toEqual([]);
-    const other = { ...signatureOf(DEVELOPER_ID_DISPLAY.replace(IDENTITY, OTHER_IDENTITY)), leafHash: hashOf(OTHER_IDENTITY) };
-    expect(signatureProblems(other, expected)).toEqual([`it is signed by ${OTHER_IDENTITY} (certificate ${hashOf(OTHER_IDENTITY)}), not ${IDENTITY_HASH}`]);
+    const other = { ...signatureOf(DEVELOPER_ID_DISPLAY.replace(IDENTITY, OTHER_IDENTITY)), leafHash: OTHER_HASH };
+    expect(signatureProblems(other, expected)).toEqual([`it is signed by ${OTHER_IDENTITY} (certificate ${OTHER_HASH}), not ${IDENTITY_HASH}`]);
     expect(signatureProblems({ ...developerId, leafHash: undefined }, expected)).toEqual([`it is signed by ${IDENTITY}, not ${IDENTITY_HASH}`]);
   });
 
@@ -397,7 +398,7 @@ describe("the installer step (K41)", () => {
     for (const identity of [IDENTITY, IDENTITY_HASH]) {
       const tools = fakeTools();
       const other = installerTree({ identity: OTHER_IDENTITY });
-      expect(() => signInstaller(other.tree, signer({ identity, run: tools.run }), EXPECTED)).toThrow(`it is signed by ${OTHER_IDENTITY} (certificate ${hashOf(OTHER_IDENTITY)}), not ${identity}`);
+      expect(() => signInstaller(other.tree, signer({ identity, run: tools.run }), EXPECTED)).toThrow(`it is signed by ${OTHER_IDENTITY} (certificate ${OTHER_HASH}), not ${identity}`);
       expect(signs(tools)).toEqual([]);
     }
   });
@@ -414,7 +415,7 @@ describe("the installer step (K41)", () => {
     const { tree } = installerTree({ node: { ...NODE_SIGNATURE, runtime: false } });
     expect(() => signInstaller(tree, signer({ identity: IDENTITY, run: tools.run }), EXPECTED)).toThrow(`${join(tree, "urx-cli", "runtime", "node")}: it is not signed with the hardened runtime`);
     const other = installerTree({ node: { ...NODE_SIGNATURE, identity: OTHER_IDENTITY } });
-    expect(() => signInstaller(other.tree, signer({ identity: IDENTITY, run: tools.run }), EXPECTED)).toThrow(`it is signed by ${OTHER_IDENTITY} (certificate ${hashOf(OTHER_IDENTITY)}), not ${NODE_IDENTITY}`);
+    expect(() => signInstaller(other.tree, signer({ identity: IDENTITY, run: tools.run }), EXPECTED)).toThrow(`it is signed by ${OTHER_IDENTITY} (certificate ${OTHER_HASH}), not ${NODE_IDENTITY}`);
     const unsigned = installerTree({ node: null });
     writeFileSync(join(unsigned.tree, "urx-cli", "runtime", "node"), program("node"));
     expect(() => signInstaller(unsigned.tree, signer({ identity: IDENTITY, run: tools.run }), EXPECTED)).toThrow("is not the installer tree");
@@ -550,7 +551,7 @@ describe("the image step (K41, K20)", () => {
     const another = distribution();
     expect(() => signMade(another, { expected: { ...EXPECTED, commit: "c".repeat(40) } })).toThrow(`the bundle is of urx-cli ${COMMIT}, not of HEAD ${"c".repeat(40)}`);
     const other = distribution({ identity: OTHER_IDENTITY });
-    expect(() => signMade(other)).toThrow(`it is signed by ${OTHER_IDENTITY} (certificate ${hashOf(OTHER_IDENTITY)}), not ${IDENTITY}`);
+    expect(() => signMade(other)).toThrow(`it is signed by ${OTHER_IDENTITY} (certificate ${OTHER_HASH}), not ${IDENTITY}`);
     for (const made of [renamed, another, other]) expect(signs(made.tools)).toEqual([]);
   });
 
