@@ -4,7 +4,6 @@
 // of every line's outcome at the end. The first failure stops the lines after
 // it. The file is read once: what runs is what was checked.
 
-import { dirname } from "node:path";
 import { ConsoleLockGuard, OperationContext, PendingEffects } from "@urx/device-control/operations";
 import { ApplyCommand } from "./apply.js";
 import { parse } from "./cli/parse.js";
@@ -45,6 +44,8 @@ export async function runFile(io: SettingIo, request: RunRequest, json: boolean)
   let error: ResultError | null = null;
   let exit: number = EXIT.success;
   let stdoutBroken = false;
+  /** Whether the failed line's result reported a Ctrl+C, so the run's own stop for it is not reported again. */
+  let lineInterrupted = false;
   const fail = (cause: ResultError, line: number | null) => {
     error ??= cause;
     if (failureLine_ === null) failureLine_ = line;
@@ -76,7 +77,7 @@ export async function runFile(io: SettingIo, request: RunRequest, json: boolean)
       // A settings file is read when its line runs (F18-U-B), a relative path from the command file's folder (T2).
       const setting =
         found === undefined
-          ? new ApplyCommand(parsed.positional as string, dryRun, dirname(request.file))
+          ? new ApplyCommand(parsed.positional as string, dryRun, request.file)
           : new SettingCommand({ binding: found.binding, verb: found.verb, arguments: parsed.arguments }, dryRun);
       if (setting.refusal !== null) {
         fail({ code: setting.refusal.code, message: `Line ${line}: ${setting.refusal.message}` }, line);
@@ -111,6 +112,7 @@ export async function runFile(io: SettingIo, request: RunRequest, json: boolean)
           const result = await runLines(io, json, run, transport, settings, outcomes, dryRun);
           stdoutBroken = result.stdoutBroken;
           if (result.failed !== null) fail(result.failed.error, result.failed.line);
+          lineInterrupted = result.failed?.interrupted ?? false;
           exit = result.exit;
         }
       }
@@ -122,8 +124,9 @@ export async function runFile(io: SettingIo, request: RunRequest, json: boolean)
   // where no line failed; beside one, it is reported once on standard error (E3).
   const stops = run.stops();
   if (error === null && stops.length > 0) fail(stops[0] as ResultError, null);
-  // A Ctrl+C during a line is that line's error and the run's own stop too: it is reported once.
-  const later = stops.filter((stop) => stop !== error && !(stop.code === "interrupted" && (error as ResultError | null)?.code === "interrupted"));
+  // A Ctrl+C during a line is the run's own stop too, and that line's error or a failure beside it: it is reported once.
+  const reported = (error as ResultError | null)?.code === "interrupted" || lineInterrupted;
+  const later = stops.filter((stop) => stop !== error && !(stop.code === "interrupted" && reported));
   // The exit, by one precedence (E1): a Ctrl+C; else the failed line's own exit, which already counts an earlier
   // line's success as a partial success; else, for a failure of the run itself (the guard's release, the
   // connection's end) or a failed write of the summary, a partial success where a line succeeded and the cause's
@@ -149,6 +152,13 @@ export async function runFile(io: SettingIo, request: RunRequest, json: boolean)
   return interruption.interrupted ? EXIT.interrupted : exit;
 }
 
+/** The line that failed: its number, its error, and whether its result reported a Ctrl+C, as its error or beside it. */
+interface FailedLine {
+  readonly line: number;
+  readonly error: ResultError;
+  readonly interrupted: boolean;
+}
+
 /** A summary for a person (O14): the counts, and the line that failed. */
 function summaryText(commands: readonly { readonly outcome: LineOutcome }[] | null, line: number | null): string {
   if (commands === null) return "run: the command lines are unknown; nothing ran\n";
@@ -171,14 +181,14 @@ async function runLines(
   settings: readonly { readonly line: number; readonly setting: LineCommand }[],
   outcomes: Map<number, LineOutcome>,
   dryRun: boolean,
-): Promise<{ readonly failed: { readonly line: number; readonly error: ResultError } | null; readonly exit: number; readonly stdoutBroken: boolean }> {
+): Promise<{ readonly failed: FailedLine | null; readonly exit: number; readonly stdoutBroken: boolean }> {
   const { interruption, diagnostics } = io;
   const guardContext = new OperationContext(transport, (settings[0]?.setting.device as VerifiedDevice).model);
   interruption.onInterrupt((cause) => guardContext.cancel(cause));
   let opening: Promise<ConsoleLockGuard> | null = null;
   const effects = new PendingEffects();
   let succeeded = false;
-  let failed: { readonly line: number; readonly error: ResultError } | null = null;
+  let failed: FailedLine | null = null;
   let exit: number = EXIT.success;
   let stdoutBroken = false;
   for (const { line, setting } of settings) {
@@ -229,7 +239,11 @@ async function runLines(
       continue;
     }
     outcomes.set(line, "failed");
-    failed = { line, error: own ?? { code: "internal_error", message: "An internal error occurred." } };
+    failed = {
+      line,
+      error: own ?? { code: "internal_error", message: "An internal error occurred." },
+      interrupted: lineRun.stops().some((stop) => stop.code === "interrupted"),
+    };
     // After an earlier line's success, a failure that is no interruption, a failed write of this line's result
     // included, is a partial success (E1).
     exit = lineExit !== EXIT.interrupted && succeeded ? EXIT.partial : lineExit;

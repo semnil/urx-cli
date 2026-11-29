@@ -7,7 +7,7 @@
 // outcome, and every known setting the file's values are not applied to,
 // with the reason.
 
-import { isAbsolute, sep } from "node:path";
+import { posix, win32 } from "node:path";
 import { isModel, parseUrxf, URXF_MAX_BYTES, UrxfError, type SettingId, type UrxfFault, type UrxfFile } from "@urx/device-control/catalog";
 import {
   applyCurrent,
@@ -94,13 +94,12 @@ export class ApplyCommand {
   #applied: ApplyResult | null = null;
 
   /**
-   * `path` is the file as given; a relative one is taken from `base`, a
-   * command file's folder (T2), else the working directory. It is joined as
-   * text, its `..` and links left to the system to follow, so a path opens
-   * the file it opens when given alone.
+   * `path` is the file as given; a command file's line takes it from that
+   * file's folder (`commandFile`, T2), as `fromCommandFile` does, and a path
+   * given alone from the working directory.
    */
-  constructor(path: string, dryRun: boolean, base?: string) {
-    this.#path = base === undefined || isAbsolute(path) ? path : `${base}${sep}${path}`;
+  constructor(path: string, dryRun: boolean, commandFile?: string) {
+    this.#path = commandFile === undefined ? path : fromCommandFile(path, commandFile);
     this.dryRun = dryRun;
     this.refusal = path === "" || path.includes("\0") ? { code: "invalid_input", message: "The settings file path is empty or holds a NUL character." } : null;
   }
@@ -159,6 +158,7 @@ export class ApplyCommand {
     const device = this.device as VerifiedDevice;
     if (plan === null || run.first() !== null) return;
     const context = new OperationContext(transport, device.model);
+    const since = run.mark();
     // A Ctrl+C reaches every operation on the connection, the lock guard's registration included (U5), while this
     // application runs; a command file's later Ctrl+C is its later line's.
     const unsubscribe = run.interruption.onInterrupt((cause) => {
@@ -179,7 +179,8 @@ export class ApplyCommand {
       const released = await run.interruption.race(guard.release().then(() => null, (error: unknown) => error));
       if (released !== ABANDONED && released !== null) run.stopWith(released);
     } catch (error) {
-      run.stopWith(error);
+      // The guard's opening, which releases itself before it reports a failure of its own.
+      run.stopWith(error, since);
     } finally {
       unsubscribe();
       context.finish();
@@ -187,15 +188,18 @@ export class ApplyCommand {
   }
 
   async #apply(run: CommandRun, context: OperationContext, plan: CurrentPlan, guard: ConsoleLockGuard, pending?: PendingEffects): Promise<void> {
+    const since = run.mark();
     const applied = await run.interruption.race(applyCurrent(context, plan, { guard, dryRun: this.dryRun, ...(pending === undefined ? {} : { pending }) }));
     if (applied === ABANDONED) return;
     this.#applied = applied;
     // The cancellation a Ctrl+C or the console's ended input asked for is already the stop.
     const asked = (code: string) => code === run.interruption.stopped;
     // The import's own stop, a cause found after it, then the rate observation's failed release, each once (E3):
-    // the release is told apart from the stop by where it failed, not by its code.
-    if (applied.stop !== null && !asked(applied.stop)) run.stop(failure(applied.stop as CauseCode));
-    if (applied.later !== null && !asked(applied.later.code)) run.stop(laterFailure(applied.later));
+    // the release is told apart from the stop by where it failed, not by its code. The import returns once it has
+    // released its rate observation, after a Ctrl+C that came meanwhile: what it met before that Ctrl+C
+    // (`beforeCancel`) goes before the stops found since it started, the rest after them.
+    const found = [applied.stop === null ? null : failure(applied.stop as CauseCode), applied.later === null ? null : laterFailure(applied.later)];
+    run.stopInOrder(found, applied.beforeCancel, since, asked);
     if (applied.cleanup !== null) run.stop(failure(applied.cleanup as CauseCode));
   }
 
@@ -275,6 +279,22 @@ export class ApplyCommand {
     if (steps.some((step) => step.outcome === "uncertain")) return error.code === "interrupted" ? EXIT.interrupted : EXIT.uncertain;
     return baseExitCode(error.code);
   }
+}
+
+/**
+ * The path a command file's line names, from the command file's folder (T2),
+ * as the system opens that path given alone from the folder. On Windows, whose
+ * paths Node resolves before opening them (`..` taken off as text), it is
+ * resolved with Windows' rules against the folder of the command file as Node
+ * resolves that file (`C:run.urx` from drive C's current folder): a
+ * drive-relative path such as `C:setup.urxf` is taken from the folder when it
+ * is on drive C, and one from the root such as `\setup.urxf` from the root of
+ * the folder's drive. Elsewhere a relative path is joined to the folder as
+ * text, its `..` and links left to the system to follow.
+ */
+export function fromCommandFile(path: string, commandFile: string, platform: string = process.platform, cwd: string = process.cwd()): string {
+  if (platform === "win32") return win32.resolve(win32.dirname(win32.resolve(cwd, commandFile)), path);
+  return posix.isAbsolute(path) ? path : `${posix.dirname(commandFile)}/${path}`;
 }
 
 export interface ApplyRequest {

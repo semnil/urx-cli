@@ -402,7 +402,8 @@ export class SettingCommand {
       context.cancel(cause);
       transport.cancelAll(cause);
     });
-    const stopped = (error: unknown) => this.#stopped(run, error);
+    const since = run.mark();
+    const stopped = (error: unknown) => this.#stopped(run, error, since);
     try {
       // No request starts once the command has stopped, as after a failed standard error (U5).
       if (run.first() !== null) {
@@ -479,7 +480,7 @@ export class SettingCommand {
     }
   }
 
-  #stopped(run: CommandRun, error: unknown): void {
+  #stopped(run: CommandRun, error: unknown, since: number): void {
     const operation = operationFailureOf(error);
     if (operation === undefined) {
       run.stop({ code: "internal_error", message: "An internal error occurred." });
@@ -495,11 +496,11 @@ export class SettingCommand {
     if (this.verb !== "set" && read !== null && typeof read === "object" && typeof read.failedComponent === "string") this.#failedComponent ??= read.failedComponent;
     // The cancellation a Ctrl+C or the console's ended input asked for is already the stop, as a watch's failed output is.
     const asked = (code: string) => code === run.interruption.stopped || code === this.#cancelled;
-    if (!asked(operation.code)) run.stop(operationFailure(operation as OperationFailure));
-    // A cause found after the first stop, such as a sent lock read's own failure after a
-    // Ctrl+C, is reported beside it once (E3), even with the stop's own code.
+    // A cause found after the first stop, such as a sent lock read's own failure after a Ctrl+C, is reported beside
+    // it once (E3), even with the stop's own code. Those the guard met before the Ctrl+C reached it, though it
+    // reported them after (`beforeCancel`), go before the stops found since the command started.
     const later = operation.later;
-    if (later !== undefined && !asked(later.code)) run.stop(laterFailure(later));
+    run.stopInOrder([operationFailure(operation as OperationFailure), later === undefined ? null : laterFailure(later)], operation.beforeCancel ?? 0, since, asked);
     // A guard that could not release its own resources after failing reports that cause too.
     if (typeof evidence?.cleanup === "string") run.stop(failure(evidence.cleanup as CauseCode));
   }
