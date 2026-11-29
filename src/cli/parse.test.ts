@@ -183,7 +183,9 @@ describe("modes", () => {
       "channel-band": ["--channel", "1", "--band", "low"],
     };
     for (const { path, setting, target, selection } of SETTING_BINDINGS) {
-      const named = targets[target] as string[];
+      // An Insert-FX parameter's holder is a mono channel or an output bus, by its setting (F06-P-A).
+      const insert = setting.startsWith("bus.") ? ["--bus", "stereo", "--effect", "compander-h", "--parameter", "gain"] : ["--channel", "1", "--effect", "clean", "--parameter", "bass"];
+      const named = target === "insert-parameter" ? insert : (targets[target] as string[]);
       sample[[...path, "get"].join(" ")] = [...path, "get", ...named];
       sample[[...path, "watch"].join(" ")] = [...path, "watch", ...named];
       // A knob assignment takes its three strings; a panel selection, its channel and side (F13-L-A).

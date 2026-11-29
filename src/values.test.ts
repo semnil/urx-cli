@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { renderHelp } from "./cli/help.js";
 import { parse } from "./cli/parse.js";
 import { SETTING_BINDINGS, settingCommandOf } from "./cli/settings.js";
-import { fxValueRuleOf, isSupported, routingHelp, isSupportedSetting, parseValue, sameValue, settingValueHelp, valueJson, valueRuleOf, valueText } from "./values.js";
+import { effectValueRuleOf, isSupported, routingHelp, isSupportedSetting, parseValue, sameValue, settingValueHelp, valueJson, valueRuleOf, valueText } from "./values.js";
 
 const rule = (id: keyof typeof BASIC_RULES) => {
   const value = (BASIC_RULES[id] as { value: unknown }).value;
@@ -347,16 +347,16 @@ describe("the Insert-FX and FX return types (F06-I, F06-F)", () => {
 
 describe("the FX return parameters (F06-F, F06-V)", () => {
   it("read each parameter with its effect's rule, and a REV-X Reverb Time as decimal text in seconds", () => {
-    const time = fxValueRuleOf("bus.fx.parameter", "rev-x-hall", "reverb-time") as Parameters<typeof parseValue>[0];
+    const time = effectValueRuleOf("bus.fx.parameter", "rev-x-hall", "reverb-time") as Parameters<typeof parseValue>[0];
     expect(JSON.parse(JSON.stringify(valueJson(time, parseValue(time, "1.25"))))).toEqual({ value: 1.25, state: "finite", unit: "s" });
     expect(valueText(time, parseValue(time, "1.25"))).toBe("1.25 s");
-    const hpf = fxValueRuleOf("bus.fx.parameter", "mono-delay", "hpf") as Parameters<typeof parseValue>[0];
+    const hpf = effectValueRuleOf("bus.fx.parameter", "mono-delay", "hpf") as Parameters<typeof parseValue>[0];
     expect(parseValue(hpf, "thru")).toBe("thru");
     expect(valueText(hpf, "thru")).toBe("thru");
     expect(valueJson(hpf, "thru")).toEqual({ value: null, state: "thru", unit: "Hz" });
     // A parameter the effect lacks has no rule there.
-    expect(fxValueRuleOf("bus.fx.parameter", "mono-delay", "room-size")).toBeUndefined();
-    expect(fxValueRuleOf("bus.fx.parameter", "reverb", "bpm")).toBeUndefined();
+    expect(effectValueRuleOf("bus.fx.parameter", "mono-delay", "room-size")).toBeUndefined();
+    expect(effectValueRuleOf("bus.fx.parameter", "reverb", "bpm")).toBeUndefined();
   });
 
   it("write the --effect, --parameter and --value help from the shared effects", () => {
@@ -371,6 +371,45 @@ describe("the FX return parameters (F06-F, F06-V)", () => {
         "The FX bus: fx-1 or fx-2; another bus is refused as unsupported; limits from the definitions, not checked before a read or write: fx-2 up to 96 kHz\n",
       );
     }
+  });
+});
+
+describe("the Insert-FX parameters (F06-P-A, F06-G-A, F06-T-A, F06-M-A)", () => {
+  it("read each parameter with its effect's rule, the input's and the output's apart", () => {
+    const coarse = effectValueRuleOf("channel.insert-fx.parameter", "pitch-fix", "coarse") as Parameters<typeof parseValue>[0];
+    expect(JSON.parse(JSON.stringify(valueJson(coarse, parseValue(coarse, "-12"))))).toEqual({ value: -12, state: "finite", unit: "semitone" });
+    const gate = effectValueRuleOf("channel.insert-fx.parameter", "clean", "gate") as Parameters<typeof parseValue>[0];
+    expect([parseValue(gate, "on"), valueText(gate, false)]).toEqual([true, "off"]);
+    // A parameter the effect lacks, and an effect the domain lacks, have no rule.
+    expect(effectValueRuleOf("channel.insert-fx.parameter", "clean", "gain")).toBeUndefined();
+    expect(effectValueRuleOf("channel.insert-fx.parameter", "multi-band-comp", "attack")).toBeUndefined();
+    expect(effectValueRuleOf("bus.insert-fx.parameter", "multi-band-comp", "attack")).toBeDefined();
+  });
+
+  it("write the holder, effect, parameter and band help from the shared domains, and the shared-engine notes on every verb", () => {
+    const set = renderHelp(["channel", "insert-fx", "parameter", "set"], "one-shot");
+    expect(set).toContain("Usage: urx channel insert-fx parameter set --channel <n> --effect <effect> --parameter <parameter> --value <value> [--device <device-id>]");
+    expect(set).not.toContain("--band");
+    expect(set).toContain("The number of the mono channel whose Insert-FX holds the effect: 1, 2 on URX22; 1, 2, 3, 4 on URX44 and URX44V. A stereo channel does not have this setting\n");
+    expect(set).toContain("The effect the holder is expected to select: clean, crunch, lead, drive, pitch-fix, compander-h or compander-s; multi-band-comp is refused as unsupported.");
+    expect(set).toContain("threshold, ratio, attack, release, gain, width for compander-h and compander-s;");
+    const read = renderHelp(["bus", "insert-fx", "parameter", "get"], "one-shot");
+    expect(read).toContain("Usage: urx bus insert-fx parameter get --bus <bus> --effect <effect> --parameter <parameter> [--band low|mid|high] [--device <device-id>]");
+    expect(read).toContain("The band: low, mid or high, required for attack, threshold, ratio, gain and bypass of multi-band-comp; another parameter takes none, and a band given to one is refused as invalid\n");
+    expect(read).toContain("The bus whose Insert-FX holds the effect: stereo, mix-1 or mix-2; another bus is refused as unsupported\n");
+    for (const verb of ["get", "set", "watch"]) {
+      const channel = renderHelp(["channel", "insert-fx", "parameter", verb], "one-shot");
+      expect(channel, verb).toContain("A write changes the value for every input that holds the engine.\n");
+      expect(channel, verb).toContain("the unit processed only the input of the channel that selected it last, and sent the result on both channels;");
+      expect(channel, verb).toContain("Guitar's mod-speed and mod-depth act on the vibrato (modulation vib);");
+      expect(channel, verb).toContain("Pitch Fix: midi-enable and midi-realtime each write their own switch.");
+      const bus = renderHelp(["bus", "insert-fx", "parameter", verb], "one-shot");
+      expect(bus, verb).toContain("one gain write to the Compander that stereo and mix-1 both selected lowered the output of both.\n");
+      expect(bus, verb).toContain("Multi-band compressor: turning one-knob-on on changes the other parameters' values on the device,");
+    }
+    // A value's help, each effect's parameters with their own rules.
+    expect(set).toContain("For pitch-fix: coarse, ");
+    expect(parse(["channel", "insert-fx", "parameter", "get", "--channel", "1", "--effect", "clean"], "one-shot").kind).toBe("error");
   });
 });
 

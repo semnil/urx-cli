@@ -3,7 +3,7 @@
 // text; targets, values, units and ranges come from the shared definitions.
 
 import { MODELS, MONO_CHANNELS, STEREO_CHANNELS, settingDefinitions, type Model, type SettingId } from "@urx/device-control/catalog";
-import { fxRuleOfSetting, isSupportedSetting, settingValueHelp } from "../values.js";
+import { fxRuleOfSetting, insertRuleOfSetting, isSupportedSetting, settingValueHelp } from "../values.js";
 
 /** The verbs whose help differs: a read's (`get`, `watch`) and a write's. */
 export type SettingVerb = "get" | "set";
@@ -33,6 +33,7 @@ export type TargetSyntax =
   | "bus-band"
   | "bus-side-band"
   | "fx-parameter"
+  | "insert-parameter"
   | "output"
   | "output-side"
   | "track"
@@ -57,6 +58,8 @@ export interface SettingBinding {
    * `--channel` and `--side`, not `--value`, and `value` says what a read gives.
    */
   readonly selection?: boolean;
+  /** Paragraphs every command of the setting prints in its help (F06-P-A, F06-G-A, F06-T-A, F06-M-A). */
+  readonly notes?: readonly string[];
 }
 
 const binding = (spec: SettingBinding): SettingBinding => {
@@ -79,7 +82,7 @@ const ruled = (
   target: TargetSyntax,
   summary: string,
   writeNote?: string,
-  { identifier = false, effects }: { readonly identifier?: boolean; readonly effects?: string } = {},
+  { identifier = false, effects, notes: paragraphs }: { readonly identifier?: boolean; readonly effects?: string; readonly notes?: readonly string[] } = {},
 ): SettingBinding => {
   const help = settingValueHelp(setting);
   const value = identifier ? `${help.value}, as ASCII digits only (leading zeros allowed), with no sign or decimal point` : help.value;
@@ -94,6 +97,7 @@ const ruled = (
     placeholder: help.placeholder,
     ...(identifier ? { identifier } : {}),
     ...(effects === undefined ? {} : { effects }),
+    ...(paragraphs === undefined ? {} : { notes: paragraphs }),
   });
 };
 
@@ -166,6 +170,24 @@ const EQ_TYPE_EFFECTS = [
 
 /** What a panel selection write does (F13-L-A): it selects, and its acceptance shows nothing of the LCD's page. */
 const SELECTION_EFFECTS = "A write changes the LCD's selection only, no audio setting and no other command's target; an accepted write does not show which page the LCD shows";
+
+/**
+ * What an Insert-FX parameter is, for its help (F06-P-A, F06-G-A, F06-T-A):
+ * the engine the inputs share, the checks a read or write makes first, and
+ * what was measured with two holders of one engine at System 1.5.0.1.
+ */
+const INPUT_INSERT_NOTES: readonly string[] = Object.freeze([
+  "The parameter is a value of its effect's engine, which every input whose Insert-FX selects an effect of that engine shares: Guitar (clean, crunch, lead and drive), Pitch Fix, and the Compander (compander-h and compander-s). A read or write first reads the channel's Insert-FX type, which must be the effect, then every other input's; an input holding the engine with another layout, such as another Guitar variant, is refused (precondition_failed). A write changes the value for every input that holds the engine.",
+  "Measured at System 1.5.0.1 on URX22 and URX44V with one Compander on two inputs: the unit processed only the input of the channel that selected it last, and sent the result on both channels; the other channel's input was lost. With compander-h on one input and compander-s on another, both worked on URX44V, and both channels were silent after the Insert-FX on URX22.",
+  "Guitar's mod-speed and mod-depth act on the vibrato (modulation vib); with modulation cho or off, a write still changes their stored values.",
+  "Pitch Fix: midi-enable and midi-realtime each write their own switch. The unit can drive some parameters itself, such as the notes while MIDI Control is on or a scale other than custom is selected; a value written there can be accepted and then changed or ignored, so an accepted write does not show that it is kept or heard. limit-low and limit-high are MIDI note numbers (0 is C-2, 60 is C3 and 127 is G8).",
+]);
+
+/** The same for the output engine (F06-P-A, F06-M-A). */
+const OUTPUT_INSERT_NOTES: readonly string[] = Object.freeze([
+  "The parameter is a value of the output engine, which stereo, mix-1 and mix-2 share. A read or write first reads the bus's Insert-FX type, which must be the effect, then every other bus's; a bus holding the engine with the other layout (a Compander and the Multi-band compressor) is refused (precondition_failed). A write changes the value for every bus that holds the engine: measured at System 1.5.0.1 on URX22 and URX44V, one gain write to the Compander that stereo and mix-1 both selected lowered the output of both.",
+  "Multi-band compressor: turning one-knob-on on changes the other parameters' values on the device, and one-knob-level sets values of several bands; turning it off restores none of them. A write to another parameter is sent whatever one-knob-on is.",
+]);
 
 /** Every bound setting, in the order help lists them (F02-B, F03-G, F03-H to F03-K, F03-R, F04, F05, F06, then F07 and F08). */
 export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
@@ -297,6 +319,14 @@ export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
   ruled(["channel", "insert-fx", "on"], "channel.insert-fx.on", "channel", "The Insert-FX of a mono channel on (engaged) or off (bypassed)"),
   ruled(["bus", "insert-fx", "type"], "bus.insert-fx.type", "bus", "The Insert-FX effect of a bus; selecting one can set its parameters to their defaults and turn it on, on the device"),
   ruled(["bus", "insert-fx", "on"], "bus.insert-fx.on", "bus", "The Insert-FX of a bus on (engaged) or off (bypassed)"),
+  // An Insert-FX effect's parameters (F06-P-A, F06-G-A, F06-T-A, F06-M-A): a value of the engine its holders share,
+  // read or written once the target's and every other holder's selectors are read.
+  ruled(["channel", "insert-fx", "parameter"], "channel.insert-fx.parameter", "insert-parameter", "A parameter of a mono channel's Insert-FX effect, shared with every input whose effect uses the same engine", undefined, {
+    notes: INPUT_INSERT_NOTES,
+  }),
+  ruled(["bus", "insert-fx", "parameter"], "bus.insert-fx.parameter", "insert-parameter", "A parameter of a bus's Insert-FX effect, shared with every bus whose effect uses the same engine", undefined, {
+    notes: OUTPUT_INSERT_NOTES,
+  }),
   // An FX return's effect type (F06-F-A): each FX bus has its own menu.
   ruled(["bus", "fx", "type"], "bus.fx.type", "bus", "The effect type of an FX bus; selecting one, the same one included, sets its parameters to the type's defaults on the device"),
   // An FX return's effect parameters (F06-F-A, F06-V-B): the bus's type is read first and must be the expected effect.
@@ -700,6 +730,52 @@ export function fxParameterHelp(setting: SettingId): string {
     else group.effects.push(effect);
   }
   return `The parameter: ${groups.map(({ names, effects }) => `${names} for ${all(effects)}`).join("; ")}; one another effect has is refused as unsupported`;
+}
+
+/** The holder help of an Insert-FX parameter's `--channel` or `--bus` (F06-P-A), from the shared holder lists. */
+export function insertHolderHelp(setting: SettingId): string {
+  const rule = insertRuleOfSetting(setting);
+  if (rule?.holders.kind === "bus") {
+    const holders = Object.keys(rule.holders.selectors);
+    return `The bus whose Insert-FX holds the effect: ${alternativesOf(holders)}; another bus is refused as unsupported`;
+  }
+  return `The number of the mono channel whose Insert-FX holds the effect: ${byModel((model) => MONO_CHANNELS[model])}. A stereo channel does not have this setting`;
+}
+
+/** The help of an Insert-FX parameter's `--effect` (F06-P-A): the domain's effects, and the selector checks. */
+export function insertEffectHelp(setting: SettingId): string {
+  const rule = insertRuleOfSetting(setting);
+  const effects = Object.keys(rule?.effects ?? {});
+  const others = (rule?.knownEffects ?? []).filter((effect) => !effects.includes(effect));
+  const refused = others.length === 0 ? "" : `; ${alternativesOf(others)} is refused as unsupported`;
+  return `The effect the holder is expected to select: ${alternativesOf(effects)}${refused}. The holder's Insert-FX type is read first; another type is refused (precondition_failed), and nothing is read or written at the parameter`;
+}
+
+/** The help of an Insert-FX parameter's `--parameter` (F06-P-A): each group of effects' parameters. */
+export function insertParameterHelp(setting: SettingId): string {
+  const groups: { readonly names: string; readonly effects: string[] }[] = [];
+  for (const [effect, entry] of Object.entries(insertRuleOfSetting(setting)?.effects ?? {})) {
+    const names = Object.keys(entry?.parameters ?? {}).join(", ");
+    const group = groups.find((each) => each.names === names);
+    if (group === undefined) groups.push({ names, effects: [effect] });
+    else group.effects.push(effect);
+  }
+  return `The parameter: ${groups.map(({ names, effects }) => `${names} for ${all(effects)}`).join("; ")}; one another effect has is refused as unsupported`;
+}
+
+/**
+ * The help of an Insert-FX parameter's `--band` (F06-M-A): the parameters
+ * that have bands, for each effect, and that another parameter takes none.
+ * Undefined where no effect of the domain has one.
+ */
+export function insertBandHelp(setting: SettingId): string | undefined {
+  const rule = insertRuleOfSetting(setting);
+  const banded = Object.entries(rule?.effects ?? {}).flatMap(([effect, entry]) => {
+    const names = Object.entries(entry?.parameters ?? {}).filter(([, field]) => field !== undefined && "bands" in field).map(([name]) => name);
+    return names.length === 0 ? [] : [`${all(names)} of ${effect}`];
+  });
+  if (banded.length === 0) return undefined;
+  return `The band: ${alternativesOf(rule?.bands ?? [])}, required for ${all(banded)}; another parameter takes none, and a band given to one is refused as invalid`;
 }
 
 /** The kinds of channel a setting has an address on, at any of its bands. */

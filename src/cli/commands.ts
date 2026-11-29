@@ -12,6 +12,10 @@ import {
   fxEffectHelp,
   fxParameterHelp,
   inputHelp,
+  insertBandHelp,
+  insertEffectHelp,
+  insertHolderHelp,
+  insertParameterHelp,
   isWritable,
   knobTargetHelp,
   outputHelp,
@@ -148,6 +152,19 @@ function targetArguments(setting: SettingBinding, verb: SettingVerb): ArgumentSp
     }
     return target;
   }
+  if (setting.target === "insert-parameter") {
+    // A mono channel or an output bus, the expected effect, the parameter and, for a band parameter, its band (F06-P-A, F06-M-A).
+    const band = insertBandHelp(setting.setting);
+    const holder: ArgumentSpec = setting.setting.startsWith("bus.")
+      ? { name: "bus", kind: "value", placeholder: "<bus>", description: insertHolderHelp(setting.setting), required: true }
+      : { name: "channel", kind: "value", placeholder: "<n>", description: insertHolderHelp(setting.setting), required: true };
+    return [
+      holder,
+      { name: "effect", kind: "value", placeholder: "<effect>", description: insertEffectHelp(setting.setting), required: true },
+      { name: "parameter", kind: "value", placeholder: "<parameter>", description: insertParameterHelp(setting.setting), required: true },
+      ...(band === undefined ? [] : [{ name: "band", kind: "value", placeholder: "low|mid|high", description: band } as const]),
+    ];
+  }
   if (setting.target === "fx-parameter") {
     return [
       { name: "bus", kind: "value", placeholder: "fx-1|fx-2", description: fxBusHelp(setting.setting), required: true },
@@ -195,8 +212,9 @@ function settingCommands(setting: SettingBinding): CommandSpec[] {
   const modes: Mode[] = ["one-shot", "console", "command-file"];
   const target = targetArguments(setting, "get");
   // A panel selection's read is its token (F13-L-A), which no --value describes; its write's effects, likewise.
-  const read = setting.selection === true ? { notes: [`A read gives ${setting.value}.`] } : {};
-  const written = setting.selection === true && setting.effects !== undefined ? { notes: [`${setting.effects}.`] } : {};
+  const shared = setting.notes ?? [];
+  const read = setting.selection === true ? { notes: [...shared, `A read gives ${setting.value}.`] } : shared.length === 0 ? {} : { notes: shared };
+  const written = setting.selection === true && setting.effects !== undefined ? { notes: [...shared, `${setting.effects}.`] } : shared.length === 0 ? {} : { notes: shared };
   const get = command({ path: [...setting.path, "get"], summary: `Read ${lowerFirst(setting.summary)}`, modes, arguments: [...target, SETTING_DEVICE, SETTING_JSON, VERBOSE_FLAG], ...read });
   const watch = command({
     path: [...setting.path, "watch"],

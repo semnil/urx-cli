@@ -237,11 +237,11 @@ describe("a dry run (O13, W3)", () => {
 describe("the Insert-FX parameters an import applies (F18-X-A, F18-N-A)", () => {
   type Step = { setting: string; target: Record<string, string | number>; requested: unknown; planned: unknown };
   const PARAMETER = new Set(["channel.insert-fx.parameter", "bus.insert-fx.parameter"]);
-  // How a result names a step's target: its holder, effect and parameter, then its band where it names one.
+  // How a result names a step: its bound command, then its holder, effect and parameter, and its band where it names one.
   const labelOf = (step: { setting: string; target: Record<string, string | number> }) => {
     const { channel, bus, effect, parameter, band } = step.target;
     const holder = channel === undefined ? `bus ${bus}` : `channel ${channel}`;
-    return `${step.setting} (${holder} ${effect} ${parameter}${band === undefined ? "" : ` band ${band}`})`;
+    return `${step.setting.replaceAll(".", " ")} (${holder} ${effect} ${parameter}${band === undefined ? "" : ` band ${band}`})`;
   };
   const ruleOf = (step: Step) => {
     const effects = INSERT_FX_PARAMETER_RULES[step.setting as keyof typeof INSERT_FX_PARAMETER_RULES].effects as Record<string, { parameters: Record<string, { value: { kind: string; unit?: string | null } }> }>;
