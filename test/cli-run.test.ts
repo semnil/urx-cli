@@ -171,17 +171,17 @@ describe("a command file (B1, B2, O3, O14, J1)", () => {
     expect(first.exit).toBe(4);
   });
 
-  it("succeed with no device for a file of comments and blank lines, and say what is unknown when the file cannot be read", async () => {
+  it("succeed with no device for a file of comments and blank lines, and say what is unknown when the file is not text", async () => {
     const at = await unit();
     const empty = await urx(["run", file("# nothing\n\n   \n"), "--json"], at.listPort);
     expect(empty.exit).toBe(0);
     expect(records(empty.stdout)).toEqual([{ type: "summary", command: "run", data: { mode: "execute", device: null, commands: [], failure_line: null }, error: null }]);
     const binary = await urx(["run", file(Buffer.from([0x63, 0xff, 0x0a])), "--json"], at.listPort);
     expect(binary.exit).toBe(2);
-    expect(records(binary.stdout)[0]).toMatchObject({ data: { commands: null, failure_line: null }, error: { code: "file_error" } });
+    expect(records(binary.stdout)[0]).toMatchObject({ data: { commands: null, failure_line: null }, error: { code: "invalid_input" } });
     const human = await urx(["run", file(Buffer.from([0x63, 0xff, 0x0a]))], at.listPort);
     expect(human.stdout).toBe("run: the command lines are unknown; nothing ran\n");
-    expect(human.stderr).toContain("urx: file_error: ");
+    expect(human.stderr).toContain("urx: invalid_input: ");
     expect(at.requests).toEqual([]);
   });
 
