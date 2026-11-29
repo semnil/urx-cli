@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseUrxf, type Model } from "@urx/device-control/catalog";
 import { planCurrent } from "@urx/device-control/operations";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { startPeer, type Peer, type PeerUnit } from "./device-center-peer.js";
 import { chunkBytes, currentOf, deviceValuesOf, fileBytes, settingsFile } from "./urxf-fixture.js";
 
@@ -365,6 +365,29 @@ describe("an apply line in a command file (F18-U-B, T2)", () => {
       }
     }
     expect(writesOf(at.requests)).toEqual([]);
+  }, 60_000);
+
+  it("cancel the connection's operations once at a Ctrl+C, however many apply lines ran before it (U5)", async () => {
+    const params = currentOf("URX22");
+    const at = await unit("URX22", { ...deviceValuesOf(params), "140:0:1": 1 }, { holdReads: ["/vd/parameters/140:0:1"] });
+    file(fileBytes(chunkBytes("CURRENT", params)), "setup.urxf");
+    const commands = file("settings apply setup.urxf\nsettings apply setup.urxf\nchannel on get --channel 2\n", "commands.urx");
+    const { AddonTransport } = (await import(new URL("native/transport.js", dist).href)) as typeof import("../src/native/transport.js");
+    const cancels = vi.spyOn(AddonTransport.prototype, "cancelAll");
+    try {
+      const interrupt = interrupts();
+      const pending = urx(["run", commands, "--json"], at.listPort, { interrupts: interrupt });
+      await vi.waitFor(() => expect(at.requests).toContain("<id-a> get /vd/parameters/140:0:1"), { timeout: 30_000 });
+      interrupt.send();
+      const timer = setInterval(() => at.answerHeld(), 10);
+      const run = await pending;
+      clearInterval(timer);
+      expect(run.exit).toBe(130);
+      expect(records(run.stdout).at(-1)).toMatchObject({ data: { failure_line: 3 }, error: { code: "interrupted" } });
+      expect(cancels).toHaveBeenCalledTimes(1);
+    } finally {
+      cancels.mockRestore();
+    }
   }, 60_000);
 
   it("fail the line of a missing file, keep the earlier result and leave the later lines unrun", async () => {
