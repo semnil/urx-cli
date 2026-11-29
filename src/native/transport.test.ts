@@ -144,7 +144,7 @@ function subscription(token: string, activation: unknown = success, release: unk
 /** A router bound to a connection that acknowledges every batch. */
 function bound() {
   const router = new NotificationRouter();
-  const native: NativeNotifications = { adoptNotifications: () => true, close: () => Promise.resolve(success) };
+  const native: NativeNotifications = { adoptNotifications: () => true, notificationCutoff: () => "0", hasAdoptedNotifications: () => true, close: () => Promise.resolve(success) };
   router.bind(native);
   return router;
 }

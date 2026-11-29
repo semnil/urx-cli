@@ -21,6 +21,10 @@ export type Deliver = (routed: RoutedNotification) => void;
 /** The addon connection calls the router makes. */
 export interface NativeNotifications {
   adoptNotifications(batchTicket: string): boolean;
+  /** The records the connection has queued so far, as decimal text: a receive cutoff (K12). */
+  notificationCutoff(): unknown;
+  /** Whether every record queued before `cutoff` has been acknowledged. */
+  hasAdoptedNotifications(cutoff: string): unknown;
   close(): Promise<unknown>;
 }
 
@@ -116,6 +120,8 @@ export class NotificationRouter {
   #generation: I64Text | undefined;
   /** Set once a batch could not be handed over; the connection is then closing. */
   #failed = false;
+  /** Waits for a cutoff's records, checked after each acknowledged batch (`adopted`). */
+  readonly #waits = new Set<() => void>();
 
   /**
    * The function the addon calls with each batch. It never throws: the
@@ -182,6 +188,42 @@ export class NotificationRouter {
       }
     }
     if (!connection.adoptNotifications(batch.batchTicket)) this.#fail();
+    for (const check of [...this.#waits]) check();
+  }
+
+  /**
+   * Resolves once every notification the connection received before this
+   * call has been handed to its routes and acknowledged, whatever batches
+   * they come in; at once when there is none, or when the router cannot
+   * deliver any more (a failed batch, a closing connection), as nothing
+   * more will come.
+   */
+  adopted(): Promise<void> {
+    const connection = this.#connection;
+    if (connection === undefined || this.#failed) return Promise.resolve();
+    let cutoff: unknown;
+    try {
+      cutoff = connection.notificationCutoff();
+    } catch {
+      return Promise.resolve();
+    }
+    if (typeof cutoff !== "string" || !/^(0|[1-9][0-9]*)$/.test(cutoff)) return Promise.resolve();
+    const done = () => {
+      try {
+        return this.#failed || connection.hasAdoptedNotifications(cutoff) === true;
+      } catch {
+        return true;
+      }
+    };
+    if (done()) return Promise.resolve();
+    return new Promise((resolve) => {
+      const check = () => {
+        if (!done()) return;
+        this.#waits.delete(check);
+        resolve();
+      };
+      this.#waits.add(check);
+    });
   }
 
   /** Stops delivery and ends the connection, without acknowledging the batch. */
@@ -190,6 +232,8 @@ export class NotificationRouter {
     this.#failed = true;
     this.#early = [];
     for (const route of this.#routes.values()) route.active = false;
+    // Nothing more is delivered: every wait ends.
+    for (const check of [...this.#waits]) check();
     if (this.#connection !== undefined) end(this.#connection);
   }
 }

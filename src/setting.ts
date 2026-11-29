@@ -81,14 +81,14 @@ type Target =
  * that is exactly a safe integer, so the target a result shows is the number
  * given; the model's list decides the rest. Undefined for any other text.
  */
-function numberOf(text: string | true | undefined): number | undefined {
+export function numberOf(text: string | true | undefined): number | undefined {
   if (typeof text !== "string" || !/^[0-9]+$/.test(text)) return undefined;
   const number = Number(text);
   return Number.isSafeInteger(number) ? number : undefined;
 }
 
 /** `a, b or c`. */
-const alternatives = (words: readonly string[]): string => (words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} or ${words[words.length - 1]}`);
+export const alternatives = (words: readonly string[]): string => (words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} or ${words[words.length - 1]}`);
 
 /** The target the arguments name, or the refusal of the argument that names none. */
 function targetOf(request: SettingRequest): Target | ResultError {
