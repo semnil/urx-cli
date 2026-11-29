@@ -421,23 +421,26 @@ describe("the physical inputs and source gain (F02-B, F03-G)", () => {
     expect((await urx(["source", "gain", "get", "--source", "usb-daw-3-4"], at.listPort)).stdout).toMatch(/^source usb-daw-3-4: -3 dB \(observed/);
   });
 
-  it("write USB MAIN A once on URX22 only, and refuse a source whose write is not defined, or one the model lacks, as unsupported (F03-G)", async () => {
+  it("write USB MAIN A and AUX once at their representative instance, and refuse a source the model lacks as unsupported (F03-G)", async () => {
     const small = await unit({ model: "URX22", parameters: { "13:0:0": 0 } });
     expect((await urx(["source", "gain", "set", "--source", "usb-main-a", "--value", "2"], small.listPort)).stdout).toBe("source usb-main-a: 2 dB accepted\n");
     expect(small.requests).toEqual([...CONNECT, ...guarded(value("13:0:0"))]);
     await small.close();
     peer = undefined;
-    const at = await unit();
+    // A pair source's one write goes to its first instance on URX44 too.
+    const at = await unit({ parameters: { "9:0:0": 0 } });
+    expect((await urx(["source", "gain", "set", "--source", "aux", "--value", "2"], at.listPort)).stdout).toBe("source aux: 2 dB accepted\n");
+    expect(at.requests).toEqual([...CONNECT, ...guarded(value("9:0:0"))]);
+    const before = at.requests.length;
     for (const args of [
-      ["source", "gain", "set", "--source", "usb-main-a", "--value", "2"],
-      ["source", "gain", "set", "--source", "aux", "--value", "2"],
-      ["source", "gain", "set", "--source", "aux", "--value", "2", "--dry-run"],
+      ["source", "gain", "set", "--source", "hdmi", "--value", "2"],
+      ["source", "gain", "set", "--source", "hdmi", "--value", "2", "--dry-run"],
       ["source", "gain", "get", "--source", "hdmi"],
     ]) {
       const result = await urx([...args, "--json"], at.listPort);
       expect(JSON.parse(result.stdout).error.code, args.join(" ")).toBe("unsupported_operation");
     }
-    expect(parameterRequests(at.requests)).toEqual([]);
+    expect(parameterRequests(at.requests.slice(before))).toEqual([]);
   });
 
   it("refuse a source no model has before looking for a device (F03-G)", async () => {
