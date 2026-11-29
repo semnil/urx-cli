@@ -71,7 +71,7 @@ export async function main(args: readonly string[], io: Io): Promise<number> {
       const path = parsed.command.path.join(" ");
       const setting = settingCommandOf(parsed.command.path);
       const meter = path === "meter level watch" ? "level" : path === "meter reduction watch" ? "reduction" : undefined;
-      if (path === "device list" || path === "run" || setting !== undefined || meter !== undefined) {
+      if (path === "device list" || path === "run" || path === "settings apply" || setting !== undefined || meter !== undefined) {
         const device = io.device ?? { interrupts: processInterrupts(), now: () => performance.now() };
         // From here until the result is written, Ctrl+C belongs to the command.
         const interruption = new CommandInterruption(device.interrupts);
@@ -81,14 +81,15 @@ export async function main(args: readonly string[], io: Io): Promise<number> {
             path,
           );
           const modules = await interruption.race(
-            Promise.all([import("./device-list.js"), import("./setting.js"), import("./meter.js"), import("./run.js"), import("./native/addon.js")]),
+            Promise.all([import("./device-list.js"), import("./setting.js"), import("./meter.js"), import("./run.js"), import("./apply.js"), import("./native/addon.js")]),
           );
           if (modules === ABANDONED) return EXIT.interrupted;
-          const [{ runDeviceList }, { runSetting }, { runMeter }, { runFile }, { expectedIdentity, openAddon }] = modules;
+          const [{ runDeviceList }, { runSetting }, { runMeter }, { runFile }, { runApply }, { expectedIdentity, openAddon }] = modules;
           const addon = device.addon ?? (() => openAddon(expectedIdentity(io.build)));
           const json = parsed.arguments.has("json");
           const shared = { stdout: io.stdout, diagnostics, addon, interruption, listPort: device.listPort };
           if (path === "run") return await runFile({ ...shared, watchIntervalMs: device.watchIntervalMs }, { file: parsed.positional as string, arguments: parsed.arguments }, json);
+          if (path === "settings apply") return await runApply(shared, { file: parsed.positional as string, arguments: parsed.arguments }, json);
           if (meter !== undefined) return await runMeter({ ...shared, meterTiming: device.meterTiming }, { kind: meter, arguments: parsed.arguments }, json);
           if (setting === undefined) return await runDeviceList(shared, json);
           return await runSetting({ ...shared, watchIntervalMs: device.watchIntervalMs }, { binding: setting.binding, verb: setting.verb, arguments: parsed.arguments }, json);

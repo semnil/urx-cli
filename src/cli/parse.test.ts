@@ -157,6 +157,7 @@ describe("modes", () => {
       "device use": ["device", "use", "--id", "x"],
       exit: ["exit"],
       run: ["run", "f"],
+      "settings apply": ["settings", "apply", "f.urxf"],
       "meter level watch": ["meter", "level", "watch", "--point", "cue"],
       "meter reduction watch": ["meter", "reduction", "watch", "--engine", "input-insert"],
     };

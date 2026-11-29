@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fileOutput, processOutput, writeWithDeadline, type OutputStream, type ProcessOutput } from "./output.js";
+import { CHUNK_BYTES, fileOutput, processOutput, writeChunksWithDeadline, writeWithDeadline, type OutputStream, type ProcessOutput } from "./output.js";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -159,5 +159,85 @@ describe("process output selection", () => {
       expect(processOutput(value, 1)).not.toBe(value);
       expect(listeners).toHaveLength(1);
     }
+  });
+});
+
+describe("one output operation in bounded writes (O7, F18-Z-A)", () => {
+  it("gather pieces into writes of at most 64 KiB, each submitted once the one before it completed", async () => {
+    const written: string[] = [];
+    let pending: (() => void) | undefined;
+    const stream: OutputStream = { write: (chunk, done) => (written.push(chunk), (pending = () => done()), true) };
+    // 100 pieces of 1,000 bytes: 65 to a write, then the other 35.
+    const writing = writeChunksWithDeadline(stream, Array.from({ length: 100 }, () => "x".repeat(1000)));
+    await vi.waitFor(() => expect(written).toHaveLength(1));
+    expect(written[0]).toHaveLength(65_000);
+    // The next write waits for the first to complete.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(written).toHaveLength(1);
+    pending?.();
+    await vi.waitFor(() => expect(written).toHaveLength(2));
+    pending?.();
+    expect(await writing).toBeNull();
+    expect(written.map((chunk) => chunk.length)).toEqual([65_000, 35_000]);
+  });
+
+  it("hand over no write once the deadline has come or the wait was given up, whenever the last write completed", async () => {
+    const pieces = () => Array.from({ length: 3 }, () => "x".repeat(CHUNK_BYTES));
+    // The clock reaches the deadline before the first, the second or the third write is handed over.
+    for (const at of [0, 1, 2]) {
+      const written: string[] = [];
+      let started = false;
+      const stream: OutputStream = { write: (chunk, done) => (written.push(chunk), done(), true) };
+      // The deadline starts at 0; the clock reads 5000 from the moment `at` writes were handed over.
+      const now = () => (started ? (written.length >= at ? 5000 : 0) : ((started = true), 0));
+      expect(await writeChunksWithDeadline(stream, pieces(), 5000, now), `${at}`).toBe("output_timeout");
+      expect(written, `${at}`).toHaveLength(at);
+    }
+    // A second Ctrl+C after the first write: nothing more is handed over.
+    const written: string[] = [];
+    const stream: OutputStream = { write: (chunk, done) => (written.push(chunk), done(), true) };
+    expect(await writeChunksWithDeadline(stream, pieces(), 5000, () => 0, () => written.length >= 1)).toBe("output_error");
+    expect(written).toHaveLength(1);
+  });
+
+  it("split a piece longer than 64 KiB between code points, never inside one", async () => {
+    const written: string[] = [];
+    const stream: OutputStream = { write: (chunk, done) => (written.push(chunk), done(), true) };
+    // 30,000 four-byte code points (two UTF-16 units each): 120,000 bytes.
+    const piece = "😀".repeat(30_000);
+    expect(await writeChunksWithDeadline(stream, [piece])).toBeNull();
+    expect(written.join("")).toBe(piece);
+    expect(written.map((chunk) => Buffer.byteLength(chunk))).toEqual([CHUNK_BYTES, 120_000 - CHUNK_BYTES]);
+    // Each write starts and ends on a whole code point: no lone surrogate at either end.
+    for (const chunk of written) expect(Buffer.from(chunk, "utf8").toString("utf8")).toBe(chunk);
+  });
+
+  it("hold every write to the one deadline that started with the first, and write nothing after a failure", async () => {
+    vi.useFakeTimers();
+    const written: string[] = [];
+    const completions: (() => void)[] = [];
+    const stream: OutputStream = { write: (chunk, done) => (written.push(chunk), completions.push(() => done()), true) };
+    const pieces = Array.from({ length: 3 }, () => "y".repeat(CHUNK_BYTES));
+    let result: string | null | undefined;
+    // The fake timers' clock, which the deadline is measured on.
+    void writeChunksWithDeadline(stream, pieces, 5000, () => Date.now()).then((value) => (result = value));
+    await vi.advanceTimersByTimeAsync(3000);
+    completions.shift()?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(written).toHaveLength(2);
+    // The second write has the 2 seconds left of the first's 5, not 5 of its own.
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(result).toBe("output_timeout");
+    expect(written).toHaveLength(2);
+    completions.shift()?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(written).toHaveLength(2);
+  });
+
+  it("report output_error when a write fails, and send nothing after it", async () => {
+    const written: string[] = [];
+    const stream: OutputStream = { write: (chunk, done) => (written.push(chunk), done(written.length === 1 ? new Error("EPIPE") : null), true) };
+    expect(await writeChunksWithDeadline(stream, ["a".repeat(CHUNK_BYTES), "b"])).toBe("output_error");
+    expect(written).toHaveLength(1);
   });
 });

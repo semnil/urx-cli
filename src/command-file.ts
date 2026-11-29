@@ -4,7 +4,7 @@
 // comment kind, and a command line's arguments by the quoting rules the
 // console shares. Nothing is reread once read: what runs is what was checked.
 
-import { open } from "node:fs/promises";
+import { readBounded } from "./bounded-file.js";
 
 /** The bounds of C9: per line, per file, and of commands per file. */
 export const LINE_BYTES = 16 * 1024;
@@ -43,27 +43,11 @@ export interface FileFailure {
 
 /** Reads at most one byte past the file bound, so a larger file is known to be one without reading it all. */
 export async function readCommandFile(path: string): Promise<Uint8Array | FileFailure> {
-  let handle;
-  try {
-    handle = await open(path, "r");
-  } catch {
-    return { code: "file_error", message: "The command file could not be opened." };
-  }
-  try {
-    const buffer = new Uint8Array(FILE_BYTES + 1);
-    let length = 0;
-    while (length < buffer.length) {
-      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, null);
-      if (bytesRead === 0) break;
-      length += bytesRead;
-    }
-    if (length > FILE_BYTES) return { code: "invalid_input", message: `The command file is larger than ${FILE_BYTES} bytes.` };
-    return buffer.slice(0, length);
-  } catch {
-    return { code: "file_error", message: "The command file could not be read." };
-  } finally {
-    await handle.close().catch(() => undefined);
-  }
+  const read = await readBounded(path, FILE_BYTES);
+  if (read === "unopened") return { code: "file_error", message: "The command file could not be opened." };
+  if (read === "unread") return { code: "file_error", message: "The command file could not be read." };
+  if (read === "too_large") return { code: "invalid_input", message: `The command file is larger than ${FILE_BYTES} bytes.` };
+  return read;
 }
 
 const BOM = [0xef, 0xbb, 0xbf];

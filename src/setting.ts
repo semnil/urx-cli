@@ -18,6 +18,7 @@ import {
   type CompositeReadProgress,
   type CompositeStep,
   type OperationFailure,
+  type PendingEffects,
   type Reading,
   type UnverifiedCondition,
   type VerifiedPlan,
@@ -199,7 +200,7 @@ const sourceTokensOf = (setting: SettingBinding["setting"]): readonly string[] =
   Object.keys((settingDefinitions[setting].rule as { readonly sources?: Readonly<Record<string, unknown>> }).sources ?? {});
 
 /** How a person reads a target: `input 1`, `source aux`, `channel 5 left`, `channel 1 band low`, `send channel-1 to mix-1`, `bus fx-1`. */
-function targetText(target: Target): string {
+export function targetText(target: Target): string {
   if ("input" in target) return `input ${target.input}`;
   if ("destination" in target) return `send ${target.source} to ${target.destination}`;
   if ("parameter" in target) return `bus ${target.bus} ${target.effect} ${target.parameter}`;
@@ -251,6 +252,8 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
 export interface SharedRun {
   guard(): Promise<ConsoleLockGuard | null>;
   readonly affected?: ReadonlySet<UnverifiedCondition>;
+  /** A dry run's earlier unsent writes, for a settings application to read and add its own steps to (O13). */
+  readonly pending?: PendingEffects;
 }
 
 /**
@@ -405,7 +408,8 @@ export class SettingCommand {
       context.cancel("interrupted");
       transport.cancelAll("interrupted");
     });
-    const stopped = (error: unknown) => this.#stopped(run, error);
+    const since = run.mark();
+    const stopped = (error: unknown) => this.#stopped(run, error, since);
     try {
       // No request starts once the command has stopped, as after a failed standard error (U5).
       if (run.first() !== null) {
@@ -482,7 +486,7 @@ export class SettingCommand {
     }
   }
 
-  #stopped(run: CommandRun, error: unknown): void {
+  #stopped(run: CommandRun, error: unknown, since: number): void {
     const operation = operationFailureOf(error);
     if (operation === undefined) {
       run.stop({ code: "internal_error", message: "An internal error occurred." });
@@ -498,11 +502,11 @@ export class SettingCommand {
     if (this.verb !== "set" && read !== null && typeof read === "object" && typeof read.failedComponent === "string") this.#failedComponent ??= read.failedComponent;
     // The cancellation a Ctrl+C asked for is that Ctrl+C, already the stop, as a watch's failed output is.
     const asked = (code: string) => (code === "interrupted" && run.interruption.interrupted) || code === this.#cancelled;
-    if (!asked(operation.code)) run.stop(operationFailure(operation as OperationFailure));
-    // A cause found after the first stop, such as a sent lock read's own failure after a
-    // Ctrl+C, is reported beside it once (E3), even with the stop's own code.
+    // A cause found after the first stop, such as a sent lock read's own failure after a Ctrl+C, is reported beside
+    // it once (E3), even with the stop's own code. Those the guard met before the Ctrl+C reached it, though it
+    // reported them after (`beforeCancel`), go before the stops found since the command started.
     const later = operation.later;
-    if (later !== undefined && !asked(later.code)) run.stop(laterFailure(later));
+    run.stopInOrder([operationFailure(operation as OperationFailure), later === undefined ? null : laterFailure(later)], operation.beforeCancel ?? 0, since, asked);
     // A guard that could not release its own resources after failing reports that cause too.
     if (typeof evidence?.cleanup === "string") run.stop(failure(evidence.cleanup as CauseCode));
   }

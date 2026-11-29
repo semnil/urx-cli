@@ -46,6 +46,7 @@ function renderCommand(command: CommandSpec, mode: Mode): string {
   ].join(" ");
   const lines = [`Usage: ${usage}`, "", command.summary + "."];
   if (!command.modes.includes(mode)) lines.push(`Available ${onlyIn(command.modes)}.`);
+  for (const note of command.notes ?? []) lines.push("", note);
   const rows = [
     ...(command.positional === undefined ? [] : [[command.positional.name, command.positional.description] as const]),
     ...accepted.map((argument) => [written(argument), argument.description] as const),

@@ -100,3 +100,43 @@ export interface ResultRecord {
 /** One JSON line: non-ASCII characters as UTF-8, with ordinary JSON escaping (K26). */
 export const jsonLine = (record: ResultRecord): string =>
   `${JSON.stringify({ type: record.type, command: record.command, data: record.data, error: record.error })}\n`;
+
+/**
+ * The same JSON line as `jsonLine`, in pieces (F18-Z-A): the record's objects
+ * and arrays down to `depth` levels are written member by member, so a large
+ * result is encoded as it is written, never as a second whole string.
+ */
+export function* jsonLinePieces(record: ResultRecord, depth = 4): Generator<string> {
+  yield* pieces({ type: record.type, command: record.command, data: record.data, error: record.error }, depth);
+  yield "\n";
+}
+
+function* pieces(value: unknown, depth: number): Generator<string> {
+  if (depth > 0 && Array.isArray(value)) {
+    yield "[";
+    for (const [index, member] of value.entries()) {
+      if (index > 0) yield ",";
+      // JSON writes an array member that has no JSON form as null.
+      yield* unwritten(member) ? ["null"] : pieces(member, depth - 1);
+    }
+    yield "]";
+    return;
+  }
+  if (depth > 0 && typeof value === "object" && value !== null && Object.getPrototypeOf(value) === Object.prototype) {
+    yield "{";
+    let first = true;
+    for (const [key, member] of Object.entries(value)) {
+      // JSON leaves out a member that has no JSON form.
+      if (unwritten(member)) continue;
+      yield `${first ? "" : ","}${JSON.stringify(key)}:`;
+      first = false;
+      yield* pieces(member, depth - 1);
+    }
+    yield "}";
+    return;
+  }
+  yield JSON.stringify(value);
+}
+
+/** A value JSON has no form for. */
+const unwritten = (value: unknown): boolean => value === undefined || typeof value === "function" || typeof value === "symbol";

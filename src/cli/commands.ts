@@ -55,6 +55,8 @@ export interface CommandSpec {
   readonly arguments: readonly ArgumentSpec[];
   /** A command takes at most one positional argument, and it is then required. */
   readonly positional?: PositionalSpec;
+  /** Paragraphs the command's help prints after its summary. */
+  readonly notes?: readonly string[];
 }
 
 const JSON_FLAG: ArgumentSpec = Object.freeze({
@@ -98,7 +100,13 @@ const SETTING_JSON: ArgumentSpec = Object.freeze({ ...JSON_FLAG, modes: Object.f
 const WATCH_JSON: ArgumentSpec = Object.freeze({ ...SETTING_JSON, description: "Print each observation, then the result, as one JSON record a line on standard output" });
 
 const command = (spec: CommandSpec): CommandSpec =>
-  Object.freeze({ ...spec, path: Object.freeze([...spec.path]), modes: Object.freeze([...spec.modes]), arguments: Object.freeze([...spec.arguments]) });
+  Object.freeze({
+    ...spec,
+    path: Object.freeze([...spec.path]),
+    modes: Object.freeze([...spec.modes]),
+    arguments: Object.freeze([...spec.arguments]),
+    ...(spec.notes === undefined ? {} : { notes: Object.freeze([...spec.notes]) }),
+  });
 
 /** The target arguments of one bound setting's command, by its target syntax. */
 function targetArguments(setting: SettingBinding, verb: SettingVerb): ArgumentSpec[] {
@@ -310,6 +318,21 @@ export const COMMANDS: readonly CommandSpec[] = Object.freeze([
       name: "<file>",
       description: "The command file. A relative path is resolved against the working directory",
     },
+  }),
+  command({
+    path: ["settings", "apply"],
+    summary: "Apply the CURRENT settings of a settings file (.urxf) to the connected device",
+    modes: ["one-shot", "console", "command-file"],
+    arguments: [SETTING_DEVICE, SETTING_JSON, VERBOSE_FLAG, { ...ONE_SHOT_DRY_RUN, description: "Show the writes that would be sent, in order, without sending any" }],
+    positional: {
+      name: "<file>",
+      description: "The settings file. A relative path is resolved against the working directory; on a command-file line, against the command file's folder",
+    },
+    notes: [
+      "The file is read once and every chunk's structure is checked; only its CURRENT chunk is applied. Its values are read for the connected device's model: the file does not record which model saved it, and nothing is converted from another model's channel numbering.",
+      "Each setting the model's coverage includes needs a valid value in the file, or nothing is sent. The sample rate and Follow USB are not changed: the device's sample rate must be the file's, and a change to it while the file is applied stops the writes not yet sent. The writes are sent one at a time in a fixed order, each with its own checks, and stop at the first failure; writes already accepted are kept, and nothing is undone or read back.",
+      "Values are rounded as each setting's `set` rounds them, and sent in the setting's own encoding. The result lists every planned write with its outcome, then each known setting the file is not applied to, with its reason: excluded_by_scope, not_writable, inactive_bank or device_controlled. Effect parameters an effect selector does not select, and file data no setting reads, are not listed.",
+    ],
   }),
   ...SETTING_BINDINGS.flatMap(settingCommands),
   ...meterCommands(),

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { escapeForDisplay } from "./escape.js";
 import { lifecycleFailure } from "./messages.js";
-import { baseExitCode, jsonLine, type CauseCode } from "./result.js";
+import { baseExitCode, jsonLine, jsonLinePieces, type CauseCode } from "./result.js";
 
 describe("exit codes from a cause (E1, OV-EXIT)", () => {
   it("take E1's category, and OV-EXIT's base code for the causes that fit none", () => {
@@ -58,5 +58,25 @@ describe("lifecycle failures (E2)", () => {
       message: "A response could not be read during discovery.",
     });
     expect(lifecycleFailure({ kind: "cancelled", phase: "discovery" })).toEqual({ code: "interrupted", message: "Interrupted." });
+  });
+});
+
+describe("a JSON line in pieces (F18-Z-A)", () => {
+  it("join to the same line as jsonLine, members without a JSON form left out or written null as JSON leaves them", () => {
+    const data = {
+      mode: "execute",
+      steps: [
+        { setting: "channel.fader", target: { channel: 1 }, requested: { value: -6, state: "finite", unit: "dB" }, error: null },
+        { setting: "channel.name", target: { channel: 2 }, requested: "Vox \u0000 \"é\"", left: undefined },
+      ],
+      nested: { deeper: { deepest: { values: [1, undefined, () => 0, "x"] } } },
+      none: undefined,
+      empty: [],
+      object: {},
+    };
+    const record = { type: "result" as const, command: "settings apply", data, error: null };
+    const pieces = [...jsonLinePieces(record)];
+    expect(pieces.join("")).toBe(jsonLine(record));
+    expect(pieces.length).toBeGreaterThan(10);
   });
 });

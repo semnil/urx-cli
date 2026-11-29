@@ -6,9 +6,9 @@
 import type { Diagnostics, Stage } from "./diagnostics.js";
 import { ABANDONED, type CommandInterruption } from "./interrupts.js";
 import { operationFailureOf, type OperationFailure } from "@urx/device-control/operations";
-import { failure, failureLine, operationFailure, stderrFailure, stdoutFailure as stdoutFailureOf } from "./messages.js";
-import { writeWithDeadline, type OutputFailure, type OutputStream } from "./output.js";
-import { baseExitCode, EXIT, jsonLine, type CauseCode, type ResultError } from "./result.js";
+import { failure, failureLine, laterFailure, operationFailure, stderrFailure, stdoutFailure as stdoutFailureOf } from "./messages.js";
+import { writeChunksWithDeadline, type OutputFailure, type OutputStream } from "./output.js";
+import { baseExitCode, EXIT, jsonLinePieces, type CauseCode, type ResultError } from "./result.js";
 
 /** The command's first stopping cause and the failures found after it (E3). */
 class Stops {
@@ -25,6 +25,18 @@ class Stops {
     else this.#later.push(error);
   }
 
+  /** `error` placed before the stops from `index` on, in the order found. */
+  stopBefore(error: ResultError, index: number): void {
+    const all = this.all();
+    if (index >= all.length) {
+      this.stop(error);
+      return;
+    }
+    all.splice(index, 0, error);
+    this.#first = all[0] as ResultError;
+    this.#later.splice(0, this.#later.length, ...all.slice(1));
+  }
+
   /** Every stop, in the order found. */
   all(): ResultError[] {
     return this.#first === null ? [] : [this.#first, ...this.#later];
@@ -33,11 +45,12 @@ class Stops {
 
 /**
  * What a decided result contributes: its record's data, and its human-readable
- * text, which a failed result can have too, such as a write's outcome.
+ * text, which a failed result can have too, such as a write's outcome. A long
+ * text can come in pieces, written as they are produced (F18-Z-A).
  */
 export interface Outcome {
   readonly data: Readonly<Record<string, unknown>> | null;
-  readonly human: string | null;
+  readonly human: string | Iterable<string> | null;
 }
 
 export class CommandRun {
@@ -76,6 +89,32 @@ export class CommandRun {
   }
 
   /**
+   * A stop an operation found before a Ctrl+C reached it, though that Ctrl+C
+   * was recorded first while the operation still ran its cleanup: it goes
+   * before the stops found since `since`, a mark taken when the operation
+   * started, so the first stopping cause stays first (E3).
+   */
+  stopBefore(error: ResultError, since: number): void {
+    this.#stops.stopBefore(error, since);
+  }
+
+  /**
+   * An operation's causes as stops, in the order it met them (E3): the first
+   * `before` of `found` (an entry may be null) came before a Ctrl+C reached
+   * the operation, which reported them after, so they go before the stops
+   * found since `since`, a mark taken when it started; the rest after them.
+   * One `asked` names, the cancellation the run asked for, is the stop already.
+   */
+  stopInOrder(found: readonly (ResultError | null)[], before: number, since: number, asked: (code: string) => boolean): void {
+    let at = since;
+    for (const [index, stop] of found.entries()) {
+      if (stop === null || asked(stop.code)) continue;
+      if (index < before) this.#stops.stopBefore(stop, at++);
+      else this.#stops.stop(stop);
+    }
+  }
+
+  /**
    * A stage event in the diagnostics. Standard error that stops accepting
    * lines is an output failure: it stops the command (U5).
    */
@@ -100,10 +139,28 @@ export class CommandRun {
     return this.#stops.all();
   }
 
-  /** An operation's failure as a stop: its cause, or an internal error for anything else. */
-  stopWith(error: unknown): void {
+  /**
+   * An operation's failure as a stop: its cause, or an internal error for
+   * anything else. The cancellation a Ctrl+C asked for is that Ctrl+C,
+   * already the stop. A cause found after it, and the release a Console Lock
+   * guard could not make after its registration failed (its `progress.cleanup`
+   * code), are reported beside it once each (E3). A failed release's own
+   * cleanup is that release's failure, which is the stop already. Of the
+   * failure and its later cause, those the operation met before the Ctrl+C
+   * reached it, though it reported them after (`beforeCancel`), go before the
+   * stops found since `since`, a mark taken when the operation started.
+   */
+  stopWith(error: unknown, since?: number): void {
     const operation = operationFailureOf(error);
-    this.#stops.stop(operation === undefined ? { code: "internal_error", message: "An internal error occurred." } : operationFailure(operation as OperationFailure));
+    if (operation === undefined) {
+      this.#stops.stop({ code: "internal_error", message: "An internal error occurred." });
+      return;
+    }
+    const asked = (code: string) => code === "interrupted" && this.#interruption.interrupted;
+    const found = [operationFailure(operation as OperationFailure), operation.later === undefined ? null : laterFailure(operation.later)];
+    this.stopInOrder(found, since === undefined ? 0 : (operation.beforeCancel ?? 0), since ?? 0, asked);
+    const cleanup = (operation.progress as { readonly cleanup?: unknown } | null)?.cleanup;
+    if (typeof cleanup === "string") this.#stops.stop(failure(cleanup as CauseCode));
   }
 
   /** Standard output's failure, once the result or a watch row could not be written; nothing is written to it after. */
@@ -149,8 +206,10 @@ export class CommandRun {
     // JSON carries a failure in its record; human-readable output reports it on standard error,
     // beside whatever the result still has to show. Once standard output has failed, nothing is written to it.
     const broken = this.#stdoutBroken;
-    const text = broken !== null ? null : json ? jsonLine(record) : outcome.human;
-    const written = text === null ? null : await interruption.race(writeWithDeadline(stdout, text));
+    // The record is written as it is encoded, in bounded writes under one deadline (O7, F18-Z-A).
+    const human = outcome.human;
+    const text = broken !== null ? null : json ? jsonLinePieces(record) : typeof human === "string" ? [human] : human;
+    const written = text === null ? null : await interruption.race(writeChunksWithDeadline(stdout, text, undefined, undefined, () => interruption.abandoned));
     if (written === ABANDONED) return EXIT.interrupted;
     // A failed write of the result stops the command where the CLI detects it, after any earlier stop.
     const stdoutFailure: { readonly failure: OutputFailure; readonly error: ResultError } | null =
