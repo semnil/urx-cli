@@ -167,6 +167,28 @@ describe("a command file (B1, B2, O3, O14, J1)", () => {
     expect(at.requests).toEqual(CONNECT);
   });
 
+  it("check every read's target against the model before the first line runs: an FX parameter its bus or effect lacks sends nothing (B2)", async () => {
+    const at = await unit();
+    for (const read of [
+      "bus fx parameter get --bus fx-2 --effect rev-x-hall --parameter decay",
+      "bus fx parameter get --bus fx-1 --effect mono-delay --parameter room-size",
+      "bus fx parameter get --bus stereo --effect mono-delay --parameter bpm",
+    ]) {
+      const before = at.requests.length;
+      const run = await urx(["run", file(`channel on set --channel 1 --value on\n${read}\n`), "--json"], at.listPort);
+      expect(run.exit, read).toBe(1);
+      expect(records(run.stdout), read).toEqual([
+        expect.objectContaining({
+          type: "summary",
+          data: expect.objectContaining({ commands: [{ line: 1, outcome: "not_run" }, { line: 2, outcome: "not_run" }], failure_line: 2 }),
+          error: expect.objectContaining({ code: "unsupported_operation" }),
+        }),
+      ]);
+      // Discovery and the opening only: no lock registration, no parameter request.
+      expect(at.requests.slice(before), read).toEqual(CONNECT);
+    }
+  });
+
   it("stop at the first failure, keep the lines before it, and exit 6 after an earlier success or with the line's own code without one", async () => {
     const at = await unit({ writeResponses: { "/vd/parameters/140:0:1": 400 } });
     const path = file("channel on set --channel 1 --value on\nchannel on set --channel 2 --value on\nchannel on set --channel 3 --value on\n");
