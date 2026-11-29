@@ -51,10 +51,10 @@ import { baseExitCode, EXIT, type ResultError } from "./result.js";
 import { settingLabel, type SettingIo } from "./setting.js";
 import { decimalText, isSupported, quoted, sameValue, targetRuleOf, valueJson, valueText } from "./values.js";
 
-/** Settings the run never writes: +48V, the oscillator's sound, the clock, and the power (F22-T-A). */
+/** Settings the run never writes: +48V, every oscillator setting (its sound and where it goes), the clock, and the power (F22-T-A). */
 export const EXCLUDED_SETTINGS: ReadonlySet<SettingId> = new Set<SettingId>([
   "input.phantom",
-  "oscillator.on",
+  ...(Object.keys(settingDefinitions) as SettingId[]).filter((setting) => setting.startsWith("oscillator.")),
   "device.sample-rate",
   "device.follow-usb",
   "device.auto-power-off",
@@ -71,6 +71,7 @@ export const SIDE_EFFECT_SETTINGS: ReadonlySet<SettingId> = new Set<SettingId>([
   "channel.processing-mode",
   "channel.ssmcs.preset",
   "channel.comp.one-knob.on",
+  "channel.comp.auto-makeup",
   "channel.comp.one-knob.level",
   "channel.eq.one-knob.on",
   "channel.eq.one-knob.type",
@@ -87,8 +88,12 @@ export const SIDE_EFFECT_SETTINGS: ReadonlySet<SettingId> = new Set<SettingId>([
   "bus.geq.link",
 ]);
 
-/** The Multi-band compressor's 1-knob parameters, which set other parameters of its engine. */
-const SIDE_EFFECT_PARAMETERS: ReadonlySet<string> = new Set(["one-knob-on", "one-knob-level"]);
+/**
+ * The effect parameters whose write sets others or decides which the unit
+ * drives: the Multi-band compressor's 1-knob, a Delay's Sync, Pitch Fix's
+ * MIDI Enable and Scale.
+ */
+const SIDE_EFFECT_PARAMETERS: ReadonlySet<string> = new Set(["one-knob-on", "one-knob-level", "sync", "midi-enable", "scale"]);
 
 /** How long the reads after a phase's writes wait for those writes' own notifications: the transport's response bound. */
 const SETTLE_DEADLINE_MS = 5000;
@@ -162,6 +167,8 @@ interface Item {
   restored: boolean;
   /** The notification count once its last write back was read: a later notification of its address changed it again. */
   settledAt?: number;
+  /** The notification count once it was last read after the subscriptions: a later notification of its address changed it. */
+  readAt?: number;
   /** Whether a read after one of its writes found no notification of that write by the deadline. */
   unsettled: boolean;
   verdict: Verdict | null;
@@ -396,8 +403,12 @@ class SelfTestCommand {
   #subscribed = 0;
   /** The notification count once the run's subscriptions were active: a later notification of an address is a change. */
   #baseline = 0;
-  /** Whether the last write back was read, so nothing the run wrote is left changed. */
-  #finished = false;
+  /** Each item by its setting and target, for the values that decide which settings the unit drives. */
+  #byKey = new Map<string, Item>();
+  /** The items whose values decide which settings the unit drives: a 1-knob, Auto Makeup, a Delay's Sync, Pitch Fix's MIDI Enable and Scale. */
+  #controllers: readonly Item[] = [];
+  /** Whether the recorder has read other than `stopped` since the capture. */
+  #recording = false;
   /** Per address key, the count of notifications when its latest arrived. */
   readonly #seen = new Map<string, number>();
   #notified = 0;
@@ -546,13 +557,20 @@ class SelfTestCommand {
    * candidate its planner takes to another value, `excluded` where none does.
    */
   async #check(context: OperationContext, items: readonly Item[]): Promise<void> {
-    // A setting the unit drives by what another setting read (F18-O, F18-D-A, F18-X-A, F18-N-A), as settings apply leaves it.
-    const read = new Map(items.filter((item) => item.restoreValue !== undefined).map((item) => [`${item.setting} ${JSON.stringify(item.target)}`, item.restoreValue]));
-    const drives = deviceDriven((setting, target) => read.get(`${setting} ${JSON.stringify(target)}`));
-    const driven = (item: Item) => drives(item.setting, item.target);
+    this.#byKey = new Map(items.map((item) => [`${item.setting} ${JSON.stringify(item.target)}`, item]));
+    const controllers = new Set<Item>();
+    const ask = deviceDriven((setting, target) => {
+      const controller = this.#byKey.get(`${setting} ${JSON.stringify(target)}`);
+      if (controller !== undefined) controllers.add(controller);
+      return undefined;
+    });
+    for (const item of items) ask(item.setting, item.target);
+    this.#controllers = [...controllers];
+    // A side-effect write changes settings natively: where any setting could not be read, they might fall on one the run cannot put back (ST-2).
+    const unread = items.some((item) => item.verdict === "unread");
     for (const item of items) {
       if (item.verdict !== null) continue;
-      if (driven(item)) {
+      if (this.#driven(item)) {
         item.verdict = "not_applicable";
         continue;
       }
@@ -572,6 +590,10 @@ class SelfTestCommand {
         else item.verdict = "excluded";
         continue;
       }
+      if (item.cls === "side_effect" && unread) {
+        item.verdict = "unrestorable_effect";
+        continue;
+      }
       for (const value of item.cls === "side_effect" ? this.#effectCandidates(item, items) : candidates(this.#model, item, contextOf(item, items))) {
         const planned = await this.#plan(context, item, value);
         if ("planned" in planned && !same(planned.planned, item.restoreValue)) {
@@ -581,6 +603,59 @@ class SelfTestCommand {
       }
       if (item.test === undefined) item.verdict = item.cls === "side_effect" ? "unrestorable_effect" : "excluded";
     }
+  }
+
+  /**
+   * Whether the unit drives the item by another setting's value (F18-O,
+   * F18-D-A, F18-X-A, F18-N-A), as settings apply leaves such a setting
+   * unwritten, by the values the run takes the unit to hold now; one whose
+   * driving setting was not read is not known to be driven.
+   */
+  #driven(item: Item): boolean {
+    return deviceDriven((setting, target) => this.#byKey.get(`${setting} ${JSON.stringify(target)}`)?.current)(item.setting, item.target);
+  }
+
+  /**
+   * Whether the recorder still reads stopped, read again before each
+   * recorder source write, test or write back: once it reads otherwise, or
+   * cannot be read, no recorder source is written (ST-3). Null where the run
+   * stopped.
+   */
+  async #recorderStopped(run: CommandRun, context: OperationContext, phase: PhaseName): Promise<boolean | null> {
+    if (this.#recording) return false;
+    const state = await this.#read(run, context, phase, "recorder.state", {});
+    if (state === null) return null;
+    if (!("value" in state) || state.value !== "stopped") this.#recording = true;
+    return !this.#recording;
+  }
+
+  /** Whether a notification of one of the item's addresses came after its last read. */
+  #stale(item: Item): boolean {
+    const since = item.readAt ?? this.#baseline;
+    return item.keys !== undefined && item.keys.some((key) => (this.#seen.get(key) ?? 0) > since);
+  }
+
+  /**
+   * Reads again each controller a notification changed after its last read,
+   * so which settings the unit drives is decided on what it holds: a write
+   * changes a 1-knob or Auto Makeup natively.
+   */
+  async #refresh(run: CommandRun, context: OperationContext, phase: PhaseName): Promise<boolean> {
+    for (const item of this.#controllers) {
+      if (!this.#stale(item)) continue;
+      const read = await this.#read(run, context, phase, item.setting, item.target);
+      if (read === null) return false;
+      item.readAt = this.#notified;
+      if ("failure" in read) item.verdict ??= "unread";
+      else item.current = writeValueOf(item, read.value);
+    }
+    return true;
+  }
+
+  /** Whether a notification of one of the item's addresses came after its last write back, or after the first write where it was never written back. */
+  #changed(item: Item): boolean {
+    const since = item.settledAt ?? this.#baseline;
+    return item.keys !== undefined && item.keys.some((key) => (this.#seen.get(key) ?? 0) > since);
   }
 
   /** Whether the model writes any value at the item's target: one of its candidates passes the static checks. */
@@ -646,6 +721,14 @@ class SelfTestCommand {
     for (const item of batch) {
       // After a lock or a Ctrl+C the next write is refused, and its refusal is the run's stop.
       if (run.first() !== null) return false;
+      // Nothing is written that the unit drives, nor a recorder source once the recorder has left stopped: a test write is
+      // then not made, and a write back is left owed.
+      const stopped = item.setting === "recorder.source" ? await this.#recorderStopped(run, context, phase) : true;
+      if (stopped === null) return false;
+      if (!stopped || this.#driven(item)) {
+        if (testing) item.verdict ??= "not_applicable";
+        continue;
+      }
       marks.set(item, this.#notified);
       this.#count(phase, "writes");
       const value = testing ? item.test?.requested : item.restoreValue;
@@ -707,6 +790,7 @@ class SelfTestCommand {
     for (const item of sent) {
       const read = await this.#read(run, context, phase, item.setting, item.target);
       if (read === null) return false;
+      item.readAt = this.#notified;
       if ("failure" in read) {
         item.verdict ??= "unread";
         continue;
@@ -719,8 +803,9 @@ class SelfTestCommand {
         if (!same(item.current, planned)) item.verdict ??= "mismatch";
       } else {
         item.restoreRead = read.value;
-        item.restored = true;
-        item.settledAt = this.#notified;
+        // Written back only when it reads back as it was read.
+        item.restored = same(item.current, item.restoreValue);
+        if (item.restored) item.settledAt = this.#notified;
         if (!same(item.current, planned) || !same(planned, item.restoreValue)) item.verdict ??= "restore_mismatch";
       }
     }
@@ -783,10 +868,16 @@ class SelfTestCommand {
     const ordered = k36Order([...items, ...effects]);
     this.#items = ordered;
     await this.#check(context, ordered);
-    // A value read that its own write cannot give back refuses the run before any write (ST-2).
+    // A value read that its own write cannot give back refuses the run before any write (ST-2), as does a level or gain
+    // the run cannot read, which it could neither floor safely nor put back.
     if (ordered.some((item) => item.verdict === "unrestorable")) {
       this.#refused = true;
       run.stop({ code: "precondition_failed", message: "A value read could not be written back as it was read, so nothing was written; the result lists those items as unrestorable." });
+      return;
+    }
+    if (ordered.some((item) => item.cls === "silence" && item.verdict === "unread")) {
+      this.#refused = true;
+      run.stop({ code: "precondition_failed", message: "An output level, a bus master or an input gain could not be read, so nothing was written; the result lists it as unread." });
       return;
     }
     const testing = ordered.filter((item) => item.test !== undefined);
@@ -810,12 +901,23 @@ class SelfTestCommand {
       would("test", plain.length);
       would("restore", sideEffects.length + plain.length);
       would("unsilence", silence.length);
+      // The recorder state read before each recorder source write.
+      const sources = plain.filter((item) => item.setting === "recorder.source").length;
+      this.#count("test", "reads", sources);
+      this.#count("restore", "reads", sources);
       return;
     }
     if (!(await this.#subscribe(run, context, [...addresses.values()], subscriptions))) return;
     this.#baseline = this.#notified;
-    // Silence first; then each side-effect item's own round trip; then every other test write.
+    // Silence first, each level or gain read back at its lowest value before anything that can make a sound is written.
     if (!(await this.#phase(run, context, "silence", silence, "test"))) return;
+    const owedBack = (item: Item) => item.written || this.#changed(item);
+    if (!silence.every((item) => item.written && item.verdict === null && same(item.current, item.test?.planned))) {
+      if (!(await this.#phase(run, context, "unsilence", silence.filter(owedBack), "back"))) return;
+      run.stop({ code: "precondition_failed", message: "An output level, a bus master or an input gain did not read back at its lowest value, so no other setting was written; the levels were written back." });
+      return;
+    }
+    // Then each side-effect item's own round trip; then every other test write.
     for (const item of sideEffects) {
       if (!(await this.#phase(run, context, "side_effects", [item], "test"))) return;
       // A test write the unit refused changed nothing to write back.
@@ -823,23 +925,25 @@ class SelfTestCommand {
     }
     // A later side-effect write or a test write may change a side-effect item natively: only the final write back restores it.
     for (const item of sideEffects) item.restored = false;
+    // A setting the unit now drives takes no test write: the side-effect writes may have changed what drives it.
+    if (!(await this.#refresh(run, context, "test"))) return;
     if (!(await this.#phase(run, context, "test", plain, "test"))) return;
-    // Every written item back in K36 order, a side-effect item again for what other writes changed; silence last.
-    if (!(await this.#phase(run, context, "restore", ordered.filter((item) => item.cls !== "silence" && item.written), "back"))) return;
-    this.#finished = await this.#phase(run, context, "unsilence", silence.filter((item) => item.written), "back");
+    if (!(await this.#refresh(run, context, "restore"))) return;
+    // Every written item back in K36 order, a side-effect item again for what other writes changed, and every item a
+    // write changed natively though the run never wrote it back; silence last.
+    if (!(await this.#phase(run, context, "restore", ordered.filter((item) => item.cls !== "silence" && owedBack(item)), "back"))) return;
+    await this.#phase(run, context, "unsilence", silence.filter(owedBack), "back");
   }
 
   /**
-   * Whether a stop left the item other than it was read: written and not
-   * written back, or, before the last write back, changed after its own
-   * last write back, or after the first write where it was not written, as
-   * a side-effect write changes other settings natively (ST-2).
+   * Whether the run left the item other than it was read: written and not
+   * read back as it was read, or notified as changed after its last write
+   * back, or after the first write where it was never written back, as a
+   * side-effect write changes other settings natively (ST-2).
    */
   #unrestored(item: Item): boolean {
     if (item.written && !item.restored) return true;
-    if (this.#finished || item.restoreValue === undefined || item.keys === undefined) return false;
-    const since = item.settledAt ?? this.#baseline;
-    return item.keys.some((key) => (this.#seen.get(key) ?? 0) > since);
+    return item.restoreValue !== undefined && this.#changed(item);
   }
 
   /** The items a stop left other than they were read: K36 order, the silence items last (ST-6). */
@@ -858,7 +962,8 @@ class SelfTestCommand {
   #settle(): void {
     for (const item of this.#items) {
       if (item.verdict === "uncertain") continue;
-      if (this.#unrestored(item)) item.verdict = "not_restored";
+      // A write back read as another value keeps that finding; any other item left changed is not restored.
+      if (this.#unrestored(item)) item.verdict = item.verdict === "restore_mismatch" ? "restore_mismatch" : "not_restored";
       else if (item.written && item.unsettled && (item.verdict === null || item.verdict === "mismatch" || item.verdict === "restore_mismatch")) item.verdict = "unsettled";
       else if (item.written && item.verdict === null) item.verdict = "round_tripped";
     }
