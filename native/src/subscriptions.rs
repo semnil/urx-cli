@@ -20,6 +20,7 @@ use urx_device_transport::connection;
 use urx_device_transport::delivery::{BatchTicket, NotificationBatch};
 use urx_device_transport::i64_text;
 use urx_device_transport::lifecycle::{Cause, Cleanup, Failure, LifecycleFailure, Phase};
+use urx_device_transport::request::RequestCause;
 use urx_device_transport::subscription::{SubscriptionAddress, TokenId};
 use urx_device_transport::wire::{MeterAddress, Notification, ParameterAddress};
 
@@ -106,17 +107,42 @@ pub struct BatchRecord {
 /// open connection does not by itself keep Node running.
 pub type BatchFunction = ThreadsafeFunction<BatchRecord, (), BatchRecord, Status, false, true, 1>;
 
-/// The handlers a connection is opened with (K37). The transport delivers no
-/// terminal event, so `notifications` is the only handler.
+/// The JavaScript function told once that the connection ended of itself,
+/// with the cause's code: one argument and no error channel, so it must not
+/// throw. It is weak: an open connection does not by itself keep Node running.
+pub type EndFunction = ThreadsafeFunction<String, (), String, Status, false, true, 1>;
+
+/// A transport cause as its code (E2), as the request records name it.
+fn cause_code(cause: RequestCause) -> &'static str {
+    match cause {
+        RequestCause::InvalidInput => "invalid_input",
+        RequestCause::PreconditionFailed => "precondition_failed",
+        RequestCause::NotConnected => "not_connected",
+        RequestCause::SendTimeout => "send_timeout",
+        RequestCause::ResponseTimeout => "response_timeout",
+        RequestCause::TeardownTimeout => "teardown_timeout",
+        RequestCause::DeviceRejected => "device_rejected",
+        RequestCause::InvalidResponse => "invalid_response",
+        RequestCause::ConnectionLost => "connection_lost",
+        RequestCause::NotificationOverflow => "notification_overflow",
+        RequestCause::InternalError => "internal_error",
+    }
+}
+
+/// The handlers a connection is opened with (K37): its notification batches,
+/// and its own end (the transport's terminal handler).
 #[napi(object, object_to_js = false)]
 pub struct Handlers {
     pub notifications: BatchFunction,
+    pub ended: EndFunction,
 }
 
 /// The delivery state a connection shares with its notification handler.
 pub struct Delivery {
     /// Released once the connection has closed.
     pub(crate) function: Mutex<Option<Arc<BatchFunction>>>,
+    /// Told the connection's own end; released with `function`.
+    ended: Mutex<Option<Arc<EndFunction>>>,
     /// The CLI's name for each admitted token; a name is never reused.
     tokens: Mutex<HashMap<TokenId, String>>,
     /// The batches delivered and not yet acknowledged, by ticket.
@@ -132,6 +158,7 @@ impl Delivery {
     pub fn new(handlers: Handlers, fatal: Weak<Mutex<Option<FatalSender>>>) -> Arc<Self> {
         Arc::new(Delivery {
             function: Mutex::new(Some(Arc::new(handlers.notifications))),
+            ended: Mutex::new(Some(Arc::new(handlers.ended))),
             tokens: Mutex::default(),
             batches: Mutex::default(),
             next_batch: AtomicU64::new(0),
@@ -143,6 +170,22 @@ impl Delivery {
     /// Lets go of the JavaScript function once nothing more can be delivered.
     pub fn release_function(&self) {
         lock(&self.function).take();
+        lock(&self.ended).take();
+    }
+
+    /// The handler the transport tells, once, that the connection ended of
+    /// itself; the cause goes to JavaScript as its code.
+    pub fn end_handler(self: &Arc<Self>) -> connection::EndHandler {
+        let delivery = Arc::clone(self);
+        Arc::new(move |cause| {
+            let function = lock(&delivery.ended).clone();
+            if let Some(function) = function {
+                function.call(
+                    cause_code(cause).to_owned(),
+                    ThreadsafeFunctionCallMode::NonBlocking,
+                );
+            }
+        })
     }
 
     /// The handler the transport calls on its delivery thread.
@@ -418,6 +461,16 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cause_is_told_by_its_code() {
+        assert_eq!(cause_code(RequestCause::ConnectionLost), "connection_lost");
+        assert_eq!(
+            cause_code(RequestCause::NotificationOverflow),
+            "notification_overflow"
+        );
+        assert_eq!(cause_code(RequestCause::InternalError), "internal_error");
+    }
 
     #[test]
     fn an_identifier_is_an_integral_u32_and_nothing_is_converted_into_one() {

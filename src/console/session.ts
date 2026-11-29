@@ -160,7 +160,9 @@ class Session {
   readonly #keys: KeyInterrupts;
   readonly #input: ConsoleInput;
   readonly #editor: Interface;
-  #connected: Connected | null;
+  #connected: Connected | null = null;
+  /** Removes the listener of the held connection's own end. */
+  #unwatch: (() => void) | null = null;
   /** The submitted lines, newest first, in memory only (U2, U7). */
   readonly #history: string[] = [];
   /** The running command's interruption: Ctrl+C, and the input's end, reach it (I1, I4). */
@@ -176,7 +178,7 @@ class Session {
     this.#addon = addon;
     this.#keys = keys;
     this.#input = input;
-    this.#connected = connected;
+    this.#hold(connected);
     // The editor navigates the session's history and adds nothing to it itself: the session keeps it by U7's rules (U2).
     this.#editor = createInterface({
       input: input.editor,
@@ -216,9 +218,38 @@ class Session {
     else if (!this.#input.busy) this.#editor.close();
   }
 
+  /**
+   * Holds `connected` as the session's connection, watching its own end
+   * (K37): at the prompt that end ends the session at once; while a command
+   * runs, the command's own failure ends it, or the prompt after it does.
+   */
+  #hold(connected: Connected | null): void {
+    this.#unwatch?.();
+    this.#unwatch = null;
+    this.#connected = connected;
+    if (connected === null) return;
+    this.#unwatch = connected.opened.ended.onEnded(() => {
+      if (!this.#input.busy && this.#current === null) void this.#lost();
+    });
+  }
+
+  /** The held connection ended of itself: its cause on standard error, over the prompt, then the session ends with that cause's code (N1). */
+  async #lost(): Promise<void> {
+    const cause = this.#connected?.opened.ended.cause ?? null;
+    if (this.#ending || cause === null) return;
+    this.#io.terminal.editorOutput.write("\r\x1b[K");
+    const failed = await writeWithDeadline(this.#io.stderr, failureLine(failure(cause)));
+    await this.#end(failed === null ? baseExitCode(cause) : EXIT.failure);
+  }
+
   /** Back to the prompt: one notice if input was discarded meanwhile (U9), then the prompt for the connection's state (U6). */
   async #prompt(): Promise<void> {
     if (this.#ending) return;
+    // A connection that ended of itself while a command ran ends the session before the prompt.
+    if (this.#connected?.opened.ended.cause != null) {
+      await this.#lost();
+      return;
+    }
     if (this.#input.discarded) {
       const failed = await writeWithDeadline(this.#io.stderr, "urx: Input received while the command ran was discarded.\n");
       if (failed !== null) {
@@ -378,7 +409,7 @@ class Session {
    */
   async #switch(id: string, json: boolean, run: CommandRun, diagnostics: Diagnostics): Promise<number> {
     const previous = this.#connected;
-    this.#connected = null;
+    this.#hold(null);
     if (previous !== null) await disconnect(run, previous);
     if (run.first() === null) {
       const check = this.#addon ?? this.#io.addon();
@@ -388,7 +419,7 @@ class Session {
         // A connection verified before a Ctrl+C is the session's: only an interruption stopped it (U10).
         const kept = next !== null && run.stops().every((stop) => stop.code === "interrupted");
         if (next !== null && kept) {
-          this.#connected = next;
+          this.#hold(next);
           await diagnostics.line(connectedLine(next));
         } else if (next !== null) await disconnect(run, next);
       }
@@ -410,7 +441,7 @@ class Session {
     io.terminal.editorOutput.write(PASTE_MODE_OFF);
     let exit = code;
     const connected = this.#connected;
-    this.#connected = null;
+    this.#hold(null);
     if (connected !== null) {
       // Ctrl+C is the terminal's own again: a second one stops the wait for the close (I3).
       const interruption = new CommandInterruption(io.interrupts);

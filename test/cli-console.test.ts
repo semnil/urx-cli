@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
+import { failure } from "../src/messages.js";
 import { startPeer, type Peer, type PeerUnit } from "./device-center-peer.js";
 import { chunkBytes, currentOf, deviceValuesOf, fileBytes } from "./urxf-fixture.js";
 
@@ -344,16 +345,14 @@ describe("the session's connection (U4, U6, U10, N1)", () => {
     expect(await console_.exit).toBe(0);
   });
 
-  it("end the session when the connection is lost", async () => {
+  it("end the session when the connection is lost while it waits at the prompt, with nothing typed (N1, K37)", async () => {
     const at = await unit();
     const console_ = await session(at.listPort);
     await console_.prompts(1);
     await at.close();
     peer = undefined;
-    console_.type("channel fader get --channel 1\r");
-    const code = await console_.exit;
-    // The request finds the connection lost, or already ended and refuses to send it: either way the session ends.
-    expect(code).toBe(3);
-    expect(console_.stderr()).toMatch(/urx: (connection_lost|not_connected): /);
+    // Nothing is typed: the connection's own end ends the session.
+    expect(await console_.exit).toBe(3);
+    expect(console_.stderr()).toBe(`${FIRMWARE}urx: Connected to URX44 <id-a>.\nurx: connection_lost: ${failure("connection_lost").message}\n`);
   }, 20_000);
 });

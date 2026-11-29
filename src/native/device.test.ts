@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { closeConnection, discoverDevices, openDevice, selectDevice, type LifecycleAddon, type NativeConnection, type NativeHandlers } from "./device.js";
+import { ConnectionEnd } from "./end.js";
 import { NotificationRouter } from "./notifications.js";
 
 const unused = () => {
@@ -73,7 +74,7 @@ describe("native lifecycle records", () => {
     expect(await discoverDevices(fake(() => Promise.reject(new Error("binding"))), control, false)).toEqual(internal);
   });
 
-  it("adopt only a connection object the addon created, opened with its notification router", async () => {
+  it("adopt only a connection object the addon created, opened with its notification router and its end", async () => {
     const connection = new FakeConnection(() => Promise.resolve({ kind: "success", value: null }));
     const handed: NativeHandlers[] = [];
     const opened = await openDevice(
@@ -87,9 +88,11 @@ describe("native lifecycle records", () => {
     if (opened.kind !== "success") throw new Error(JSON.stringify(opened));
     expect(opened.value.connection).toBe(connection);
     expect(opened.value.notifications).toBeInstanceOf(NotificationRouter);
-    // The router receives what the addon calls the handler with.
-    expect(Object.keys(handed[0] ?? {})).toEqual(["notifications"]);
+    // The router receives what the addon calls the handler with, and the end what it tells of the connection's own end.
+    expect(Object.keys(handed[0] ?? {})).toEqual(["notifications", "ended"]);
     expect(handed[0]?.notifications).toBe(opened.value.notifications.receive);
+    expect(opened.value.ended).toBeInstanceOf(ConnectionEnd);
+    expect(handed[0]?.ended).toBe(opened.value.ended.receive);
     const unconfirmed = { kind: "failure", failure: { kind: "cause", code: "internal_error", phase: "connect", request: null }, cleanup: { state: "incomplete", failure: null } };
     for (const value of [{ firmware: "x", close: () => Promise.resolve(null) }, null, "connection"]) {
       expect(await openDevice(fake(() => Promise.resolve(null), () => Promise.resolve({ kind: "success", value })), control, "<id-a>")).toEqual(unconfirmed);

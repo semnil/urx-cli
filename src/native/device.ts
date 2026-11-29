@@ -9,6 +9,7 @@ import {
   type DiscoveredDevice,
   type LifecycleOutcome,
 } from "@urx/device-control/operations";
+import { ConnectionEnd } from "./end.js";
 import { NotificationRouter, type NativeNotifications } from "./notifications.js";
 import type { NativeRequests } from "./transport.js";
 
@@ -28,6 +29,8 @@ export interface NativeConnection extends NativeRequests, NativeNotifications {
 export interface NativeHandlers {
   /** Receives each notification batch; it must not throw. */
   readonly notifications: (batch: unknown) => void;
+  /** Told once that the connection ended of itself, with the cause's code; it must not throw. */
+  readonly ended: (cause: unknown) => void;
 }
 
 /** The lifecycle exports of the addon. */
@@ -38,10 +41,11 @@ export interface LifecycleAddon {
   openConnection(deviceId: string, control: NativeControl, handlers: NativeHandlers): Promise<unknown>;
 }
 
-/** An opened connection and the router its notification batches go to. */
+/** An opened connection, the router its notification batches go to, and its own end. */
 export interface DeviceConnection {
   readonly connection: NativeConnection;
   readonly notifications: NotificationRouter;
+  readonly ended: ConnectionEnd;
 }
 
 /** The failure the CLI reports for a record it could not trust. */
@@ -96,15 +100,16 @@ export function selectDevice(devices: readonly DiscoveredDevice[], requestedId: 
  */
 export async function openDevice(addon: LifecycleAddon, control: NativeControl, deviceId: string): Promise<LifecycleOutcome<DeviceConnection>> {
   const notifications = new NotificationRouter();
+  const ended = new ConnectionEnd();
   const outcome = await settled(
-    () => addon.openConnection(deviceId, control, { notifications: notifications.receive }),
+    () => addon.openConnection(deviceId, control, { notifications: notifications.receive, ended: ended.receive }),
     (record) => validateLifecycle(record, (value) => (value instanceof addon.Connection ? value : undefined)),
     // An open that could not be confirmed may have left a connection behind.
     internal<NativeConnection>("connect", "incomplete"),
   );
   if (outcome.kind === "failure") return outcome;
   notifications.bind(outcome.value);
-  return { kind: "success", value: { connection: outcome.value, notifications } };
+  return { kind: "success", value: { connection: outcome.value, notifications, ended } };
 }
 
 /** Closes a connection (K4, N2); repeated calls join the same close. */
