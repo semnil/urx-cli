@@ -7,7 +7,7 @@
 // outcome, and every known setting the file's values are not applied to,
 // with the reason.
 
-import { resolve } from "node:path";
+import { isAbsolute, sep } from "node:path";
 import { isModel, parseUrxf, URXF_MAX_BYTES, UrxfError, type SettingId, type UrxfFault, type UrxfFile } from "@urx/device-control/catalog";
 import {
   applyCurrent,
@@ -93,9 +93,14 @@ export class ApplyCommand {
   #plan: CurrentPlan | null = null;
   #applied: ApplyResult | null = null;
 
-  /** `path` is the file as given; a relative one is resolved against `base`, a command file's folder (T2), or the working directory. */
+  /**
+   * `path` is the file as given; a relative one is taken from `base`, a
+   * command file's folder (T2), else the working directory. It is joined as
+   * text, its `..` and links left to the system to follow, so a path opens
+   * the file it opens when given alone.
+   */
   constructor(path: string, dryRun: boolean, base?: string) {
-    this.#path = base === undefined ? path : resolve(base, path);
+    this.#path = base === undefined || isAbsolute(path) ? path : `${base}${sep}${path}`;
     this.dryRun = dryRun;
     this.refusal = path === "" || path.includes("\0") ? { code: "invalid_input", message: "The settings file path is empty or holds a NUL character." } : null;
   }

@@ -8,9 +8,9 @@
 // bounded writes (F18-Z-A), and a command file's apply line (F18-U-B, T2).
 // Needs `pnpm build` and `pnpm build:native`.
 
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { parseUrxf, type Model } from "@urx/device-control/catalog";
 import { planCurrent } from "@urx/device-control/operations";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -389,6 +389,42 @@ describe("an apply line in a command file (F18-U-B, T2)", () => {
       cancels.mockRestore();
     }
   }, 60_000);
+
+  it("open a line's settings file as the same path given alone opens it, its .. and links left to the system (T2)", async () => {
+    const params = currentOf("URX22");
+    const at = await unit("URX22", deviceValuesOf(params));
+    // The folder's own setup.urxf is malformed; show/setup.urxf is a good file, `alias` links to show/live, and
+    // `plain` is a file where a folder could be.
+    const root = dirname(file("x", "setup.urxf"));
+    mkdirSync(join(root, "show", "live"), { recursive: true });
+    writeFileSync(join(root, "show", "setup.urxf"), fileBytes(chunkBytes("CURRENT", params)));
+    symlinkSync(join(root, "show", "live"), join(root, "alias"), process.platform === "win32" ? "junction" : "dir");
+    writeFileSync(join(root, "plain"), "");
+    const outcome = (record: Record<string, any> | undefined) => [record?.error?.code ?? null, (record?.data?.steps as unknown[] | undefined)?.length ?? 0];
+    for (const relative of ["alias/../setup.urxf", "missing/../setup.urxf", "plain/../setup.urxf", "show/setup.urxf"]) {
+      const alone = await urx(["settings", "apply", `${root}/${relative}`, "--json", "--dry-run"], at.listPort);
+      const commands = file(`settings apply ${relative}\n`, `commands-${Math.random().toString(36).slice(2)}.urx`);
+      const run = await urx(["run", commands, "--json", "--dry-run"], at.listPort);
+      expect(outcome(records(run.stdout)[0]), relative).toEqual(outcome(records(alone.stdout)[0]));
+    }
+    expect(writesOf(at.requests)).toEqual([]);
+  }, 60_000);
+
+  it("report a refused release of the lock registration a Ctrl+C stopped beside that Ctrl+C, once (D30, E3)", async () => {
+    const params = currentOf("URX22");
+    const at = await unit("URX22", deviceValuesOf(params), { holdRegistrations: true, registrationResponses: { [`${LOCK}?operation=unregist`]: 403 } });
+    const interrupt = interrupts();
+    const pending = urx(["settings", "apply", file(fileBytes(chunkBytes("CURRENT", params))), "--json"], at.listPort, { interrupts: interrupt });
+    await vi.waitFor(() => expect(at.requests).toContain(`<id-a> post ${LOCK}?operation=regist`));
+    interrupt.send();
+    const timer = setInterval(() => at.answerHeld(), 10);
+    const result = await pending;
+    clearInterval(timer);
+    expect(result.exit).toBe(130);
+    expect(records(result.stdout)[0]?.error?.code).toBe("interrupted");
+    expect(result.stderr.split("\n").filter((line) => line.startsWith("urx: also: device_rejected:"))).toHaveLength(1);
+    expect(writesOf(at.requests)).toEqual([]);
+  }, 30_000);
 
   it("fail the line of a missing file, keep the earlier result and leave the later lines unrun", async () => {
     const at = await unit("URX22", { "139:0:0": -600 });
