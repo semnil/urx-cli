@@ -93,7 +93,10 @@ export const SIDE_EFFECT_SETTINGS: ReadonlySet<SettingId> = new Set<SettingId>([
  * drives: the Multi-band compressor's 1-knob, a Delay's Sync, Pitch Fix's
  * MIDI Enable and Scale.
  */
-const SIDE_EFFECT_PARAMETERS: ReadonlySet<string> = new Set(["one-knob-on", "one-knob-level", "sync", "midi-enable", "scale"]);
+export const SIDE_EFFECT_PARAMETERS: ReadonlySet<string> = new Set(["one-knob-on", "one-knob-level", "sync", "midi-enable", "scale"]);
+
+/** How many times the controls of one item are read again before its write while their notifications keep coming. */
+const MANUAL_ROUNDS = 4;
 
 /** How long the reads after a phase's writes wait for those writes' own notifications: the transport's response bound. */
 const SETTLE_DEADLINE_MS = 5000;
@@ -169,6 +172,10 @@ interface Item {
   settledAt?: number;
   /** The notification count once it was last read after the subscriptions: a later notification of its address changed it. */
   readAt?: number;
+  /** Whether its last read after a write or a notification failed, so the value the unit holds is not known. */
+  unknown?: boolean;
+  /** The count of writes the run had sent when it was last read. */
+  readSent?: number;
   /** Whether a read after one of its writes found no notification of that write by the deadline. */
   unsettled: boolean;
   verdict: Verdict | null;
@@ -183,6 +190,13 @@ interface SelfTestRequest {
 interface Timing {
   readonly deadlineMs: number;
   readonly windowMs: number;
+}
+
+/** The writes of a phase not yet read: the notification count at each write, the addresses each change waits for, the items sent. */
+interface Pending {
+  readonly marks: Map<Item, number>;
+  readonly owed: Map<Item, readonly string[]>;
+  readonly sent: Item[];
 }
 
 /** What a phase sent, or in a dry run would send: setting reads and setting writes, a composite one counted once. */
@@ -405,10 +419,10 @@ class SelfTestCommand {
   #baseline = 0;
   /** Each item by its setting and target, for the values that decide which settings the unit drives. */
   #byKey = new Map<string, Item>();
-  /** The items whose values decide which settings the unit drives: a 1-knob, Auto Makeup, a Delay's Sync, Pitch Fix's MIDI Enable and Scale. */
-  #controllers: readonly Item[] = [];
   /** Whether the recorder has read other than `stopped` since the capture. */
   #recording = false;
+  /** The count of setting writes sent, for the controls read again before a setting they may drive is written. */
+  #sent = 0;
   /** Per address key, the count of notifications when its latest arrived. */
   readonly #seen = new Map<string, number>();
   #notified = 0;
@@ -558,14 +572,6 @@ class SelfTestCommand {
    */
   async #check(context: OperationContext, items: readonly Item[]): Promise<void> {
     this.#byKey = new Map(items.map((item) => [`${item.setting} ${JSON.stringify(item.target)}`, item]));
-    const controllers = new Set<Item>();
-    const ask = deviceDriven((setting, target) => {
-      const controller = this.#byKey.get(`${setting} ${JSON.stringify(target)}`);
-      if (controller !== undefined) controllers.add(controller);
-      return undefined;
-    });
-    for (const item of items) ask(item.setting, item.target);
-    this.#controllers = [...controllers];
     // A side-effect write changes settings natively: where any setting could not be read, they might fall on one the run cannot put back (ST-2).
     const unread = items.some((item) => item.verdict === "unread");
     for (const item of items) {
@@ -629,6 +635,17 @@ class SelfTestCommand {
     return !this.#recording;
   }
 
+  /** Whether the unit drives the item by the values the run takes its controls to hold, and the controls the rule read on them. */
+  #rule(item: Item): { readonly driven: boolean; readonly controls: readonly Item[] } {
+    const controls = new Set<Item>();
+    const driven = deviceDriven((setting, target) => {
+      const control = this.#byKey.get(`${setting} ${JSON.stringify(target)}`);
+      if (control !== undefined) controls.add(control);
+      return control?.current;
+    })(item.setting, item.target);
+    return { driven, controls: [...controls] };
+  }
+
   /** Whether a notification of one of the item's addresses came after its last read. */
   #stale(item: Item): boolean {
     const since = item.readAt ?? this.#baseline;
@@ -636,20 +653,33 @@ class SelfTestCommand {
   }
 
   /**
-   * Reads again each controller a notification changed after its last read,
-   * so which settings the unit drives is decided on what it holds: a write
-   * changes a 1-knob or Auto Makeup natively.
+   * Whether the item may be written, the unit not driving it by the values
+   * of its controls (F18-O, F18-D-A, F18-X-A, F18-N-A) as it holds them
+   * now: a control read before the run's latest write, or notified since
+   * its last read, is read again before the rule is applied to the values,
+   * since any write may change it natively and its notification may come
+   * after the next write; each control the rule reads on those values is
+   * decided so. A control whose last read after a write or a notification
+   * failed leaves the item unwritten. Every control is a side-effect item,
+   * written and read in a phase before any setting it drives. Null where
+   * the run stopped.
    */
-  async #refresh(run: CommandRun, context: OperationContext, phase: PhaseName): Promise<boolean> {
-    for (const item of this.#controllers) {
-      if (!this.#stale(item)) continue;
-      const read = await this.#read(run, context, phase, item.setting, item.target);
-      if (read === null) return false;
-      item.readAt = this.#notified;
-      if ("failure" in read) item.verdict ??= "unread";
-      else item.current = writeValueOf(item, read.value);
+  async #manual(run: CommandRun, context: OperationContext, phase: PhaseName, item: Item): Promise<boolean | null> {
+    for (let round = 0; round < MANUAL_ROUNDS; round += 1) {
+      const { driven, controls } = this.#rule(item);
+      const outdated = controls.filter((control) => (control.readSent ?? 0) < this.#sent || this.#stale(control));
+      if (outdated.length === 0) return !driven && !controls.some((control) => control.unknown === true);
+      for (const control of outdated) {
+        const read = await this.#read(run, context, phase, control.setting, control.target);
+        if (read === null) return null;
+        control.readAt = this.#notified;
+        control.readSent = this.#sent;
+        control.unknown = "failure" in read;
+        if ("value" in read) control.current = writeValueOf(control, read.value);
+      }
     }
-    return true;
+    // Controls that keep changing while the run reads them are not known.
+    return false;
   }
 
   /** Whether a notification of one of the item's addresses came after its last write back, or after the first write where it was never written back. */
@@ -701,23 +731,16 @@ class SelfTestCommand {
   }
 
   /**
-   * One phase's writes, then its reads: each item's test value (`test`), or
-   * the value read (`back`), is written in turn; a test write owes a write
-   * back once sent. The reads wait until every write that changed a value
-   * has its own notification, or the deadline, and for the no-change window
-   * where a write changed nothing; then each item written is read once and
-   * compared with what its write planned when it was sent, so a value whose
-   * steps depend on another setting (a REV-X Reverb Time on its Room Size)
-   * is compared with its plan then. A rejected write is the item's own
-   * finding, and a write a prerequisite refuses makes it `not_applicable`;
-   * any other failure stops the run, as a lock or Ctrl+C does.
+   * One phase's writes, then their reads (`#readBack`): each item's test
+   * value (`test`), or the value read (`back`), is written in turn; a test
+   * write owes a write back once sent. A rejected write
+   * is the item's own finding, and a write a prerequisite refuses makes it
+   * `not_applicable`; any other failure stops the run, as a lock or Ctrl+C
+   * does.
    */
   async #phase(run: CommandRun, context: OperationContext, phase: PhaseName, batch: readonly Item[], kind: "test" | "back"): Promise<boolean> {
     const testing = kind === "test";
-    const marks = new Map<Item, number>();
-    // Each write that changed a value, with the addresses it changed: a knob's components that took another string.
-    const owed = new Map<Item, readonly string[]>();
-    const sent: Item[] = [];
+    const pending: Pending = { marks: new Map(), owed: new Map(), sent: [] };
     for (const item of batch) {
       // After a lock or a Ctrl+C the next write is refused, and its refusal is the run's stop.
       if (run.first() !== null) return false;
@@ -725,12 +748,15 @@ class SelfTestCommand {
       // then not made, and a write back is left owed.
       const stopped = item.setting === "recorder.source" ? await this.#recorderStopped(run, context, phase) : true;
       if (stopped === null) return false;
-      if (!stopped || this.#driven(item)) {
+      const manual = stopped ? await this.#manual(run, context, phase, item) : false;
+      if (manual === null) return false;
+      if (!manual) {
         if (testing) item.verdict ??= "not_applicable";
         continue;
       }
-      marks.set(item, this.#notified);
+      pending.marks.set(item, this.#notified);
       this.#count(phase, "writes");
+      this.#sent += 1;
       const value = testing ? item.test?.requested : item.restoreValue;
       const write = await run.interruption.race(
         writeSetting(context, item.setting as never, item.target as never, value as never).then(
@@ -741,9 +767,9 @@ class SelfTestCommand {
       if (write === ABANDONED) return false;
       if ("planned" in write) {
         if (testing) item.written = true;
-        if (!same(write.planned, item.current)) owed.set(item, changedKeys(item, item.current, write.planned));
+        if (!same(write.planned, item.current)) pending.owed.set(item, changedKeys(item, item.current, write.planned));
         item.current = write.planned;
-        sent.push(item);
+        pending.sent.push(item);
         continue;
       }
       const failure = ownFailureOf(context, write.error);
@@ -763,6 +789,19 @@ class SelfTestCommand {
       run.stopWith(write.error);
       return false;
     }
+    return this.#readBack(run, context, phase, testing, pending);
+  }
+
+  /**
+   * The reads after the writes `pending` holds: they wait until every write
+   * that changed a value has its own notification, or the deadline, and for
+   * the no-change window where a write changed nothing; then each item
+   * written is read once and compared with what its write planned when it
+   * was sent, so a value whose steps depend on another setting (a REV-X
+   * Reverb Time on its Room Size) is compared with its plan then.
+   */
+  async #readBack(run: CommandRun, context: OperationContext, phase: PhaseName, testing: boolean, pending: Pending): Promise<boolean> {
+    const { marks, owed, sent } = pending;
     // A change with no address to hear from is never settled: it waits out the deadline and is reported.
     const arrived = (item: Item, keys: readonly string[]) => keys.length > 0 && keys.every((key) => (this.#seen.get(key) ?? 0) > (marks.get(item) ?? 0));
     const start = Date.now();
@@ -791,6 +830,8 @@ class SelfTestCommand {
       const read = await this.#read(run, context, phase, item.setting, item.target);
       if (read === null) return false;
       item.readAt = this.#notified;
+      item.readSent = this.#sent;
+      item.unknown = "failure" in read;
       if ("failure" in read) {
         item.verdict ??= "unread";
         continue;
@@ -901,10 +942,11 @@ class SelfTestCommand {
       would("test", plain.length);
       would("restore", sideEffects.length + plain.length);
       would("unsilence", silence.length);
-      // The recorder state read before each recorder source write.
-      const sources = plain.filter((item) => item.setting === "recorder.source").length;
-      this.#count("test", "reads", sources);
-      this.#count("restore", "reads", sources);
+      // The recorder state read before each recorder source write, and the controls read before each write of a setting
+      // they may drive.
+      const before = plain.reduce((count, item) => count + (item.setting === "recorder.source" ? 1 : this.#rule(item).controls.length), 0);
+      this.#count("test", "reads", before);
+      this.#count("restore", "reads", before);
       return;
     }
     if (!(await this.#subscribe(run, context, [...addresses.values()], subscriptions))) return;
@@ -923,15 +965,12 @@ class SelfTestCommand {
       // A test write the unit refused changed nothing to write back.
       if (item.written && !(await this.#phase(run, context, "side_effects", [item], "back"))) return;
     }
-    // A later side-effect write or a test write may change a side-effect item natively: only the final write back restores it.
-    for (const item of sideEffects) item.restored = false;
-    // A setting the unit now drives takes no test write: the side-effect writes may have changed what drives it.
-    if (!(await this.#refresh(run, context, "test"))) return;
     if (!(await this.#phase(run, context, "test", plain, "test"))) return;
-    if (!(await this.#refresh(run, context, "restore"))) return;
-    // Every written item back in K36 order, a side-effect item again for what other writes changed, and every item a
-    // write changed natively though the run never wrote it back; silence last.
-    if (!(await this.#phase(run, context, "restore", ordered.filter((item) => item.cls !== "silence" && owedBack(item)), "back"))) return;
+    // Every written item back, and every item a write changed natively though the run never wrote it back: the
+    // side-effect items first, so the others are written back after what those change and after their controls are
+    // read, each in K36 order; silence last.
+    if (!(await this.#phase(run, context, "restore", ordered.filter((item) => item.cls === "side_effect" && owedBack(item)), "back"))) return;
+    if (!(await this.#phase(run, context, "restore", ordered.filter((item) => item.cls === "plain" && owedBack(item)), "back"))) return;
     await this.#phase(run, context, "unsilence", silence.filter(owedBack), "back");
   }
 

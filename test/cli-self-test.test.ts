@@ -12,9 +12,10 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_RETURN_RULES, INSERT_FX_RULES, settingDefinitions, type FxParameterRule, type Model, type SettingId } from "@urx/device-control/catalog";
+import { FX_RETURN_RULES, INSERT_FX_PARAMETER_RULES, INSERT_FX_RULES, settingDefinitions, type FxParameterRule, type Model, type SettingId } from "@urx/device-control/catalog";
+import { deviceDriven } from "@urx/device-control/operations";
 import { afterEach, describe, expect, it } from "vitest";
-import { EXCLUDED_SETTINGS, SIDE_EFFECT_SETTINGS, SILENCE_SETTINGS } from "../src/self-test.js";
+import { EXCLUDED_SETTINGS, SIDE_EFFECT_PARAMETERS, SIDE_EFFECT_SETTINGS, SILENCE_SETTINGS } from "../src/self-test.js";
 import { startPeer, type Peer, type PeerUnit } from "./device-center-peer.js";
 import { fullUnit, keyOf, keysOf, undecodable } from "./self-test-fixture.js";
 
@@ -522,6 +523,149 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     expect(record.data.restore_lines).toEqual(["channel comp one-knob on set --channel=1 --value=off"]);
   });
 
+  it("classes every control of a setting the unit drives as a side-effect item, written and read before what it drives", () => {
+    // Every value read as false, so each rule reads every control it has.
+    const controls = new Set<string>();
+    const drives = deviceDriven((setting, target) => {
+      const parameter = (target as { parameter?: string }).parameter;
+      controls.add(parameter === undefined ? setting : `${setting} ${parameter}`);
+      return false;
+    });
+    for (const setting of ["channel.comp.threshold", "channel.comp.gain", "channel.eq.band.gain"] as const) drives(setting, { channel: 1, band: "low" });
+    drives("bus.peq.band.gain", { bus: "stereo", band: "low" });
+    drives("bus.fx.parameter", { bus: "fx-1", effect: "mono-delay", parameter: "delay-time" });
+    drives("channel.insert-fx.parameter", { channel: 1, effect: "multi-band-comp", parameter: "threshold-low" });
+    drives("channel.insert-fx.parameter", { channel: 1, effect: "pitch-fix", parameter: "note-c" });
+    expect([...controls].sort()).toEqual([
+      "bus.fx.parameter sync",
+      "bus.peq.one-knob.on",
+      "channel.comp.auto-makeup",
+      "channel.comp.one-knob.on",
+      "channel.eq.one-knob.on",
+      "channel.insert-fx.parameter midi-enable",
+      "channel.insert-fx.parameter one-knob-on",
+      "channel.insert-fx.parameter scale",
+    ]);
+    for (const control of controls) {
+      const [setting, parameter] = control.split(" ");
+      expect(parameter === undefined ? SIDE_EFFECT_SETTINGS.has(setting as SettingId) : SIDE_EFFECT_PARAMETERS.has(parameter), control).toBe(true);
+    }
+  });
+
+  it("does not write a setting a plain test write left the unit driving", async () => {
+    const values = fullUnit("URX22");
+    const threshold = keyOf("URX22", "channel.comp.threshold", { channel: 1 }) as string;
+    const makeup = keyOf("URX22", "channel.comp.auto-makeup", { channel: 1 }) as string;
+    const gain = keyOf("URX22", "channel.comp.gain", { channel: 1 }) as string;
+    let applied = false;
+    const { peer, writes, state } = await unit("URX22", values, {
+      // The Threshold's test write turns Auto Makeup On, before the Gain's test write.
+      onWrite: (key, _value, parameters) => {
+        if (applied || key !== threshold) return;
+        applied = true;
+        (parameters as Map<string, number | string>).set(makeup, 1);
+        peer?.notify("<id-a>", `/vd/parameters/${makeup}`, 1);
+      },
+    });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(0);
+    const record = result(run.stdout);
+    expect(writes.map((write) => write.key)).not.toContain(gain);
+    expect(itemOf(record, "channel.comp.gain", { channel: 1 })?.verdict).toBe("not_applicable");
+    expect(record.data.restore_lines).toEqual([]);
+    expectAsRead(state(), values);
+  });
+
+  it("does not write back a setting a write back left the unit driving, and lists it", async () => {
+    const values = fullUnit("URX22");
+    const threshold = keyOf("URX22", "channel.comp.threshold", { channel: 1 }) as string;
+    const makeup = keyOf("URX22", "channel.comp.auto-makeup", { channel: 1 }) as string;
+    const gain = keyOf("URX22", "channel.comp.gain", { channel: 1 }) as string;
+    let thresholdWrites = 0;
+    const { peer, writes } = await unit("URX22", values, {
+      // The Threshold's write back turns Auto Makeup On, before the Gain's write back.
+      onWrite: (key, _value, parameters) => {
+        if (key !== threshold || ++thresholdWrites !== 2) return;
+        (parameters as Map<string, number | string>).set(makeup, 1);
+        peer?.notify("<id-a>", `/vd/parameters/${makeup}`, 1);
+      },
+    });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(6);
+    const record = result(run.stdout);
+    // The Gain's test write only.
+    expect(writes.filter((write) => write.key === gain)).toHaveLength(1);
+    expect(itemOf(record, "channel.comp.gain", { channel: 1 })?.verdict).toBe("not_restored");
+    expect(itemOf(record, "channel.comp.auto-makeup", { channel: 1 })?.verdict).toBe("not_restored");
+  });
+
+  it("does not write back a setting whose control's write back read as another value", async () => {
+    const values = fullUnit("URX22");
+    const makeup = keyOf("URX22", "channel.comp.auto-makeup", { channel: 1 }) as string;
+    const gain = keyOf("URX22", "channel.comp.gain", { channel: 1 }) as string;
+    // Auto Makeup's last write back stores On: its round trip's two writes, then the final write back.
+    let makeupWrites = 0;
+    const { peer, writes } = await unit("URX22", values, { storeWrite: (path) => (path.endsWith(`/${makeup}`) && ++makeupWrites === 3 ? 1 : undefined) });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(6);
+    const record = result(run.stdout);
+    expect(makeupWrites).toBe(3);
+    expect(writes.filter((write) => write.key === gain)).toHaveLength(1);
+    expect(itemOf(record, "channel.comp.auto-makeup", { channel: 1 })?.verdict).toBe("restore_mismatch");
+    expect(itemOf(record, "channel.comp.gain", { channel: 1 })?.verdict).toBe("not_restored");
+  });
+
+  it("does not write a setting whose control changed and could not be read again", async () => {
+    const values = fullUnit("URX22");
+    const preset = keyOf("URX22", "channel.ssmcs.preset", { channel: 2 }) as string;
+    const makeup = keyOf("URX22", "channel.comp.auto-makeup", { channel: 2 }) as string;
+    const gain = keyOf("URX22", "channel.comp.gain", { channel: 2 }) as string;
+    const readResponses: Record<string, number> = {};
+    let applied = false;
+    const { peer, writes } = await unit("URX22", values, {
+      readResponses,
+      // The SSMCS preset's test write turns Auto Makeup On; no read of Auto Makeup answers after it.
+      onWrite: (key, _value, parameters) => {
+        if (applied || key !== preset) return;
+        applied = true;
+        (parameters as Map<string, number | string>).set(makeup, 1);
+        readResponses[`/vd/parameters/${makeup}`] = 404;
+        peer?.notify("<id-a>", `/vd/parameters/${makeup}`, 1);
+      },
+    });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    const record = result(run.stdout);
+    expect(applied).toBe(true);
+    expect(writes.map((write) => write.key)).not.toContain(gain);
+    expect(itemOf(record, "channel.comp.gain", { channel: 2 })?.verdict).toBe("not_applicable");
+  });
+
+  it("decides Pitch Fix's notes by MIDI Enable and the Scale as the unit holds them at each write", async () => {
+    const rule = INSERT_FX_PARAMETER_RULES["channel.insert-fx.parameter"].effects["pitch-fix"] as unknown as { engine: number; parameters: Record<string, { slot: number }> };
+    const at = (parameter: string) => `${rule.engine}:0:${rule.parameters[parameter]?.slot}`;
+    // MIDI Enable Off and the Scale Custom: the notes are the user's.
+    const values = fullUnit("URX44", { inserts: [{ setting: "channel.insert-fx.parameter", holder: { channel: 1 }, effect: "pitch-fix" }] });
+    expect(values[at("midi-enable")]).toBe(0);
+    expect(values[at("scale")]).toBe(0);
+    let applied = false;
+    const { peer, writes } = await unit("URX44", values, {
+      // The Key's test write sets the Scale to Single, before the notes' test writes.
+      onWrite: (key, _value, parameters) => {
+        if (applied || key !== at("key")) return;
+        applied = true;
+        (parameters as Map<string, number | string>).set(at("scale"), 1);
+        peer?.notify("<id-a>", `/vd/parameters/${at("scale")}`, 1);
+      },
+    });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    const record = result(run.stdout);
+    expect(applied).toBe(true);
+    expect(writes.map((write) => write.key)).not.toContain(at("note-c"));
+    expect(itemOf(record, "channel.insert-fx.parameter", { channel: 1, effect: "pitch-fix", parameter: "note-c" })?.verdict).toBe("not_applicable");
+    // The Key itself, which nothing drives, round-trips.
+    expect(itemOf(record, "channel.insert-fx.parameter", { channel: 1, effect: "pitch-fix", parameter: "key" })?.verdict).toBe("round_tripped");
+  });
+
   it("writes an Insert-FX selector holding an effect to none, and one holding none to another holder's effect", async () => {
     const rule = INSERT_FX_RULES["channel.insert-fx.type"].value as unknown as { none: { raw: string }; choices: { token: string; raw: string; models?: string[] }[] };
     const effect = rule.choices.find((choice) => choice.models === undefined || choice.models.includes("URX44")) as { token: string; raw: string };
@@ -609,6 +753,24 @@ describe("a stopped self-test (ST-5, ST-6)", { timeout: FULL_RUN_MS }, () => {
     const replay = await urx(["run", commandFile(restore)], peer.listPort);
     expect(replay.exit).toBe(0);
     expectAsRead(state(), values);
+  });
+
+  it("lists no restore line for a side-effect item written back and unchanged since, when a stop comes later", async () => {
+    const threshold = keyOf("URX22", "channel.comp.threshold", { channel: 1 }) as string;
+    const signal = interrupts();
+    const { peer } = await unit("URX22", fullUnit("URX22"), {
+      // Ctrl+C at the Threshold's test write, after every side-effect round trip.
+      onWrite: (key) => {
+        if (key === threshold) signal.send();
+      },
+    });
+    const run = await urx(["self-test", "--json"], peer.listPort, { interrupts: signal });
+    expect(run.exit).toBe(130);
+    const record = result(run.stdout);
+    const lines = record.data.restore_lines as string[];
+    expect(lines.some((line) => line.startsWith("channel comp threshold set --channel=1 "))).toBe(true);
+    expect(lines.some((line) => line.startsWith("channel stereo-link set "))).toBe(false);
+    expect(itemOf(record, "channel.stereo-link", { channel: 1 })?.verdict).toBe("round_tripped");
   });
 
   it("stops at a write whose acceptance is unknown, keeps its uncertain verdict, exits 5 and lists the item among the restore lines", async () => {
