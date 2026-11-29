@@ -176,6 +176,12 @@ interface Item {
   unknown?: boolean;
   /** The count of writes the run had sent when it was last read. */
   readSent?: number;
+  /** The read at the end of a run that wrote everything back, and whether it gave the value first read (ST-19). */
+  finalRead?: unknown;
+  verified?: boolean;
+  /** For a side-effect item, the notification count before its own round trip, and the items notified during it (ST-20). */
+  roundTripFrom?: number;
+  affects?: readonly Item[];
   /** Whether a read after one of its writes found no notification of that write by the deadline. */
   unsettled: boolean;
   verdict: Verdict | null;
@@ -205,7 +211,7 @@ interface Traffic {
   writes: number;
 }
 
-const PHASE_NAMES = ["capture", "silence", "side_effects", "test", "restore", "unsilence"] as const;
+const PHASE_NAMES = ["capture", "silence", "side_effects", "test", "restore", "unsilence", "verify"] as const;
 type PhaseName = (typeof PHASE_NAMES)[number];
 
 const FX: FxParameterRule = FX_RETURN_RULES["bus.fx.parameter"];
@@ -531,6 +537,7 @@ class SelfTestCommand {
       if (read === null) return false;
       if ("failure" in read) {
         item.verdict = read.failure.code === "precondition_failed" ? "not_applicable" : read.failure.code === "unsupported_operation" ? "excluded" : "unread";
+        item.unknown = item.verdict === "unread";
         continue;
       }
       item.captured = read.value;
@@ -576,7 +583,7 @@ class SelfTestCommand {
     const unread = items.some((item) => item.verdict === "unread");
     for (const item of items) {
       if (item.verdict !== null) continue;
-      if (this.#driven(item)) {
+      if (this.#held(item)) {
         item.verdict = "not_applicable";
         continue;
       }
@@ -614,11 +621,21 @@ class SelfTestCommand {
   /**
    * Whether the unit drives the item by another setting's value (F18-O,
    * F18-D-A, F18-X-A, F18-N-A), as settings apply leaves such a setting
-   * unwritten, by the values the run takes the unit to hold now; one whose
-   * driving setting was not read is not known to be driven.
+   * unwritten, by the values the run takes the unit to hold now, or may,
+   * a control it depends on not having been read (ST-18).
    */
-  #driven(item: Item): boolean {
-    return deviceDriven((setting, target) => this.#byKey.get(`${setting} ${JSON.stringify(target)}`)?.current)(item.setting, item.target);
+  #held(item: Item): boolean {
+    const { driven, controls } = this.#rule(item);
+    return driven || controls.some((control) => control.unknown === true);
+  }
+
+  /**
+   * Whether the run can read the item at the end and write it back with a
+   * restore line: a value read that its write gives back, of a setting the
+   * run writes, that the unit does not drive.
+   */
+  #restorable(item: Item): boolean {
+    return item.restoreValue !== undefined && item.cls !== "excluded" && item.verdict !== "excluded" && item.verdict !== "unrestorable" && !this.#held(item);
   }
 
   /**
@@ -666,9 +683,9 @@ class SelfTestCommand {
    */
   async #manual(run: CommandRun, context: OperationContext, phase: PhaseName, item: Item): Promise<boolean | null> {
     for (let round = 0; round < MANUAL_ROUNDS; round += 1) {
-      const { driven, controls } = this.#rule(item);
+      const { controls } = this.#rule(item);
       const outdated = controls.filter((control) => (control.readSent ?? 0) < this.#sent || this.#stale(control));
-      if (outdated.length === 0) return !driven && !controls.some((control) => control.unknown === true);
+      if (outdated.length === 0) return !this.#held(item);
       for (const control of outdated) {
         const read = await this.#read(run, context, phase, control.setting, control.target);
         if (read === null) return null;
@@ -947,6 +964,7 @@ class SelfTestCommand {
       const before = plain.reduce((count, item) => count + (item.setting === "recorder.source" ? 1 : this.#rule(item).controls.length), 0);
       this.#count("test", "reads", before);
       this.#count("restore", "reads", before);
+      this.#count("verify", "reads", ordered.filter((item) => this.#restorable(item)).length);
       return;
     }
     if (!(await this.#subscribe(run, context, [...addresses.values()], subscriptions))) return;
@@ -961,9 +979,11 @@ class SelfTestCommand {
     }
     // Then each side-effect item's own round trip; then every other test write.
     for (const item of sideEffects) {
+      item.roundTripFrom = this.#notified;
       if (!(await this.#phase(run, context, "side_effects", [item], "test"))) return;
       // A test write the unit refused changed nothing to write back.
       if (item.written && !(await this.#phase(run, context, "side_effects", [item], "back"))) return;
+      item.affects = this.#notifiedSince(item);
     }
     if (!(await this.#phase(run, context, "test", plain, "test"))) return;
     // Every written item back, and every item a write changed natively though the run never wrote it back: the
@@ -971,7 +991,32 @@ class SelfTestCommand {
     // read, each in K36 order; silence last.
     if (!(await this.#phase(run, context, "restore", ordered.filter((item) => item.cls === "side_effect" && owedBack(item)), "back"))) return;
     if (!(await this.#phase(run, context, "restore", ordered.filter((item) => item.cls === "plain" && owedBack(item)), "back"))) return;
-    await this.#phase(run, context, "unsilence", silence.filter(owedBack), "back");
+    if (!(await this.#phase(run, context, "unsilence", silence.filter(owedBack), "back"))) return;
+    await this.#verify(run, context);
+  }
+
+  /**
+   * Reads each item the run can write back once more after everything was
+   * written back, and takes what it reads as whether the item is as it was
+   * read (ST-19): a change the unit makes without a notification is found,
+   * and one it made and undid is not counted. A read that fails leaves the
+   * item to the run's own account of its writes.
+   */
+  async #verify(run: CommandRun, context: OperationContext): Promise<void> {
+    for (const item of this.#items) {
+      if (!this.#restorable(item)) continue;
+      const read = await this.#read(run, context, "verify", item.setting, item.target);
+      if (read === null) return;
+      if ("failure" in read) continue;
+      item.finalRead = read.value;
+      item.verified = same(writeValueOf(item, read.value), item.restoreValue);
+    }
+  }
+
+  /** The other items with an address notified since a side-effect item's round trip began: what its writes were seen to change. */
+  #notifiedSince(effect: Item): Item[] {
+    const from = effect.roundTripFrom ?? Number.POSITIVE_INFINITY;
+    return this.#items.filter((item) => item !== effect && item.keys !== undefined && item.keys.some((key) => (this.#seen.get(key) ?? 0) > from));
   }
 
   /**
@@ -981,14 +1026,34 @@ class SelfTestCommand {
    * side-effect write changes other settings natively (ST-2).
    */
   #unrestored(item: Item): boolean {
+    if (item.verified !== undefined) return !item.verified;
     if (item.written && !item.restored) return true;
     return item.restoreValue !== undefined && this.#changed(item);
   }
 
-  /** The items a stop left other than they were read: K36 order, the silence items last (ST-6). */
+  /** The items the run left other than they were read: K36 order, the silence items last (ST-6). */
   #left(): Item[] {
-    const left = this.#items.filter((item) => this.#unrestored(item));
-    return [...left.filter((item) => item.cls !== "silence"), ...left.filter((item) => item.cls === "silence")];
+    return this.#lastly(this.#items.filter((item) => this.#unrestored(item)));
+  }
+
+  /**
+   * The items the restore lines write back: each item left other than it
+   * was read and, after a side-effect item among them, each item its round
+   * trip was seen to change, which its line changes again (ST-20); K36
+   * order, the silence items last.
+   */
+  #restoring(): Item[] {
+    const left = new Set(this.#left());
+    for (const item of [...left]) {
+      if (item.cls !== "side_effect") continue;
+      for (const affected of item.affects ?? this.#notifiedSince(item)) if (this.#restorable(affected)) left.add(affected);
+    }
+    return this.#lastly(this.#items.filter((item) => left.has(item)));
+  }
+
+  /** `items` with the silence items moved last. */
+  #lastly(items: readonly Item[]): Item[] {
+    return [...items.filter((item) => item.cls !== "silence"), ...items.filter((item) => item.cls === "silence")];
   }
 
   /**
@@ -1041,6 +1106,7 @@ class SelfTestCommand {
         planned: item.test === undefined ? null : this.#json(item, item.test.planned),
         test_read: this.#json(item, item.testRead),
         restore_read: this.#json(item, item.restoreRead),
+        final_read: this.#json(item, item.finalRead),
         verdict: item.verdict,
       })),
       counts,
@@ -1048,7 +1114,7 @@ class SelfTestCommand {
       subscribed_addresses: this.#subscribed,
       refused: this.#refused,
       restored: left.length === 0,
-      restore_lines: left.map((item) => setLine(item.binding, item.target, item.restoreValue)),
+      restore_lines: this.#restoring().map((item) => setLine(item.binding, item.target, item.restoreValue)),
     };
     return { data, human: device === null || !this.#ran ? null : this.#human(device, counts, data.restore_lines, error) };
   }
@@ -1076,10 +1142,11 @@ class SelfTestCommand {
       if (item.test !== undefined && item.written) parts.push(`wrote ${this.#text(item, item.test.planned)}`);
       if (item.testRead !== undefined) parts.push(`read back ${this.#text(item, item.testRead)}`);
       if (item.restoreRead !== undefined) parts.push(`after the write back ${this.#text(item, item.restoreRead)}`);
+      if (item.verified === false) parts.push(`at the end ${this.#text(item, item.finalRead)}`);
       yield `${label(item)}: ${parts.join(", ")}\n`;
     }
     if (restoreLines.length > 0) {
-      yield "self-test: these lines write back what was not restored; save them to a file and run it with `urx run <file>` once the unit is unlocked or connected again:\n";
+      yield "self-test: these lines write back what was not restored, and after a setting whose write changes others what its writes were seen to change; save them to a file and run it with `urx run <file>` once the unit is unlocked or connected again:\n";
       for (const line of restoreLines) yield `${line}\n`;
     }
     if (!this.dryRun && !this.#refused) {
