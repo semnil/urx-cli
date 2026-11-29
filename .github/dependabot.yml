@@ -16,6 +16,15 @@ updates:
       cronjob: "0 0 * * *"
       timezone: "Asia/Tokyo"
     open-pull-requests-limit: 5
+    groups:
+      # Every update of vitest and the @vitest/* packages arrives in one pull
+      # request, a major one included: @vitest/coverage-v8 requires the exact
+      # vitest version as a peer, so neither can move alone. A pull request
+      # with a major update in it stays open for a person
+      # (dependabot-auto-merge.yml).
+      vitest:
+        patterns: ["vitest", "@vitest/*"]
+        update-types: ["major", "minor", "patch"]
     ignore:
       # @types/node follows the Node 26 runtime in .node-version; a major jump
       # moves with the runtime by hand.
