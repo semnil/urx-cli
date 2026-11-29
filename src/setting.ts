@@ -764,7 +764,9 @@ const SEND_DESTINATION = /^(mix|fx)-[12]$/;
  * Whether the shared rule has the target on no model, whatever its value: a
  * bus without the setting's address, a send with no route for the setting
  * from either kind of channel, an FX bus without the effect or an effect
- * without the parameter. A target only some model lacks is not one.
+ * without the parameter, an Insert-FX holder, effect or parameter its domain
+ * lacks, or a channel number no model has as a channel of the setting. A
+ * target only some model lacks is not one.
  */
 function lacksEverywhere(binding: SettingBinding, target: Target): boolean {
   const rule = settingDefinitions[binding.setting].rule as {
@@ -789,7 +791,13 @@ function lacksEverywhere(binding: SettingBinding, target: Target): boolean {
     const insert = insertRuleOfSetting(binding.setting);
     const effect = insert !== undefined && Object.hasOwn(insert.effects, target.effect) ? insert.effects[target.effect] : undefined;
     const holds = !("bus" in target) || (insert?.holders.kind === "bus" && insert.holders.selectors[target.bus] !== undefined);
-    return effect === undefined || !Object.hasOwn(effect.parameters, target.parameter) || !holds;
+    if (effect === undefined || !Object.hasOwn(effect.parameters, target.parameter) || !holds) return true;
+  }
+  // A channel number that no model has as a channel of the setting: a pair's second channel or a stereo channel, a
+  // stereo channel where the setting is a mono channel's, a mono one where it is a stereo channel's, or no channel.
+  if ((CHANNEL_TARGETS.has(binding.target) || binding.target === "insert-parameter") && "channel" in target) {
+    const band = "band" in target ? target.band : undefined;
+    return MODELS.every((model) => !hasChannel(binding, model, target.channel, band));
   }
   if (binding.target === "fx-parameter" && "parameter" in target && "bus" in target) {
     const fx = fxRuleOfSetting(binding.setting);
@@ -813,6 +821,33 @@ function writesOn(gate: WriteGate | null | undefined, model: Model): boolean {
   if (gate === true) return true;
   if (gate === false || gate === null || gate === undefined) return false;
   return gate.includes(model);
+}
+
+/** The target syntaxes that name a channel by its number (C12). */
+const CHANNEL_TARGETS: ReadonlySet<string> = new Set(["pair", "channel", "channel-side", "channel-band"]);
+
+/**
+ * Whether `model` has `channel` as a channel of the setting: a mono pair's
+ * first channel for a pair setting, a mono channel for an Insert-FX
+ * parameter, and otherwise a channel of a kind the setting (at `band`, for a
+ * band setting) has an address for.
+ */
+function hasChannel(binding: SettingBinding, model: Model, channel: number, band: string | undefined): boolean {
+  const rule = settingDefinitions[binding.setting].rule as {
+    readonly primaries?: Readonly<Record<string, readonly number[]>>;
+    readonly address?: Readonly<Record<string, unknown>>;
+    readonly bands?: readonly string[];
+  };
+  if (binding.target === "pair") return (rule.primaries?.[model] ?? []).includes(channel);
+  const kind = channelIndex(model, channel)?.kind;
+  if (kind === undefined) return false;
+  if (binding.target === "insert-parameter") return kind === "mono";
+  const addresses = (band !== undefined ? [rule.address?.[band]] : rule.bands === undefined ? [rule.address] : rule.bands.map((each) => rule.address?.[each])).map(
+    (each) => (each ?? {}) as Readonly<Record<string, unknown>>,
+  );
+  // A stereo channel's address is one for the channel, or one for each side.
+  const keys = kind === "mono" ? ["mono"] : ["stereo", "left", "right"];
+  return addresses.some((each) => keys.some((key) => Object.hasOwn(each, key)));
 }
 
 /**

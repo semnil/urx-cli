@@ -854,6 +854,30 @@ describe("the Insert-FX parameters (F06-P-A, F06-G-A, F06-T-A, F06-M-A)", () => 
       expect(result.error.code, args.join(" ")).toBe(code);
     }
     expect(parameterRequests(at.requests)).toEqual([]);
+    // A channel no model has as a mono channel is refused by its kind on the connected model, whatever the value:
+    // CH 5 is stereo on every model, CH 11 is URX44's stereo channel and no URX22 channel, CH 6 is no channel's
+    // first number. A mono channel's value is still checked.
+    for (const [channel, parameter, text, code] of [
+      ["5", "bass", "5", "unsupported_operation"],
+      ["5", "bass", "on", "unsupported_operation"],
+      ["11", "gate", "1", "unsupported_operation"],
+      ["6", "modulation", "chorus", "invalid_input"],
+      ["1", "bass", "on", "invalid_input"],
+    ] as const) {
+      const result = JSON.parse((await urx([...input, "set", "--channel", channel, "--effect", "clean", "--parameter", parameter, "--value", text, "--json"], at.listPort)).stdout);
+      expect(result.error.code, `${channel} ${parameter} ${text}`).toBe(code);
+    }
+    // Likewise every setting of one kind of channel: a mono channel's, a stereo channel's and a mono pair's.
+    for (const args of [
+      ["channel", "comp", "on", "set", "--channel", "5", "--value", "maybe"],
+      ["channel", "insert-fx", "type", "set", "--channel", "7", "--value", "reverb"],
+      ["channel", "ducker", "on", "set", "--channel", "1", "--value", "maybe"],
+      ["channel", "stereo-link", "set", "--channel", "5", "--value", "maybe"],
+      ["channel", "ssmcs", "eq", "band", "gain", "set", "--channel", "9", "--band", "low", "--value", "maybe"],
+    ]) {
+      expect(JSON.parse((await urx([...args, "--json"], at.listPort)).stdout).error.code, args.join(" ")).toBe("unsupported_operation");
+    }
+    expect(parameterRequests(at.requests)).toEqual([]);
     // A channel command takes no --band.
     expect((await urx([...input, "get", "--channel", "1", "--effect", "clean", "--parameter", "bass", "--band", "low"], at.listPort)).exit).toBe(2);
   });
