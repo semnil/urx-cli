@@ -107,10 +107,13 @@ jobs:
             echo "version=${version}"
           } >> "$GITHUB_OUTPUT"
 
-  # Whether the macOS files are signed with a Developer ID identity. All six
-  # secrets are set, or none is: a release tag requires them, since a
-  # release's macOS files are signed and notarized (K41), and a branch
-  # dispatch without them signs ad hoc. This job runs nothing but the check.
+  # Whether the macOS files are signed with a Developer ID identity. The five
+  # secrets of the certificate and the notarization are all set, or none is:
+  # a release tag requires them, since a release's macOS files are signed and
+  # notarized (K41), and a branch dispatch without them signs ad hoc.
+  # MACOS_SIGNING_IDENTITY, beside them, names the certificate's identity to
+  # sign with; without it scripts/signing-keychain.sh takes the certificate's
+  # one Developer ID Application identity. This job runs nothing but the check.
   signing-material:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -127,19 +130,23 @@ jobs:
           MACOS_NOTARIZATION_TEAM_ID: ${{ secrets.MACOS_NOTARIZATION_TEAM_ID }}
         run: |
           given=()
-          for name in MACOS_SIGNING_CERT MACOS_SIGNING_CERT_PASSWORD MACOS_SIGNING_IDENTITY MACOS_NOTARIZATION_USERNAME MACOS_NOTARIZATION_PASSWORD MACOS_NOTARIZATION_TEAM_ID; do
+          for name in MACOS_SIGNING_CERT MACOS_SIGNING_CERT_PASSWORD MACOS_NOTARIZATION_USERNAME MACOS_NOTARIZATION_PASSWORD MACOS_NOTARIZATION_TEAM_ID; do
             if [[ -n "${!name}" ]]; then given+=("${name}"); fi
           done
-          if (( ${#given[@]} == 6 )); then
+          if (( ${#given[@]} == 5 )); then
             echo 'signed=true' >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if (( ${#given[@]} > 0 )); then
-            echo "::error::only ${given[*]} of the six macOS signing and notarization secrets are set"
+            echo "::error::only ${given[*]} of the five macOS signing and notarization secrets are set"
+            exit 1
+          fi
+          if [[ -n "${MACOS_SIGNING_IDENTITY}" ]]; then
+            echo "::error::MACOS_SIGNING_IDENTITY is set without the five macOS signing and notarization secrets it goes with"
             exit 1
           fi
           if [[ "${GITHUB_REF_TYPE}" == 'tag' ]]; then
-            echo "::error::${GITHUB_REF_NAME} is a tag, and a release's macOS files are signed and notarized: set the six macOS signing and notarization secrets"
+            echo "::error::${GITHUB_REF_NAME} is a tag, and a release's macOS files are signed and notarized: set the five macOS signing and notarization secrets"
             exit 1
           fi
           echo 'signed=false' >> "$GITHUB_OUTPUT"
@@ -269,9 +276,10 @@ jobs:
           MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
           MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
         run: bash scripts/signing-keychain.sh
+      - name: Sign ad hoc without the signing secrets
+        if: needs.signing-material.outputs.signed != 'true'
+        run: echo 'URX_SIGNING_IDENTITY=-' >> "$GITHUB_ENV"
       - name: Sign the programs
-        env:
-          URX_SIGNING_IDENTITY: ${{ needs.signing-material.outputs.signed == 'true' && secrets.MACOS_SIGNING_IDENTITY || '-' }}
         run: node scripts/sign-macos.mjs programs "$RUNNER_TEMP/in/dist-release"
       - run: COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -C "$RUNNER_TEMP/in" -cf "$RUNNER_TEMP/macos-release-signed.tar" dist-release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -356,9 +364,10 @@ jobs:
           MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
           MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
         run: bash scripts/signing-keychain.sh
+      - name: Sign ad hoc without the signing secrets
+        if: needs.signing-material.outputs.signed != 'true'
+        run: echo 'URX_SIGNING_IDENTITY=-' >> "$GITHUB_ENV"
       - name: Sign urx-install
-        env:
-          URX_SIGNING_IDENTITY: ${{ needs.signing-material.outputs.signed == 'true' && secrets.MACOS_SIGNING_IDENTITY || '-' }}
         run: node scripts/sign-macos.mjs installer "$RUNNER_TEMP/in/dist-installer"
       - run: COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -C "$RUNNER_TEMP/in" -cf "$RUNNER_TEMP/macos-installer-signed.tar" dist-installer
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -440,12 +449,14 @@ jobs:
           MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
           MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
         run: bash scripts/signing-keychain.sh
+      - name: Sign ad hoc without the signing secrets
+        if: needs.signing-material.outputs.signed != 'true'
+        run: echo 'URX_SIGNING_IDENTITY=-' >> "$GITHUB_ENV"
       # Notarization waits for Apple's service, up to the 45 minutes the
       # script gives it.
       - name: Sign, notarize and staple the disk image
         timeout-minutes: 50
         env:
-          URX_SIGNING_IDENTITY: ${{ needs.signing-material.outputs.signed == 'true' && secrets.MACOS_SIGNING_IDENTITY || '-' }}
           URX_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARIZATION_USERNAME }}
           URX_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARIZATION_PASSWORD }}
           URX_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARIZATION_TEAM_ID }}

@@ -18,6 +18,9 @@
 //     no node script but scripts/sign-macos.mjs and no bash script but
 //     scripts/signing-keychain.sh and scripts/unpack-handoff.sh, and names a
 //     secret only in the keychain and signing steps;
+//   - a signing job signs with the identity the keychain step names, made
+//     only when the signing material is set, and ad hoc only when it is not:
+//     no step's env names the identity, whose secret may be unset;
 //   - a signing job takes what it is handed outside the checkout: it downloads
 //     into the runner's temporary folder, unpacks a tar file only with
 //     scripts/unpack-handoff.sh, and signs there, so nothing a compile job
@@ -31,11 +34,16 @@
 // real workflow: a rule that only ever sees good input can be one that never
 // fires.
 
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { load } from "js-yaml";
 import { describe, expect, it } from "vitest";
+import { runBlock } from "./workflow-block.test-util.mjs";
 
-const WORKFLOW = load(readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n"));
+const TEXT = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+const WORKFLOW = load(TEXT);
 
 const SIGNING = ["macos-sign-programs", "macos-sign-installer", "macos-sign-image"];
 /** The macOS jobs in the order they hand their outputs on, and the artifact each uploads. */
@@ -115,7 +123,16 @@ function exposures(workflow) {
       if (action(step) === "actions/download-artifact" && !String(step.with?.path ?? "").startsWith("${{ runner.temp }}/")) found.push(`${label} downloads into the checkout`);
       const signs = run.length === 1 && (run[0] === "bash scripts/signing-keychain.sh" || /^node scripts\/sign-macos\.mjs\s/.test(run[0]));
       if (namesSecret(step) && !signs) found.push(`${label} holds a secret`);
+      if (step.env?.URX_SIGNING_IDENTITY !== undefined) found.push(`${label} names the signing identity in its env`);
     }
+    // The identity is the keychain step's, made only with the signing material, or `-`, named only without it, before any signing.
+    const steps = job.steps ?? [];
+    const keychainAt = steps.findIndex((step) => step.run === "bash scripts/signing-keychain.sh");
+    const adhocAt = steps.findIndex((step) => /URX_SIGNING_IDENTITY=-/.test(step.run ?? ""));
+    const signAt = steps.findIndex((step) => /^node scripts\/sign-macos\.mjs\s/.test(step.run ?? ""));
+    if (keychainAt < 0 || steps[keychainAt].if !== "needs.signing-material.outputs.signed == 'true'") found.push(`${name} makes the signing keychain other than only with the signing material`);
+    if (adhocAt < 0 || steps[adhocAt].if !== "needs.signing-material.outputs.signed != 'true'") found.push(`${name} signs ad hoc other than only without the signing material`);
+    if (signAt < 0 || keychainAt > signAt || adhocAt > signAt) found.push(`${name} signs before its identity is named`);
   }
 
   for (const [index, [name, artifact]] of CHAIN.entries()) {
@@ -175,7 +192,7 @@ describe("the release workflow's signing material", () => {
     expect(exposures(mutated((w) => w.jobs[job].steps.splice(2, 0, { run: "pnpm install --frozen-lockfile" })))).toContain(`${job} step 3 (pnpm install --frozen-lockfile) runs a build, a test or an install`);
     expect(exposures(mutated((w) => w.jobs[job].steps.splice(2, 0, { run: "rustup toolchain install --no-self-update" })))).toContain(`${job} step 3 (rustup toolchain install --no-self-update) runs a build, a test or an install`);
     expect(exposures(mutated((w) => (stepOf(w, job, sign).run = "node scripts/build-macos-installer.mjs && node scripts/sign-macos.mjs programs dist-release")))).toContain(
-      `${job} step 6 (Sign the programs) runs a node script other than scripts/sign-macos.mjs`,
+      `${job} step 7 (Sign the programs) runs a node script other than scripts/sign-macos.mjs`,
     );
     expect(exposures(mutated((w) => w.jobs[job].steps.splice(2, 0, { run: "bash scripts/other.sh" })))).toContain(
       `${job} step 3 (bash scripts/other.sh) runs a shell script other than scripts/signing-keychain.sh and scripts/unpack-handoff.sh into the temporary folder`,
@@ -218,6 +235,22 @@ describe("the release workflow's signing material", () => {
     );
   });
 
+  it("signs a run that has it with the keychain's identity, never ad hoc", () => {
+    for (const job of SIGNING) {
+      const keychain = (step) => step.run === "bash scripts/signing-keychain.sh";
+      const adhoc = (step) => /URX_SIGNING_IDENTITY=-/.test(step.run ?? "");
+      const sign = (step) => /^node scripts\/sign-macos\.mjs\s/.test(step.run ?? "");
+      const signAt = WORKFLOW.jobs[job].steps.findIndex(sign);
+      const signLabel = `${job} step ${signAt + 1} (${WORKFLOW.jobs[job].steps[signAt].name})`;
+      expect(exposures(mutated((w) => (stepOf(w, job, sign).env = { ...stepOf(w, job, sign).env, URX_SIGNING_IDENTITY: "${{ needs.signing-material.outputs.signed == 'true' && secrets.MACOS_SIGNING_IDENTITY || '-' }}" })))).toContain(
+        `${signLabel} names the signing identity in its env`,
+      );
+      expect(exposures(mutated((w) => delete stepOf(w, job, adhoc).if))).toContain(`${job} signs ad hoc other than only without the signing material`);
+      expect(exposures(mutated((w) => (stepOf(w, job, keychain).if = "always()")))).toContain(`${job} makes the signing keychain other than only with the signing material`);
+      expect(exposures(mutated((w) => w.jobs[job].steps.push(w.jobs[job].steps.splice(w.jobs[job].steps.findIndex(adhoc), 1)[0])))).toContain(`${job} signs before its identity is named`);
+    }
+  });
+
   it("is reached by the signed files in order, each job downloading what the one before it uploads", () => {
     expect(exposures(mutated((w) => (w.jobs["macos-package"].needs = "macos-compile")))).toContain("macos-package does not need macos-sign-programs");
     expect(exposures(mutated((w) => (stepOf(w, "macos-package", (step) => action(step) === "actions/download-artifact").with.name = "macos-release")))).toContain("macos-package does not download macos-release-signed");
@@ -249,5 +282,48 @@ describe("the release workflow's triggers", () => {
 
   it("queue a second run on one ref behind the first, cancelling neither", () => {
     expect(WORKFLOW.concurrency).toEqual({ group: "release-${{ github.ref }}", "cancel-in-progress": false, queue: "max" });
+  });
+});
+
+const hasBash = !spawnSync("bash", ["--version"], { encoding: "utf8" }).error;
+const SECRETS = ["MACOS_SIGNING_CERT", "MACOS_SIGNING_CERT_PASSWORD", "MACOS_NOTARIZATION_USERNAME", "MACOS_NOTARIZATION_PASSWORD", "MACOS_NOTARIZATION_TEAM_ID"];
+
+/** The signing-material step's block run with `bash -e`, as GitHub runs a `run:` block, given the secrets in `set` on a `refType` ref. */
+function material(set, refType = "branch") {
+  const root = mkdtempSync(join(tmpdir(), "urx-material-test-"));
+  try {
+    const script = join(root, "block.sh");
+    const output = join(root, "output");
+    writeFileSync(script, runBlock(TEXT, "  signing-material:"));
+    writeFileSync(output, "");
+    const env = { PATH: process.env.PATH, GITHUB_OUTPUT: output, GITHUB_REF_TYPE: refType, GITHUB_REF_NAME: refType === "tag" ? "v0.1.0" : "main" };
+    for (const name of [...SECRETS, "MACOS_SIGNING_IDENTITY"]) env[name] = set.includes(name) ? "value" : "";
+    const result = spawnSync("bash", ["-e", script], { encoding: "utf8", env });
+    return { status: result.status, output: readFileSync(output, "utf8"), stdout: result.stdout };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+describe.skipIf(!hasBash)("the signing material", () => {
+  it("is the five secrets of the certificate and the notarization, with or without the identity's name", () => {
+    expect(material(SECRETS)).toMatchObject({ status: 0, output: "signed=true\n" });
+    expect(material([...SECRETS, "MACOS_SIGNING_IDENTITY"])).toMatchObject({ status: 0, output: "signed=true\n" });
+    expect(material(SECRETS, "tag")).toMatchObject({ status: 0, output: "signed=true\n" });
+  });
+
+  it("is refused in part: some of the five, or the identity's name alone", () => {
+    for (const set of [SECRETS.slice(1), ["MACOS_SIGNING_CERT"], ["MACOS_SIGNING_IDENTITY"], ["MACOS_SIGNING_IDENTITY", "MACOS_NOTARIZATION_TEAM_ID"]]) {
+      const result = material(set);
+      expect(result.status, set.join(" ")).toBe(1);
+      expect(result.output, set.join(" ")).toBe("");
+    }
+  });
+
+  it("is not needed on a branch, which signs ad hoc, and is on a tag", () => {
+    expect(material([])).toMatchObject({ status: 0, output: "signed=false\n" });
+    const tag = material([], "tag");
+    expect(tag.status).toBe(1);
+    expect(tag.stdout).toContain("set the five macOS signing and notarization secrets");
   });
 });
