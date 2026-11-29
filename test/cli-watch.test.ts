@@ -163,6 +163,27 @@ describe("a setting watch (M1, M3, M4, O15)", () => {
     expect(at.requests.filter((line) => line.includes("/vd/parameters/") && line !== `<id-a> get ${PANEL}`)).toEqual([]);
   });
 
+  it("watch an Insert-FX parameter with the selector checks on every pass, and end when the channel's type changes (F06-P-A)", async () => {
+    const SELECTOR = "/vd/parameters/135:0:0";
+    const BASS = "/vd/parameters/697:0:9";
+    // CH 1 selects Clean twice, then none; the other inputs select none.
+    const none = { "135:0:1": 4294967295, "135:0:2": 4294967295, "135:0:3": 4294967295 };
+    const at = await unit({ parameters: none, readSequences: { [SELECTOR]: [256, 256, 4294967295], [BASS]: [50, 60] } });
+    const interrupt = interrupts();
+    const result = await urx(["channel", "insert-fx", "parameter", "watch", "--channel", "1", "--effect", "clean", "--parameter", "bass", "--json"], at.listPort, { interrupts: interrupt });
+    expect(result.exit).toBe(1);
+    const lines = records(result.stdout);
+    expect(lines.map((line) => line.type)).toEqual(["observation", "observation", "result"]);
+    expect(lines.slice(0, 2).map((line) => [line.data.target, line.data.reading.value])).toEqual([
+      [{ channel: 1, effect: "clean", parameter: "bass" }, 5],
+      [{ channel: 1, effect: "clean", parameter: "bass" }, 6],
+    ]);
+    expect(lines[2]?.error?.code).toBe("precondition_failed");
+    // Each pass reads the selectors again, and the last one stops at CH 1's.
+    expect(reads(at, SELECTOR)).toBe(3);
+    expect(reads(at, BASS)).toBe(2);
+  });
+
   it("keep only the latest value while a row is being written, counting each one replaced, and freeze a row's count when its output starts", async () => {
     const at = await unit({ readSequences: { [FADER]: [-100, -200, -200, -300, -400, -500, -600, -700] }, holdReads: [FADER] });
     const interrupt = interrupts();

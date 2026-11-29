@@ -36,7 +36,7 @@ import type { AddonCheck } from "./native/addon.js";
 import { AddonTransport } from "./native/transport.js";
 import type { OutputFailure, OutputStream } from "./output.js";
 import { baseExitCode, EXIT, jsonLine, type CauseCode, type ResultError } from "./result.js";
-import { addressRuleOf, bandsOf, fxCandidateRules, fxRuleOfSetting, fxValueRuleOf, isSupported, parseValue, quoted, sameValue, valueJson, valueRuleOf, valueText } from "./values.js";
+import { addressRuleOf, bandsOf, effectCandidateRules, effectValueRuleOf, fxRuleOfSetting, insertRuleOfSetting, isSupported, parseValue, quoted, sameValue, valueJson, valueRuleOf, valueText } from "./values.js";
 import { Pause, WATCH_INTERVAL_MS, WatchOutput } from "./watch.js";
 
 export interface SettingIo {
@@ -126,6 +126,32 @@ function targetOf(request: SettingRequest): Target | ResultError {
     if (typeof effect !== "string" || !effects.includes(effect)) return { code: "invalid_input", message: `--effect takes ${alternatives(effects)}.` };
     if (typeof parameter !== "string" || !parameters.includes(parameter)) return { code: "invalid_input", message: `--parameter takes ${alternatives(parameters)}.` };
     return { bus, effect, parameter };
+  }
+  if (binding.target === "insert-parameter") {
+    // Closed lists of tokens (F06-P-A): one no rule names is refused here; a holder, effect, parameter or band the
+    // domain or the model lacks, by urx-device.
+    const rule = insertRuleOfSetting(binding.setting);
+    const effects = rule?.knownEffects ?? [];
+    const parameters = rule?.knownParameters ?? [];
+    const bands = rule?.bands ?? [];
+    const effect = request.arguments.get("effect");
+    const parameter = request.arguments.get("parameter");
+    const band = request.arguments.get("band");
+    let holder: { readonly channel: number } | { readonly bus: string };
+    if (rule?.holders.kind === "bus") {
+      const bus = request.arguments.get("bus");
+      if (typeof bus !== "string" || !rule.holders.known.includes(bus)) return { code: "invalid_input", message: `--bus takes ${alternatives(rule.holders.known)}.` };
+      holder = { bus };
+    } else {
+      const channel = numberOf(request.arguments.get("channel"));
+      if (channel === undefined) return { code: "invalid_input", message: "--channel takes a channel number." };
+      holder = { channel };
+    }
+    if (typeof effect !== "string" || !effects.includes(effect)) return { code: "invalid_input", message: `--effect takes ${alternatives(effects)}.` };
+    if (typeof parameter !== "string" || !parameters.includes(parameter)) return { code: "invalid_input", message: `--parameter takes ${alternatives(parameters)}.` };
+    if (band !== undefined && (typeof band !== "string" || !bands.includes(band))) return { code: "invalid_input", message: `--band takes ${alternatives(bands)}.` };
+    if ("channel" in holder) return { channel: holder.channel, effect, parameter };
+    return band === undefined ? { bus: holder.bus, effect, parameter } : { bus: holder.bus, effect, parameter, band };
   }
   if (binding.target === "device") return {};
   if (binding.target === "knob") {
@@ -275,7 +301,7 @@ export class SettingCommand {
   readonly #fx: boolean;
   readonly #effect: string | undefined;
   readonly #parameter: string | undefined;
-  readonly #rule: ReturnType<typeof valueRuleOf> | ReturnType<typeof fxValueRuleOf>;
+  readonly #rule: ReturnType<typeof valueRuleOf> | ReturnType<typeof effectValueRuleOf>;
   readonly #requested: unknown;
   /** Whether the value goes to urx-device as given, unread: for a target no model has. */
   readonly #unread: boolean;
@@ -316,10 +342,11 @@ export class SettingCommand {
     // The rule of the band the arguments name, for a band setting: a band without the setting has
     // none. It comes from --band itself, so the value is read whether or not the target is: a refused
     // target still shows the value it was asked to take.
+    // An effect parameter's rule, an FX return's or an Insert-FX effect's, is its effect's, from --effect and
+    // --parameter themselves, likewise; an Insert-FX band names the parameter's slot, not a rule of its own.
+    const fx = binding.target === "fx-parameter" || binding.target === "insert-parameter";
     const named = request.arguments.get("band");
-    const band = typeof named === "string" && (bandsOf(binding.setting) ?? []).includes(named) ? named : undefined;
-    // An FX-return parameter's rule is its effect's, from --effect and --parameter themselves, likewise.
-    const fx = binding.target === "fx-parameter";
+    const band = !fx && typeof named === "string" && (bandsOf(binding.setting) ?? []).includes(named) ? named : undefined;
     const effectText = request.arguments.get("effect");
     const parameterText = request.arguments.get("parameter");
     const effect = typeof effectText === "string" ? effectText : undefined;
@@ -330,7 +357,7 @@ export class SettingCommand {
     // A bus or output with a rule of its own (a routing source, an FX bus's menu) reads its value with that rule.
     const keyText = request.arguments.get(binding.target.startsWith("output") ? "output" : "bus");
     const keyed = band === undefined && typeof keyText === "string" ? addressRuleOf(binding.setting, keyText) : undefined;
-    const rule = fx ? fxValueRuleOf(binding.setting, effect, parameter) : (keyed ?? valueRuleOf(binding.setting, band));
+    const rule = fx ? effectValueRuleOf(binding.setting, effect, parameter) : (keyed ?? valueRuleOf(binding.setting, band));
     this.#rule = rule;
     // A device-wide setting has no target to name: its command path names it.
     this.where = target === null ? command : Object.keys(target).length === 0 ? binding.path.join(" ") : targetText(target);
@@ -365,8 +392,8 @@ export class SettingCommand {
       // A value another band takes, or any value at a band without the setting, goes to urx-device as
       // read there, so it tells a setting or value this band lacks (unsupported) from one no band takes.
       if (requested === undefined && band !== undefined) requested = otherBandValue(binding, band, text);
-      // Likewise an FX-return parameter the named effect lacks, which urx-device refuses as unsupported.
-      if (requested === undefined && fx && !isSupported(rule)) requested = fxOtherValue(binding, effect, parameter, text);
+      // Likewise an effect parameter the named effect lacks, which urx-device refuses as unsupported.
+      if (requested === undefined && fx && !isSupported(rule)) requested = effectOtherValue(binding, effect, parameter, text);
       // A target the shared rule has on no model takes any value to urx-device as given, which refuses the
       // target as unsupported before it reads the value: the refusal does not depend on the value.
       if (requested === undefined && target !== null && (lacksEverywhere(binding, target) || writesNowhere(binding, target))) {
@@ -557,7 +584,7 @@ export class SettingCommand {
     const shownRequested = (value: unknown) =>
       isSupported(rule) && !this.#unread
         ? present(value)
-        : ((this.#fx ? agreedJson(fxCandidateRules(binding.setting, this.#effect, this.#parameter), givenValue) : isSupported(rule) ? agreedJson([rule], givenValue) : bandRequestedJson(binding, givenValue)) ?? null);
+        : ((this.#fx ? agreedJson(effectCandidateRules(binding.setting, this.#effect, this.#parameter), givenValue) : isSupported(rule) ? agreedJson([rule], givenValue) : bandRequestedJson(binding, givenValue)) ?? null);
     const written = (plan ?? this.#progress ?? this.#intended) as { requested: unknown; planned: unknown; outcome?: string } | null;
     const outcome = dryRun ? "not_sent" : (written?.outcome ?? "not_sent");
     const unverified = (plan as VerifiedPlan<unknown> | null)?.unverified ?? [];
@@ -716,13 +743,13 @@ function bandRequestedJson(binding: SettingBinding, text: string): unknown {
 }
 
 /**
- * `text` for an FX-return parameter whose named effect has no rule for it:
+ * `text` for an effect parameter whose named effect has no rule for it:
  * the text itself where the effect and the parameter are both the rule's
  * (urx-device refuses the combination as unsupported), otherwise as the
  * first candidate rule reads it. Undefined when none reads it.
  */
-function fxOtherValue(binding: SettingBinding, effect: string | undefined, parameter: string | undefined, text: string): unknown {
-  for (const candidate of fxCandidateRules(binding.setting, effect, parameter)) {
+function effectOtherValue(binding: SettingBinding, effect: string | undefined, parameter: string | undefined, text: string): unknown {
+  for (const candidate of effectCandidateRules(binding.setting, effect, parameter)) {
     const value = parseValue(candidate, text);
     if (value !== undefined) return value;
   }
@@ -737,7 +764,9 @@ const SEND_DESTINATION = /^(mix|fx)-[12]$/;
  * Whether the shared rule has the target on no model, whatever its value: a
  * bus without the setting's address, a send with no route for the setting
  * from either kind of channel, an FX bus without the effect or an effect
- * without the parameter. A target only some model lacks is not one.
+ * without the parameter, an Insert-FX holder, effect or parameter its domain
+ * lacks, or a channel number no model has as a channel of the setting. A
+ * target only some model lacks is not one.
  */
 function lacksEverywhere(binding: SettingBinding, target: Target): boolean {
   const rule = settingDefinitions[binding.setting].rule as {
@@ -756,6 +785,19 @@ function lacksEverywhere(binding: SettingBinding, target: Target): boolean {
     const from = target.source.startsWith("fx-") ? ["fx"] : ["mono", "stereo"];
     const to = target.destination.startsWith("fx-") ? "fx" : "mix";
     return !(rule.routes ?? []).some((route) => from.includes(route.from) && route.to === to);
+  }
+  if (binding.target === "insert-parameter" && "parameter" in target) {
+    // An effect the domain does not take, a parameter its effect lacks, or a bus that holds no Insert-FX.
+    const insert = insertRuleOfSetting(binding.setting);
+    const effect = insert !== undefined && Object.hasOwn(insert.effects, target.effect) ? insert.effects[target.effect] : undefined;
+    const holds = !("bus" in target) || (insert?.holders.kind === "bus" && insert.holders.selectors[target.bus] !== undefined);
+    if (effect === undefined || !Object.hasOwn(effect.parameters, target.parameter) || !holds) return true;
+  }
+  // A channel number that no model has as a channel of the setting: a pair's second channel or a stereo channel, a
+  // stereo channel where the setting is a mono channel's, a mono one where it is a stereo channel's, or no channel.
+  if ((CHANNEL_TARGETS.has(binding.target) || binding.target === "insert-parameter") && "channel" in target) {
+    const band = "band" in target ? target.band : undefined;
+    return MODELS.every((model) => !hasChannel(binding, model, target.channel, band));
   }
   if (binding.target === "fx-parameter" && "parameter" in target && "bus" in target) {
     const fx = fxRuleOfSetting(binding.setting);
@@ -779,6 +821,33 @@ function writesOn(gate: WriteGate | null | undefined, model: Model): boolean {
   if (gate === true) return true;
   if (gate === false || gate === null || gate === undefined) return false;
   return gate.includes(model);
+}
+
+/** The target syntaxes that name a channel by its number (C12). */
+const CHANNEL_TARGETS: ReadonlySet<string> = new Set(["pair", "channel", "channel-side", "channel-band"]);
+
+/**
+ * Whether `model` has `channel` as a channel of the setting: a mono pair's
+ * first channel for a pair setting, a mono channel for an Insert-FX
+ * parameter, and otherwise a channel of a kind the setting (at `band`, for a
+ * band setting) has an address for.
+ */
+function hasChannel(binding: SettingBinding, model: Model, channel: number, band: string | undefined): boolean {
+  const rule = settingDefinitions[binding.setting].rule as {
+    readonly primaries?: Readonly<Record<string, readonly number[]>>;
+    readonly address?: Readonly<Record<string, unknown>>;
+    readonly bands?: readonly string[];
+  };
+  if (binding.target === "pair") return (rule.primaries?.[model] ?? []).includes(channel);
+  const kind = channelIndex(model, channel)?.kind;
+  if (kind === undefined) return false;
+  if (binding.target === "insert-parameter") return kind === "mono";
+  const addresses = (band !== undefined ? [rule.address?.[band]] : rule.bands === undefined ? [rule.address] : rule.bands.map((each) => rule.address?.[each])).map(
+    (each) => (each ?? {}) as Readonly<Record<string, unknown>>,
+  );
+  // A stereo channel's address is one for the channel, or one for each side.
+  const keys = kind === "mono" ? ["mono"] : ["stereo", "left", "right"];
+  return addresses.some((each) => keys.some((key) => Object.hasOwn(each, key)));
 }
 
 /**

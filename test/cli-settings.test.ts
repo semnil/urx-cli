@@ -760,6 +760,129 @@ describe("the Insert-FX and FX return types (F06-I, F06-F)", () => {
   });
 });
 
+describe("the Insert-FX parameters (F06-P-A, F06-G-A, F06-T-A, F06-M-A)", () => {
+  const get = (uri: string) => `<id-a> get /vd/parameters/${uri}`;
+  const value = (uri: string) => `<id-a> post /vd/parameters/${uri}?operation=value`;
+  const parameterRequests = (requests: readonly string[]) => requests.filter((line) => line.includes("/vd/parameters/"));
+  const input = ["channel", "insert-fx", "parameter"];
+  const output = ["bus", "insert-fx", "parameter"];
+  // URX44's input selectors, CH 1 to CH 4, and the output selectors, stereo, mix-1 and mix-2, in check order.
+  const INPUTS = ["135:0:0", "135:0:1", "135:0:2", "135:0:3"];
+  const OUTPUTS = ["578:0:0", "671:0:0", "671:0:2"];
+  // Every selector at none.
+  const NONE = Object.fromEntries([...INPUTS, ...OUTPUTS].map((at) => [at, 4294967295]));
+
+  it("read a parameter after the target's selector and every other input's, at the engine's slot (F06-P-A)", async () => {
+    const at = await unit({ parameters: { ...NONE, "135:0:0": 256, "697:0:9": 55 } });
+    const read = JSON.parse((await urx([...input, "get", "--channel", "1", "--effect", "clean", "--parameter", "bass", "--json"], at.listPort)).stdout);
+    expect(read.data).toMatchObject({ target: { channel: 1, effect: "clean", parameter: "bass" }, reading: { value: 5.5, state: "finite", unit: null } });
+    expect(at.requests).toEqual([...CONNECT, ...INPUTS.map(get), get("697:0:9")]);
+    expect((await urx([...input, "get", "--channel", "1", "--effect", "clean", "--parameter", "bass"], at.listPort)).stdout).toMatch(/^channel 1 clean bass: 5.5 \(observed/);
+  });
+
+  it("write a band parameter once at its band's slot, after every output's selector, under the guard (F06-P-A, F06-M-A)", async () => {
+    const at = await unit({ parameters: { ...NONE, "578:0:0": 1792 } });
+    const args = [...output, "set", "--bus", "stereo", "--effect", "multi-band-comp", "--parameter", "attack", "--band", "mid", "--value", "1"];
+    const set = JSON.parse((await urx([...args, "--json"], at.listPort)).stdout);
+    expect(set.data).toMatchObject({ target: { bus: "stereo", effect: "multi-band-comp", parameter: "attack", band: "mid" }, planned: { value: 1, state: "finite", unit: "ms" }, outcome: "accepted" });
+    expect(at.requests.slice(CONNECT.length)).toEqual([
+      `<id-a> post ${LOCK}?operation=regist`,
+      get("895:0:0"),
+      ...OUTPUTS.map(get),
+      value("693:0:13"),
+      `<id-a> post ${LOCK}?operation=unregist`,
+    ]);
+    expect((await urx(args, at.listPort)).stdout).toBe("bus stereo multi-band-comp attack band mid: 1 ms accepted\n");
+    // A dry run makes the same reads and sends no write.
+    const before = at.requests.length;
+    const dry = JSON.parse((await urx([...args, "--json", "--dry-run"], at.listPort)).stdout);
+    expect(dry.data).toMatchObject({ mode: "dry_run", planned: { value: 1, unit: "ms" }, outcome: "not_sent" });
+    expect(parameterRequests(at.requests.slice(before))).toEqual([`<id-a> post ${LOCK}?operation=regist`, get("895:0:0"), ...OUTPUTS.map(get), `<id-a> post ${LOCK}?operation=unregist`]);
+  });
+
+  it("share an engine between holders of one layout, and refuse another layout or another type before the engine (F06-P-A)", async () => {
+    // Compander-H on CH 1 and Compander-S on CH 2 share one layout: the parameter is read.
+    const shared = await unit({ parameters: { ...NONE, "135:0:0": 1793, "135:0:1": 1794, "689:0:10": -1200 } });
+    const gain = [...input, "get", "--channel", "2", "--effect", "compander-s", "--parameter", "gain", "--json"];
+    expect(JSON.parse((await urx(gain, shared.listPort)).stdout).data.reading).toMatchObject({ value: -12, state: "finite", unit: "dB" });
+    await shared.close();
+    peer = undefined;
+    for (const [parameters, args, reads] of [
+      // Clean on CH 1 and Crunch on CH 3: one Guitar engine, two layouts. The reads stop at the conflict.
+      [{ "135:0:0": 256, "135:0:2": 257 }, [...input, "get", "--channel", "1", "--effect", "clean", "--parameter", "bass"], INPUTS.slice(0, 3)],
+      // A Compander on stereo and the Multi-band compressor on mix-2.
+      [{ "578:0:0": 1793, "671:0:2": 1792 }, [...output, "get", "--bus", "stereo", "--effect", "compander-h", "--parameter", "gain"], OUTPUTS],
+      // CH 1 selects none: one read, and nothing at the engine.
+      [{}, [...input, "get", "--channel", "1", "--effect", "clean", "--parameter", "bass"], INPUTS.slice(0, 1)],
+      // mix-1 selects Compander-S, not Compander-H, though their layouts are the same.
+      [{ "671:0:0": 1794 }, [...output, "set", "--bus", "mix-1", "--effect", "compander-h", "--parameter", "gain", "--value", "-3"], OUTPUTS.slice(1, 2)],
+    ] as const) {
+      const at = await unit({ parameters: { ...NONE, ...parameters } });
+      const result = JSON.parse((await urx([...args, "--json"], at.listPort)).stdout);
+      expect(result.error.code, args.join(" ")).toBe("precondition_failed");
+      expect(parameterRequests(at.requests).filter((line) => line.startsWith("<id-a> get /vd/parameters/") && !line.endsWith("895:0:0")), args.join(" ")).toEqual(reads.map(get));
+      expect(parameterRequests(at.requests).filter((line) => line.endsWith("?operation=value")), args.join(" ")).toEqual([]);
+      await at.close();
+      peer = undefined;
+    }
+  });
+
+  it("refuse a holder, effect, parameter, band or value the domain lacks before any parameter request (F06-P-A, F06-T-A, F06-M-A)", async () => {
+    const at = await unit({ parameters: NONE });
+    for (const [args, code] of [
+      // A stereo channel holds no Insert-FX parameter on URX44, nor does an FX bus.
+      [[...input, "get", "--channel", "5", "--effect", "clean", "--parameter", "bass"], "unsupported_operation"],
+      [[...output, "get", "--bus", "fx-1", "--effect", "compander-h", "--parameter", "gain"], "unsupported_operation"],
+      // An effect of the other domain, and a parameter another effect has.
+      [[...input, "get", "--channel", "1", "--effect", "multi-band-comp", "--parameter", "attack"], "unsupported_operation"],
+      [[...output, "get", "--bus", "stereo", "--effect", "pitch-fix", "--parameter", "coarse"], "unsupported_operation"],
+      [[...input, "get", "--channel", "1", "--effect", "clean", "--parameter", "gain"], "unsupported_operation"],
+      [[...input, "set", "--channel", "1", "--effect", "clean", "--parameter", "gain", "--value", "5"], "unsupported_operation"],
+      // A name no effect has, Pitch Fix's midi-mode included.
+      [[...input, "get", "--channel", "1", "--effect", "pitch-fix", "--parameter", "midi-mode"], "invalid_input"],
+      [[...input, "get", "--channel", "1", "--effect", "reverb", "--parameter", "bass"], "invalid_input"],
+      [[...input, "get", "--channel", "x", "--effect", "clean", "--parameter", "bass"], "invalid_input"],
+      // A band parameter without its band, a band on a parameter without bands, and a band no parameter has.
+      [[...output, "get", "--bus", "stereo", "--effect", "multi-band-comp", "--parameter", "attack"], "invalid_input"],
+      [[...output, "get", "--bus", "stereo", "--effect", "multi-band-comp", "--parameter", "out-gain", "--band", "low"], "invalid_input"],
+      [[...output, "get", "--bus", "stereo", "--effect", "multi-band-comp", "--parameter", "attack", "--band", "top"], "invalid_input"],
+      // A value outside the parameter's range, and a fractional MIDI note.
+      [[...input, "set", "--channel", "1", "--effect", "clean", "--parameter", "bass", "--value", "11"], "invalid_input"],
+      [[...input, "set", "--channel", "1", "--effect", "pitch-fix", "--parameter", "limit-low", "--value", "60.5"], "invalid_input"],
+    ] as const) {
+      const result = JSON.parse((await urx([...args, "--json"], at.listPort)).stdout);
+      expect(result.error.code, args.join(" ")).toBe(code);
+    }
+    expect(parameterRequests(at.requests)).toEqual([]);
+    // A channel no model has as a mono channel is refused by its kind on the connected model, whatever the value:
+    // CH 5 is stereo on every model, CH 11 is URX44's stereo channel and no URX22 channel, CH 6 is no channel's
+    // first number. A mono channel's value is still checked.
+    for (const [channel, parameter, text, code] of [
+      ["5", "bass", "5", "unsupported_operation"],
+      ["5", "bass", "on", "unsupported_operation"],
+      ["11", "gate", "1", "unsupported_operation"],
+      ["6", "modulation", "chorus", "invalid_input"],
+      ["1", "bass", "on", "invalid_input"],
+    ] as const) {
+      const result = JSON.parse((await urx([...input, "set", "--channel", channel, "--effect", "clean", "--parameter", parameter, "--value", text, "--json"], at.listPort)).stdout);
+      expect(result.error.code, `${channel} ${parameter} ${text}`).toBe(code);
+    }
+    // Likewise every setting of one kind of channel: a mono channel's, a stereo channel's and a mono pair's.
+    for (const args of [
+      ["channel", "comp", "on", "set", "--channel", "5", "--value", "maybe"],
+      ["channel", "insert-fx", "type", "set", "--channel", "7", "--value", "reverb"],
+      ["channel", "ducker", "on", "set", "--channel", "1", "--value", "maybe"],
+      ["channel", "stereo-link", "set", "--channel", "5", "--value", "maybe"],
+      ["channel", "ssmcs", "eq", "band", "gain", "set", "--channel", "9", "--band", "low", "--value", "maybe"],
+    ]) {
+      expect(JSON.parse((await urx([...args, "--json"], at.listPort)).stdout).error.code, args.join(" ")).toBe("unsupported_operation");
+    }
+    expect(parameterRequests(at.requests)).toEqual([]);
+    // A channel command takes no --band.
+    expect((await urx([...input, "get", "--channel", "1", "--effect", "clean", "--parameter", "bass", "--band", "low"], at.listPort)).exit).toBe(2);
+  });
+});
+
 describe("the FX return parameters (F06-F, F06-V)", () => {
   const get = (uri: string) => `<id-a> get /vd/parameters/${uri}`;
   const value = (uri: string) => `<id-a> post /vd/parameters/${uri}?operation=value`;

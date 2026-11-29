@@ -13,7 +13,7 @@ import {
   type ContextStopsRule,
   type DecimalValue,
   type FxParameterRule,
-  type InsertEffectRule,
+  type InsertParameterRule,
   type Model,
   type SettingId,
   type ValueRule,
@@ -128,8 +128,8 @@ function kindsSelector(rules: { readonly [kind: string]: ValueRule | undefined }
 
 /** Whether the CLI reads and shows every value a setting takes, at each of its bands, kinds of channel or FX parameters. */
 export function isSupportedSetting(setting: SettingId): boolean {
-  const fx = fxRuleOfSetting(setting);
-  if (fx !== undefined) return Object.values(fx.effects).every((effect) => Object.values(effect?.parameters ?? {}).every((field) => isSupported(field?.value)));
+  const effects = effectsOf(setting);
+  if (effects !== undefined) return Object.values(effects.effects).every((fields) => Object.values(fields).every((field) => isSupported(field?.value)));
   const rule = definedRuleOf(setting);
   if (rule?.kind === "by-kind") return Object.values(rule.rules).every(isSupported) && isSupported(kindsSelector(rule.rules));
   if (rule?.kind !== "by-band") return isSupported(rule);
@@ -405,7 +405,7 @@ function limitsHelp(rule: Selector): string {
 
 /** The help of a setting's value: one rule's, each band's with the bands that lack it named, or each kind of channel's. */
 export function settingValueHelp(setting: SettingId): { readonly value: string; readonly placeholder: string } {
-  if (fxRuleOfSetting(setting) !== undefined) return fxValueHelp(setting);
+  if (effectsOf(setting) !== undefined) return effectValueHelp(setting);
   const rule = definedRuleOf(setting);
   const geq = geqRuleOf(setting);
   if (geq !== undefined) {
@@ -476,37 +476,48 @@ export function fxRuleOfSetting(setting: SettingId): FxParameterRule | undefined
   return rule.target === "fx-parameter" ? (rule as unknown as FxParameterRule) : undefined;
 }
 
-/** The value rule of an FX-return parameter at `effect`, where that effect has it (F06-F, F06-V). */
-export function fxValueRuleOf(setting: SettingId, effect: string | undefined, parameter: string | undefined): Supported | undefined {
-  const rule = fxRuleOfSetting(setting);
-  if (rule === undefined || effect === undefined || parameter === undefined || !Object.hasOwn(rule.effects, effect)) return undefined;
-  const fields = rule.effects[effect]?.parameters ?? {};
-  const field = Object.hasOwn(fields, parameter) ? fields[parameter] : undefined;
-  return isSupported(field?.value) ? field?.value : undefined;
+/** An Insert-FX parameter setting's shared rule (F06-P-A), or undefined for another setting. */
+export function insertRuleOfSetting(setting: SettingId): InsertParameterRule | undefined {
+  const rule = settingDefinitions[setting].rule as { readonly target?: string };
+  return rule.target === "insert-parameter" ? (rule as unknown as InsertParameterRule) : undefined;
 }
 
-/** The value rule of an Insert-FX effect parameter at `effect`, where that effect has it (F06-P-A). */
-export function insertValueRuleOf(setting: SettingId, effect: string | undefined, parameter: string | undefined): Supported | undefined {
-  const rule = settingDefinitions[setting].rule as { readonly target?: string; readonly effects?: Readonly<Record<string, InsertEffectRule | undefined>> };
-  const effects = rule.effects ?? {};
-  if (rule.target !== "insert-parameter" || effect === undefined || parameter === undefined || !Object.hasOwn(effects, effect)) return undefined;
-  const fields = effects[effect]?.parameters ?? {};
+/** An effect's parameters by name, each with its value rule: an FX return's (F06-F) or an Insert-FX effect's (F06-P-A). */
+type EffectFields = Readonly<Record<string, { readonly value: ValueRule | ContextStopsRule } | undefined>>;
+
+/**
+ * An effect parameter setting's effects and the parameter names it knows: an
+ * FX return's or an Insert-FX domain's, alike in what a value is read and
+ * shown with. Undefined for another setting.
+ */
+function effectsOf(setting: SettingId): { readonly effects: Readonly<Record<string, EffectFields>>; readonly knownParameters: readonly string[] } | undefined {
+  const rule = fxRuleOfSetting(setting) ?? insertRuleOfSetting(setting);
+  if (rule === undefined) return undefined;
+  const effects = Object.fromEntries(Object.entries(rule.effects as Readonly<Record<string, { readonly parameters: EffectFields } | undefined>>).map(([effect, entry]) => [effect, entry?.parameters ?? {}]));
+  return { effects, knownParameters: rule.knownParameters };
+}
+
+/** The value rule of an effect parameter at `effect`, where that effect has it: an FX return's (F06-F, F06-V) or an Insert-FX effect's (F06-P-A). */
+export function effectValueRuleOf(setting: SettingId, effect: string | undefined, parameter: string | undefined): Supported | undefined {
+  const rule = effectsOf(setting);
+  if (rule === undefined || effect === undefined || parameter === undefined || !Object.hasOwn(rule.effects, effect)) return undefined;
+  const fields = rule.effects[effect] ?? {};
   const field = Object.hasOwn(fields, parameter) ? fields[parameter] : undefined;
   return isSupported(field?.value) ? field?.value : undefined;
 }
 
 /**
- * The value rules an FX-return parameter's arguments could name: the named
+ * The value rules an effect parameter's arguments could name: the named
  * effect's or every effect's, at the named parameter or every parameter, as
  * each is one of the rule's or not. For a requested value shown where the
  * target is refused.
  */
-export function fxCandidateRules(setting: SettingId, effect: string | undefined, parameter: string | undefined): readonly Supported[] {
-  const rule = fxRuleOfSetting(setting);
+export function effectCandidateRules(setting: SettingId, effect: string | undefined, parameter: string | undefined): readonly Supported[] {
+  const rule = effectsOf(setting);
   if (rule === undefined) return [];
   const effects = effect !== undefined && Object.hasOwn(rule.effects, effect) ? [effect] : Object.keys(rule.effects);
   return effects.flatMap((each) => {
-    const fields = rule.effects[each]?.parameters ?? {};
+    const fields = rule.effects[each] ?? {};
     const names = parameter !== undefined && rule.knownParameters.includes(parameter) ? [parameter] : Object.keys(fields);
     return names.flatMap((name) => {
       const value = Object.hasOwn(fields, name) ? fields[name]?.value : undefined;
@@ -516,15 +527,15 @@ export function fxCandidateRules(setting: SettingId, effect: string | undefined,
 }
 
 /**
- * The help of an FX-return parameter's value: each parameter's own, for each
+ * The help of an effect parameter's value: each parameter's own, for each
  * group of effects whose parameters read alike, in the shared order.
  */
-export function fxValueHelp(setting: SettingId): { readonly value: string; readonly placeholder: string } {
-  const rule = fxRuleOfSetting(setting);
-  if (rule === undefined) throw new Error(`${setting} is not an FX-return parameter`);
+export function effectValueHelp(setting: SettingId): { readonly value: string; readonly placeholder: string } {
+  const rule = effectsOf(setting);
+  if (rule === undefined) throw new Error(`${setting} is not an effect parameter`);
   const groups: { readonly text: string; readonly effects: string[] }[] = [];
-  for (const [effect, entry] of Object.entries(rule.effects)) {
-    const text = Object.entries(entry?.parameters ?? {})
+  for (const [effect, fields] of Object.entries(rule.effects)) {
+    const text = Object.entries(fields)
       .map(([name, field]) => {
         if (!isSupported(field?.value)) throw new Error(`the value of ${setting} ${effect} ${name} is not one this CLI reads`);
         return `${name}, ${lowerFirst(ruleHelp(field.value).value)}`;
