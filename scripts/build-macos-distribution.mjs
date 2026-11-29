@@ -21,7 +21,9 @@
 // copy's files with their contents and modes. Like the other builds, it stops
 // before reading anything when anything is at dist-macos/, and publishes the
 // files with tools/output: in a work folder beside it, then renamed to
-// dist-macos/ only where nothing is. Neither file is signed here.
+// dist-macos/ only where nothing is. Neither file is signed here:
+// scripts/sign-macos.mjs signs the image, and the ZIP holds the bundle's
+// removal tool as that script signed it before the bundle was built.
 //
 // Usage: node scripts/build-macos-distribution.mjs
 

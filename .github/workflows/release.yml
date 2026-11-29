@@ -1,0 +1,541 @@
+name: Release
+
+# Builds the release's installers and, on a release tag, attaches them to a
+# draft GitHub Release (K17, K41): the Windows per-user setup, and the macOS
+# disk image and recovery ZIP, signed with a Developer ID identity and the
+# image notarized and stapled. The draft is left for a person to review and
+# publish. What makes a run a release is the ref, not the event: a dispatch
+# on a release tag is that tag's release as its push is, which is how a tag
+# whose run failed is built again (once any draft it left is deleted). A
+# dispatch on a branch is a packaging check: it builds the same files as job
+# artifacts, signs them when the signing secrets are set and ad hoc when none
+# is, and creates nothing.
+#
+# What a release tag is, `v` and the root package.json's version, is decided
+# by scripts/release-tag.mjs, which check-tag runs at the tag. The glob below
+# admits a superset; a tag it admits that the script declines fails check-tag
+# and creates nothing.
+#
+# The macOS files are signed in three steps, each on a runner of its own that
+# holds the signing material and runs no build code (scripts/sign-macos.mjs
+# runs only Apple's signing tools): every Mach-O file has to be signed before
+# the build that records it, the release manifest lists the signed programs,
+# and urx-install is compiled with that manifest's SHA-256 in it. The compile
+# jobs between them hold no secret, and run every piece of third-party build
+# code (the pnpm packages, each crate's build script and procedural macros).
+# Each job hands the next one its output as an artifact, as a tar file where
+# the modes matter, since an artifact's files lose them. A signing job takes
+# what it is handed outside the checkout, a tar file only as one folder of
+# regular files (scripts/unpack-handoff.sh), so nothing a compile job packed
+# can replace the scripts it runs.
+#
+#   macos-compile         the release build, unsigned
+#   macos-sign-programs   signs the launcher, the addon and the removal tool
+#   macos-package         the bundle and urx-install, built for its manifest
+#   macos-sign-installer  signs urx-install
+#   macos-distribute      the disk image and the recovery ZIP, checked on the
+#                         disposable runner by installing from the image
+#   macos-sign-image      checks that the image holds exactly the installer
+#                         tree macos-sign-installer signed, signs the image,
+#                         notarizes it and staples the ticket
+#
+# scripts/release-workflow.test.mjs holds this arrangement.
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+
+# Keyed by the ref, which for a tag push is the tag: a second run on one tag
+# queues behind the first rather than assembling a draft beside it, and is
+# not cancelled, since a run killed part-way builds no draft. `queue: max`
+# keeps every queued run instead of only the latest.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+  queue: max
+
+# Read by default. Only `release`, which creates the draft and uploads the
+# files to it, can write to the repository.
+permissions:
+  contents: read
+
+jobs:
+  check-tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+      validTag: ${{ steps.check.outputs.validTag }}
+    steps:
+      # The tagged commit's own script and package.json decide. On a branch the
+      # step below answers without them.
+      - if: github.ref_type == 'tag'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+      - if: github.ref_type == 'tag'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        timeout-minutes: 5
+        with:
+          node-version-file: .node-version
+      # A tag the script declines (status 1) fails this job, and with it every
+      # job after it; `release-gate` reports it. Any other status, or an
+      # answer that is not a version, is this check being broken.
+      - id: check
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" != 'tag' ]]; then
+            echo 'validTag=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          why=$(mktemp)
+          version=$(node scripts/release-tag.mjs "${GITHUB_REF_NAME}" 2>"${why}") && status=0 || status=$?
+          message=$(tr '\n' ' ' < "${why}")
+          if (( status == 1 )); then
+            echo "::error::${message}"
+            exit 1
+          fi
+          if (( status != 0 )) || [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::the release tag check could not run: exit ${status}, answered '${version//$'\n'/ }' ${message}"
+            exit 1
+          fi
+          {
+            echo 'validTag=true'
+            echo "tag=${GITHUB_REF_NAME}"
+            echo "version=${version}"
+          } >> "$GITHUB_OUTPUT"
+
+  # Whether the macOS files are signed with a Developer ID identity. All six
+  # secrets are set, or none is: a release tag requires them, since a
+  # release's macOS files are signed and notarized (K41), and a branch
+  # dispatch without them signs ad hoc. This job runs nothing but the check.
+  signing-material:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      signed: ${{ steps.material.outputs.signed }}
+    steps:
+      - id: material
+        env:
+          MACOS_SIGNING_CERT: ${{ secrets.MACOS_SIGNING_CERT }}
+          MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          MACOS_NOTARIZATION_USERNAME: ${{ secrets.MACOS_NOTARIZATION_USERNAME }}
+          MACOS_NOTARIZATION_PASSWORD: ${{ secrets.MACOS_NOTARIZATION_PASSWORD }}
+          MACOS_NOTARIZATION_TEAM_ID: ${{ secrets.MACOS_NOTARIZATION_TEAM_ID }}
+        run: |
+          given=()
+          for name in MACOS_SIGNING_CERT MACOS_SIGNING_CERT_PASSWORD MACOS_SIGNING_IDENTITY MACOS_NOTARIZATION_USERNAME MACOS_NOTARIZATION_PASSWORD MACOS_NOTARIZATION_TEAM_ID; do
+            if [[ -n "${!name}" ]]; then given+=("${name}"); fi
+          done
+          if (( ${#given[@]} == 6 )); then
+            echo 'signed=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if (( ${#given[@]} > 0 )); then
+            echo "::error::only ${given[*]} of the six macOS signing and notarization secrets are set"
+            exit 1
+          fi
+          if [[ "${GITHUB_REF_TYPE}" == 'tag' ]]; then
+            echo "::error::${GITHUB_REF_NAME} is a tag, and a release's macOS files are signed and notarized: set the six macOS signing and notarization secrets"
+            exit 1
+          fi
+          echo 'signed=false' >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: [check-tag, signing-material]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        timeout-minutes: 5
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        timeout-minutes: 5
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: rustup toolchain install --no-self-update
+        timeout-minutes: 5
+      - run: pnpm install --frozen-lockfile
+        timeout-minutes: 5
+      - run: pnpm build:release
+        timeout-minutes: 15
+      - run: node scripts/check-release-output.mjs dist-release
+      - name: Download the Node archive
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          url=$(node scripts/build-bundle.mjs --archive-url)
+          archive="$RUNNER_TEMP/node-archive/${url##*/}"
+          mkdir -p "$RUNNER_TEMP/node-archive"
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" "$url"
+          echo "URX_NODE_ARCHIVE=$archive" >> "$GITHUB_ENV"
+      - run: pnpm build:bundle --node-archive "$URX_NODE_ARCHIVE"
+        shell: bash
+        timeout-minutes: 10
+      - run: node scripts/check-bundle.mjs dist-bundle
+      - name: Download and install Inno Setup
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          url=$(node scripts/inno-setup.mjs --url)
+          installer="$RUNNER_TEMP/inno-setup-download/${url##*/}"
+          mkdir -p "$RUNNER_TEMP/inno-setup-download"
+          curl --fail --silent --show-error --location --retry 3 --output "$installer" "$url"
+          iscc=$(node scripts/inno-setup.mjs --install "$installer" "$RUNNER_TEMP/inno-setup")
+          echo "URX_ISCC=$iscc" >> "$GITHUB_ENV"
+      - run: node scripts/build-windows-installer.mjs --iscc "$URX_ISCC"
+        shell: bash
+        timeout-minutes: 10
+      # The runner is a throwaway machine: the setup that is released installs,
+      # reinstalls and removes urx-cli for the runner's user.
+      - run: node scripts/check-windows-installer.mjs
+        timeout-minutes: 10
+        env:
+          URX_DISPOSABLE_MACHINE: "1"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 5
+        with:
+          name: windows-setup
+          path: dist-installer/urx-cli-*-win-x64-setup.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  macos-compile:
+    needs: [check-tag, signing-material]
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        timeout-minutes: 5
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        timeout-minutes: 5
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: rustup toolchain install --no-self-update
+        timeout-minutes: 5
+      - run: pnpm install --frozen-lockfile
+        timeout-minutes: 5
+      - run: pnpm build:release
+        timeout-minutes: 15
+      - run: node scripts/check-release-output.mjs dist-release
+      - run: COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf "$RUNNER_TEMP/macos-release.tar" dist-release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 5
+        with:
+          name: macos-release
+          path: ${{ runner.temp }}/macos-release.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  macos-sign-programs:
+    needs: [signing-material, macos-compile]
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        timeout-minutes: 5
+        with:
+          node-version-file: .node-version
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        timeout-minutes: 5
+        with:
+          name: macos-release
+          path: ${{ runner.temp }}/handoff
+      # The file comes from a job that ran third-party build code: it is unpacked
+      # outside the checkout, as one folder of regular files, or the job fails.
+      - run: bash scripts/unpack-handoff.sh "$RUNNER_TEMP/handoff/macos-release.tar" dist-release "$RUNNER_TEMP/in"
+      - name: Make the signing keychain
+        if: needs.signing-material.outputs.signed == 'true'
+        env:
+          MACOS_SIGNING_CERT: ${{ secrets.MACOS_SIGNING_CERT }}
+          MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+        run: bash scripts/signing-keychain.sh
+      - name: Sign the programs
+        env:
+          URX_SIGNING_IDENTITY: ${{ needs.signing-material.outputs.signed == 'true' && secrets.MACOS_SIGNING_IDENTITY || '-' }}
+        run: node scripts/sign-macos.mjs programs "$RUNNER_TEMP/in/dist-release"
+      - run: COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -C "$RUNNER_TEMP/in" -cf "$RUNNER_TEMP/macos-release-signed.tar" dist-release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 5
+        with:
+          name: macos-release-signed
+          path: ${{ runner.temp }}/macos-release-signed.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  macos-package:
+    needs: macos-sign-programs
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        timeout-minutes: 5
+        with:
+          node-version-file: .node-version
+      - run: rustup toolchain install --no-self-update
+        timeout-minutes: 5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        timeout-minutes: 5
+        with:
+          name: macos-release-signed
+          path: ${{ runner.temp }}/handoff
+      # Packed by a signing job from the folder it checked and signed.
+      - run: tar -xf "$RUNNER_TEMP/handoff/macos-release-signed.tar"
+      - name: Download the Node archive
+        timeout-minutes: 5
+        run: |
+          url=$(node scripts/build-bundle.mjs --archive-url)
+          archive="$RUNNER_TEMP/node-archive/${url##*/}"
+          mkdir -p "$RUNNER_TEMP/node-archive"
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" "$url"
+          echo "URX_NODE_ARCHIVE=$archive" >> "$GITHUB_ENV"
+      - run: node scripts/build-bundle.mjs --node-archive "$URX_NODE_ARCHIVE"
+        timeout-minutes: 10
+      # The bundle of signed programs runs on its own.
+      - run: node scripts/check-bundle.mjs dist-bundle
+      - run: node scripts/build-macos-installer.mjs
+        timeout-minutes: 15
+      - run: COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf "$RUNNER_TEMP/macos-installer.tar" dist-installer
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 5
+        with:
+          name: macos-installer
+          path: ${{ runner.temp }}/macos-installer.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  macos-sign-installer:
+    needs: [signing-material, macos-package]
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        timeout-minutes: 5
+        with:
+          node-version-file: .node-version
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        timeout-minutes: 5
+        with:
+          name: macos-installer
+          path: ${{ runner.temp }}/handoff
+      # The file comes from a job that ran third-party build code: it is unpacked
+      # outside the checkout, as one folder of regular files, or the job fails.
+      - run: bash scripts/unpack-handoff.sh "$RUNNER_TEMP/handoff/macos-installer.tar" dist-installer "$RUNNER_TEMP/in"
+      - name: Make the signing keychain
+        if: needs.signing-material.outputs.signed == 'true'
+        env:
+          MACOS_SIGNING_CERT: ${{ secrets.MACOS_SIGNING_CERT }}
+          MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+        run: bash scripts/signing-keychain.sh
+      - name: Sign urx-install
+        env:
+          URX_SIGNING_IDENTITY: ${{ needs.signing-material.outputs.signed == 'true' && secrets.MACOS_SIGNING_IDENTITY || '-' }}
+        run: node scripts/sign-macos.mjs installer "$RUNNER_TEMP/in/dist-installer"
+      - run: COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -C "$RUNNER_TEMP/in" -cf "$RUNNER_TEMP/macos-installer-signed.tar" dist-installer
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 5
+        with:
+          name: macos-installer-signed
+          path: ${{ runner.temp }}/macos-installer-signed.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  macos-distribute:
+    needs: macos-sign-installer
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        timeout-minutes: 5
+        with:
+          node-version-file: .node-version
+      - run: rustup toolchain install --no-self-update
+        timeout-minutes: 5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        timeout-minutes: 5
+        with:
+          name: macos-installer-signed
+          path: ${{ runner.temp }}/handoff
+      # Packed by a signing job from the folder it checked and signed.
+      - run: tar -xf "$RUNNER_TEMP/handoff/macos-installer-signed.tar"
+      - run: node scripts/build-macos-distribution.mjs
+        timeout-minutes: 10
+      # The runner is a throwaway machine with sudo needing no password: the
+      # image of signed programs installs, repairs and is removed system-wide.
+      - run: node scripts/check-macos-installer.mjs
+        timeout-minutes: 10
+        env:
+          URX_DISPOSABLE_MACHINE: "1"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 5
+        with:
+          name: macos-distribution
+          path: dist-macos/
+          if-no-files-found: error
+          retention-days: 1
+
+  macos-sign-image:
+    needs: [signing-material, macos-sign-installer, macos-distribute]
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        timeout-minutes: 5
+        with:
+          node-version-file: .node-version
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        timeout-minutes: 5
+        with:
+          name: macos-distribution
+          path: ${{ runner.temp }}/dist-macos
+      # The installer tree macos-sign-installer signed, which the image has to hold.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        timeout-minutes: 5
+        with:
+          name: macos-installer-signed
+          path: ${{ runner.temp }}/handoff
+      - run: bash scripts/unpack-handoff.sh "$RUNNER_TEMP/handoff/macos-installer-signed.tar" dist-installer "$RUNNER_TEMP/in"
+      - name: Make the signing keychain
+        if: needs.signing-material.outputs.signed == 'true'
+        env:
+          MACOS_SIGNING_CERT: ${{ secrets.MACOS_SIGNING_CERT }}
+          MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+        run: bash scripts/signing-keychain.sh
+      # Notarization waits for Apple's service, up to the 45 minutes the
+      # script gives it.
+      - name: Sign, notarize and staple the disk image
+        timeout-minutes: 50
+        env:
+          URX_SIGNING_IDENTITY: ${{ needs.signing-material.outputs.signed == 'true' && secrets.MACOS_SIGNING_IDENTITY || '-' }}
+          URX_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARIZATION_USERNAME }}
+          URX_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARIZATION_PASSWORD }}
+          URX_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARIZATION_TEAM_ID }}
+        run: node scripts/sign-macos.mjs image "$RUNNER_TEMP/dist-macos" "$RUNNER_TEMP/in/dist-installer"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 5
+        with:
+          name: macos-distribution-signed
+          path: ${{ runner.temp }}/dist-macos/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Creates the draft Release of the tag with the three files, and reads them
+  # back from it. It runs no code of the repository and no build, and holds
+  # no secret but this run's token, which is the one that can write.
+  release:
+    needs: [check-tag, windows, macos-sign-image]
+    if: needs.check-tag.outputs.validTag == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # create the draft release and upload its files
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        timeout-minutes: 5
+        with:
+          name: windows-setup
+          path: assets
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        timeout-minutes: 5
+        with:
+          name: macos-distribution-signed
+          path: assets
+      - name: Create the draft release and read its files back
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check-tag.outputs.tag }}
+          VERSION: ${{ needs.check-tag.outputs.version }}
+        run: |
+          expected=$(printf '%s\n' "urx-cli-${VERSION}-macos-arm64-recovery.zip" "urx-cli-${VERSION}-macos-arm64.dmg" "urx-cli-${VERSION}-win-x64-setup.exe" | sort)
+          names() { find "$1" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort; }
+          if [[ "$(names assets)" != "${expected}" ]]; then
+            echo "::error::the release's files are $(names assets | tr '\n' ' '), not ${expected//$'\n'/ }"
+            exit 1
+          fi
+          # Drafts are listed only to a token that can write; one for the tag means a run already made it.
+          existing=$(gh api "repos/${GITHUB_REPOSITORY}/releases" --paginate --jq ".[] | select(.tag_name == \"${TAG}\") | .id")
+          if [[ -n "${existing}" ]]; then
+            echo "::error::a release of ${TAG} already exists (${existing//$'\n'/ }); delete its draft to build it again"
+            exit 1
+          fi
+          (cd assets && sha256sum -- *) > built.sha256
+          gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --draft --verify-tag --title "${TAG}" --generate-notes assets/*
+          mkdir readback
+          gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" --dir readback
+          if [[ "$(names readback)" != "${expected}" ]]; then
+            echo "::error::the draft release holds $(names readback | tr '\n' ' ')"
+            exit 1
+          fi
+          (cd readback && sha256sum --check --strict ../built.sha256)
+
+  # The run's verdict on the tag: a tag whose run built no complete draft
+  # leaves nothing on the Releases page, so this job fails and says which
+  # jobs did not succeed. On a branch dispatch there is no draft to miss.
+  release-gate:
+    needs: [check-tag, signing-material, windows, macos-compile, macos-sign-programs, macos-package, macos-sign-installer, macos-distribute, macos-sign-image, release]
+    # A check-tag that did not succeed writes no outputs, so its result
+    # carries the condition then; a cancelled one is neither success nor
+    # failure, and lands here too.
+    if: >-
+      always() && (needs.check-tag.result != 'success'
+      || needs.check-tag.outputs.validTag == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail unless the tag produced a draft release with its files
+        if: needs.check-tag.result != 'success' || needs.release.result != 'success'
+        env:
+          CHECK: ${{ needs.check-tag.result }}
+          MATERIAL: ${{ needs.signing-material.result }}
+          WINDOWS: ${{ needs.windows.result }}
+          COMPILE: ${{ needs.macos-compile.result }}
+          PROGRAMS: ${{ needs.macos-sign-programs.result }}
+          PACKAGE: ${{ needs.macos-package.result }}
+          INSTALLER: ${{ needs.macos-sign-installer.result }}
+          DISTRIBUTE: ${{ needs.macos-distribute.result }}
+          IMAGE: ${{ needs.macos-sign-image.result }}
+          RELEASE: ${{ needs.release.result }}
+        run: |
+          echo "::error::${GITHUB_REF_NAME} was tagged but no complete draft release exists"
+          echo "::error::check-tag=${CHECK} signing-material=${MATERIAL} windows=${WINDOWS} macos-compile=${COMPILE} macos-sign-programs=${PROGRAMS} macos-package=${PACKAGE} macos-sign-installer=${INSTALLER} macos-distribute=${DISTRIBUTE} macos-sign-image=${IMAGE} release=${RELEASE}"
+          exit 1

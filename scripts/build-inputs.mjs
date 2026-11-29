@@ -12,6 +12,8 @@ export const TARGETS = Object.freeze({ "darwin-arm64": "tar.gz", "win-x64": "zip
 
 const HEX = (length) => new RegExp(`^[0-9a-f]{${length}}$`);
 const SEMVER = /^\d+\.\d+\.\d+$/;
+/** A Developer ID Application identity as codesign names it: the holder, then the team identifier. */
+const DEVELOPER_ID = /^Developer ID Application: .+ \([0-9A-Z]{10}\)$/;
 
 /**
  * Returns the problems found, an empty array when the inputs agree.
@@ -55,6 +57,10 @@ export function checkBuildInputs({ manifest, nodeVersionFile, packageJson, rustT
     }
     if (!HEX(64).test(archive.sha256 ?? "")) {
       problems.push(`node.archives.${target}.sha256 is not 64 lowercase hex digits`);
+    }
+    // Only the macOS node binary carries a Developer ID signature, which notarization requires.
+    if (target === "darwin-arm64" ? !DEVELOPER_ID.test(archive.signer ?? "") : archive.signer !== undefined) {
+      problems.push(`node.archives.${target}.signer ${target === "darwin-arm64" ? "is not a Developer ID Application identity" : "is recorded for an archive whose binary is not signed with a Developer ID"}`);
     }
   }
 
