@@ -17,7 +17,7 @@ import { deviceDriven } from "@urx/device-control/operations";
 import { afterEach, describe, expect, it } from "vitest";
 import { EXCLUDED_SETTINGS, SIDE_EFFECT_PARAMETERS, SIDE_EFFECT_SETTINGS, SILENCE_SETTINGS } from "../src/self-test.js";
 import { startPeer, type Peer, type PeerUnit } from "./device-center-peer.js";
-import { fullUnit, keyOf, keysOf, undecodable } from "./self-test-fixture.js";
+import { fullUnit, keyOf, keysOf, otherRaw, undecodable } from "./self-test-fixture.js";
 
 const dist = new URL("../dist/", import.meta.url);
 
@@ -539,6 +539,56 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     expect(itemOf(record, "channel.pan", { channel: 1 })?.verdict).toBe("round_tripped");
     expect(record.data.restore_lines).toEqual(["channel stereo-link set --channel=1 --value=off", "channel pan set --channel=1 --value=10"]);
     const replay = await urx(["run", commandFile(record.data.restore_lines as string[])], peer.listPort);
+    expect(replay.exit).toBe(0);
+    expectAsRead(state(), values);
+  });
+
+  it("puts the line of a setting a side-effect line changes after that line, whatever their K36 order", async () => {
+    const values = fullUnit("URX22");
+    const preset = keyOf("URX22", "channel.ssmcs.preset", { channel: 1 }) as string;
+    const threshold = keyOf("URX22", "channel.comp.threshold", { channel: 1 }) as string;
+    const moved = otherRaw("URX22", "channel.comp.threshold", { channel: 1 }, values[threshold] as number) as number;
+    // Every preset write moves the Threshold; the preset's last write back stores another preset.
+    let presetWrites = 0;
+    const { peer, state } = await unit("URX22", values, {
+      writeEffects: { [`/vd/parameters/${preset}`]: { [threshold]: moved } },
+      storeWrite: (path, value) => (path.endsWith(`/${preset}`) && ++presetWrites === 3 ? otherRaw("URX22", "channel.ssmcs.preset", { channel: 1 }, value) : undefined),
+    });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(6);
+    const record = result(run.stdout);
+    const lines = record.data.restore_lines as string[];
+    const at = (prefix: string) => lines.findIndex((line) => line.startsWith(prefix));
+    expect(at("channel ssmcs preset set --channel=1 ")).toBeGreaterThanOrEqual(0);
+    expect(at("channel comp threshold set --channel=1 ")).toBeGreaterThan(at("channel ssmcs preset set --channel=1 "));
+    expect(lines.filter((line) => line.startsWith("channel comp threshold set --channel=1 "))).toHaveLength(1);
+    const replay = await urx(["run", commandFile(lines)], peer.listPort);
+    expect(replay.exit).toBe(0);
+    expectAsRead(state(), values);
+  });
+
+  it("follows the line of a setting a side-effect line changes with the lines of what that setting's own round trip changed", async () => {
+    const values = fullUnit("URX22");
+    const link = keyOf("URX22", "channel.stereo-link", { channel: 1 }) as string;
+    const oneKnob = keyOf("URX22", "channel.comp.one-knob.on", { channel: 1 }) as string;
+    const threshold = keyOf("URX22", "channel.comp.threshold", { channel: 1 }) as string;
+    const moved = otherRaw("URX22", "channel.comp.threshold", { channel: 1 }, values[threshold] as number) as number;
+    // Every link write turns the 1-knob On, and every 1-knob write moves the Threshold; the link's last write back stores On.
+    let linkWrites = 0;
+    const { peer, state } = await unit("URX22", values, {
+      writeEffects: { [`/vd/parameters/${link}`]: { [oneKnob]: 1 }, [`/vd/parameters/${oneKnob}`]: { [threshold]: moved } },
+      storeWrite: (path) => (path.endsWith(`/${link}`) && ++linkWrites === 3 ? 1 : undefined),
+    });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(6);
+    const record = result(run.stdout);
+    expect(itemOf(record, "channel.stereo-link", { channel: 1 })?.verdict).toBe("restore_mismatch");
+    const lines = record.data.restore_lines as string[];
+    const at = (prefix: string) => lines.findIndex((line) => line.startsWith(prefix));
+    expect(at("channel stereo-link set --channel=1 ")).toBe(0);
+    expect(at("channel comp one-knob on set --channel=1 ")).toBeGreaterThan(0);
+    expect(at("channel comp threshold set --channel=1 ")).toBeGreaterThan(at("channel comp one-knob on set --channel=1 "));
+    const replay = await urx(["run", commandFile(lines)], peer.listPort);
     expect(replay.exit).toBe(0);
     expectAsRead(state(), values);
   });

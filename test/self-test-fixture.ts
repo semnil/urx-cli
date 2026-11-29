@@ -173,3 +173,12 @@ export function undecodable(model: Model, setting: string, target: object): numb
   if (raw === undefined) throw new Error(`every value tried decodes for ${setting}`);
   return raw;
 }
+
+/** Another stored value than `raw` the setting's read decodes at the target: a value the unit can be changed to natively. */
+export function otherRaw(model: Model, setting: string, target: object, raw: number | string): number | string {
+  const locate = (settingHandlers[setting as SettingId] as { locate: (model: string, target: unknown) => { text: boolean; decode: (raw: string) => unknown } }).locate;
+  const { text, decode } = locate(model, target);
+  const other = (text ? [...TEXTS, "0002", "002", "02", "2"] : CANDIDATES).find((each) => `${each}` !== `${raw}` && decode(`${each}`) !== undefined);
+  if (other === undefined) throw new Error(`no other value decodes for ${setting}`);
+  return other;
+}

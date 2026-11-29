@@ -95,6 +95,9 @@ export const SIDE_EFFECT_SETTINGS: ReadonlySet<SettingId> = new Set<SettingId>([
  */
 export const SIDE_EFFECT_PARAMETERS: ReadonlySet<string> = new Set(["one-knob-on", "one-knob-level", "sync", "midi-enable", "scale"]);
 
+/** How many times an item's restore line is moved after a side-effect line that changes it. */
+const RESTORE_FOLLOWS = 2;
+
 /** How many times the controls of one item are read again before its write while their notifications keep coming. */
 const MANUAL_ROUNDS = 4;
 
@@ -1037,18 +1040,27 @@ class SelfTestCommand {
   }
 
   /**
-   * The items the restore lines write back: each item left other than it
-   * was read and, after a side-effect item among them, each item its round
-   * trip was seen to change, which its line changes again (ST-20); K36
-   * order, the silence items last.
+   * The items the restore lines write back, in the order they run: each
+   * item left other than it was read, in K36 order, and after the line of
+   * a side-effect item, each item its own round trip was seen to change,
+   * which its line changes again, with the items those change in turn
+   * (ST-20). An item is written by its last line only, and the silence
+   * items last.
    */
   #restoring(): Item[] {
-    const left = new Set(this.#left());
-    for (const item of [...left]) {
-      if (item.cls !== "side_effect") continue;
-      for (const affected of item.affects ?? this.#notifiedSince(item)) if (this.#restorable(affected)) left.add(affected);
+    const lines = this.#left();
+    const appended = new Map<Item, number>();
+    for (let index = 0; index < lines.length; index += 1) {
+      const cause = lines[index] as Item;
+      if (cause.cls !== "side_effect") continue;
+      for (const affected of cause.affects ?? this.#notifiedSince(cause)) {
+        // Two side-effect items seen to change each other are followed once more, not without end.
+        if (!this.#restorable(affected) || lines.lastIndexOf(affected) > index || (appended.get(affected) ?? 0) >= RESTORE_FOLLOWS) continue;
+        appended.set(affected, (appended.get(affected) ?? 0) + 1);
+        lines.push(affected);
+      }
     }
-    return this.#lastly(this.#items.filter((item) => left.has(item)));
+    return this.#lastly(lines.filter((item, index) => lines.lastIndexOf(item) === index));
   }
 
   /** `items` with the silence items moved last. */
