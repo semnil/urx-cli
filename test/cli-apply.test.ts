@@ -292,6 +292,22 @@ describe("a failure partway (O11, E1)", () => {
   }, 120_000);
 });
 
+describe("failures beside the import's own (E3)", () => {
+  it("report the rate observation's failed release beside the import's own stop, though both have one code", async () => {
+    const params = currentOf("URX22");
+    const at = await unit("URX22", deviceValuesOf(params), {
+      readResponses: { "/vd/parameters/766:0:0": 404 },
+      registrationResponses: { "/vd/parameters/766:0:0?operation=unregist": 404 },
+    });
+    const run = await urx(["settings", "apply", file(fileBytes(chunkBytes("CURRENT", params))), "--json"], at.listPort);
+    const [result] = records(run.stdout);
+    expect(result?.error?.code).toBe("device_rejected");
+    // The release's own failure, once, beside the rate read's.
+    expect(run.stderr.split("\n").filter((line) => line.startsWith("urx: also: device_rejected:"))).toHaveLength(1);
+    expect(writesOf(at.requests)).toEqual([]);
+  }, 30_000);
+});
+
 describe("the result in bounded writes (F18-Z-A)", () => {
   it("write a result larger than 64 KiB in writes of at most 64 KiB that join to one JSON line", async () => {
     const params = currentOf("URX44V");

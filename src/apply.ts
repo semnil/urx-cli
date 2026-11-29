@@ -192,13 +192,11 @@ export class ApplyCommand {
     this.#applied = applied;
     // The cancellation a Ctrl+C asked for is that Ctrl+C, already the stop.
     const asked = (code: string) => code === "interrupted" && run.interruption.interrupted;
-    if (applied.error !== null && !asked(applied.error)) run.stop(failure(applied.error as CauseCode));
-    // A cause found after the first stop, once beside it (E3).
+    // The import's own stop, a cause found after it, then the rate observation's failed release, each once (E3):
+    // the release is told apart from the stop by where it failed, not by its code.
+    if (applied.stop !== null && !asked(applied.stop)) run.stop(failure(applied.stop as CauseCode));
     if (applied.later !== null && !asked(applied.later.code)) run.stop(laterFailure(applied.later));
-    // The rate observation's failed release, where it is not itself the error: an error no step carries is the release's.
-    const release = applied.cleanup;
-    const releaseIsError = release !== null && release === applied.error && applied.steps.every((step) => step.error === null);
-    if (release !== null && !releaseIsError) run.stop(failure(release as CauseCode));
+    if (applied.cleanup !== null) run.stop(failure(applied.cleanup as CauseCode));
   }
 
   /** Lets go of the plan and the outcomes once the result is written (F18-U-B): a command file's later lines do not keep them. */
