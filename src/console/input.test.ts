@@ -130,3 +130,44 @@ describe("the input's end (I4)", () => {
     expect(failed.events.ended[0]).toBe("input_error");
   });
 });
+
+describe("input split by the terminal (U8, U9)", () => {
+  it.each([1, 2, 3, 4, 5])("discard a paste whose start began to arrive while busy, split after %i bytes", async (split) => {
+    const { source, input, edited, settle } = keyboard();
+    input.setBusy(true);
+    source.write(PASTE_START.slice(0, split));
+    await settle();
+    input.setBusy(false);
+    source.write(`${PASTE_START.slice(split)}device current${PASTE_END}`);
+    await settle();
+    expect(edited()).toBe("");
+  });
+
+  it("drop a held start the prompt never completes, once it began while busy", async () => {
+    vi.useFakeTimers();
+    const { source, input, edited } = keyboard();
+    input.setBusy(true);
+    source.write("\x1b[");
+    await vi.advanceTimersByTimeAsync(0);
+    input.setBusy(false);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(edited()).toBe("");
+  });
+
+  it("pass one line to the editor, the rest when the line is taken, and a split CR LF as one Enter", async () => {
+    const { source, input, edited, settle } = keyboard();
+    source.write("one\rtwo");
+    await settle();
+    expect(edited()).toBe("one\r");
+    input.setBusy(false);
+    await settle();
+    expect(edited()).toBe("one\rtwo");
+    source.write("\r");
+    await settle();
+    input.setBusy(false);
+    // The LF that completes the CR LF reaches the editor as nothing; what follows it is typed.
+    source.write("\nx");
+    await settle();
+    expect(edited()).toBe("one\rtwo\rx");
+  });
+});

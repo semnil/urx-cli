@@ -53,12 +53,12 @@ async function session(listPort: number, args: string[] = [], options: { readonl
   const input = Object.assign(new PassThrough(), { setRawMode: (mode: boolean) => raw.push({ mode, requests: peer?.requests.length ?? 0 }) });
   const editor = Object.assign(new PassThrough(), { columns: 200, isTTY: true });
   editor.on("data", (chunk: Buffer) => out.editor.push(chunk.toString("utf8")));
-  // Once failing, every write to the terminal's standard error fails as a lost terminal's does.
-  let editorFails = false;
+  // Once failing, every write to the terminal's standard error the predicate picks fails as a lost terminal's does.
+  let editorFails: (chunk: string) => boolean = () => false;
   const write = editor.write.bind(editor) as (...args: unknown[]) => boolean;
   editor.write = ((chunk: unknown, encoding?: unknown, callback?: unknown) => {
     const done = (typeof encoding === "function" ? encoding : callback) as ((error?: Error | null) => void) | undefined;
-    if (!editorFails) return write(chunk, encoding, callback);
+    if (!editorFails(String(chunk))) return write(chunk, encoding, callback);
     done?.(Object.assign(new Error("EIO"), { code: "EIO" }));
     return false;
   }) as typeof editor.write;
@@ -101,9 +101,11 @@ async function session(listPort: number, args: string[] = [], options: { readonl
       held[name] = null;
       for (const complete of waiting) complete();
     },
-    failEditor: () => {
-      editorFails = true;
+    failEditor: (picks: (chunk: string) => boolean = () => true) => {
+      editorFails = picks;
     },
+    /** The terminal's standard error reporting an error of its own. */
+    editorError: () => editor.emit("error", Object.assign(new Error("EIO"), { code: "EIO" })),
     raw: () => raw,
     stdout: () => text("stdout"),
     stderr: () => text("stderr"),
@@ -363,6 +365,74 @@ describe("input, endings and output around the prompt (U5, U8, U9, I1, I4, N1)",
     expect(await console_.exit).toBe(1);
     expect(console_.stderr()).toContain("urx: output_error:");
     expect(at.requests.filter((request) => request.includes("139:0:0"))).toEqual([]);
+    await expect.poll(() => at.openSockets()).toBe(0);
+  });
+
+  it.each(["device current\r", "exit\r"])("run nothing of a line whose own echo failed, and keep the failure (%j)", async (line) => {
+    const at = await unit();
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    console_.failEditor();
+    console_.type(line);
+    expect(await console_.exit).toBe(1);
+    expect(console_.stdout()).toBe("");
+    await expect.poll(() => at.openSockets()).toBe(0);
+  });
+
+  it("stop a switch under way when the terminal fails, and close the connection it was opening", async () => {
+    peer = await startPeer([
+      { ...UNIT, parameters: { "895:0:0": 0 } },
+      { id: "<id-b>", model: "URX44", firmware: "1.5.0.1", holdDevice: true, parameters: { "895:0:0": 0 } },
+    ]);
+    const at = peer;
+    const console_ = await session(at.listPort, ["--device", "<id-a>"]);
+    await console_.prompts(1);
+    console_.type("device use --id <id-b>\r");
+    await expect.poll(() => at.requests.includes("<id-b> get /vd/device")).toBe(true);
+    console_.editorError();
+    expect(await console_.exit).toBe(1);
+    expect(console_.stderr()).not.toContain("Connected to URX44 <id-b>");
+    await expect.poll(() => at.openSockets()).toBe(0);
+  });
+
+  it.each([1, 2, 3, 4, 5])("discard a paste whose start began to arrive while a command ran, split after %i bytes", async (split) => {
+    const at = await unit({ holdReads: ["/vd/parameters/139:0:0"] });
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    console_.type("channel fader get --channel 1\r");
+    await expect.poll(() => at.requests.includes(get("139:0:0"))).toBe(true);
+    console_.type(PASTE_START.slice(0, split));
+    await settle();
+    at.answerHeld();
+    await console_.prompts(2);
+    console_.type(`${PASTE_START.slice(split)}channel on get --channel 1${PASTE_END}\r`);
+    await console_.prompts(3);
+    console_.type("exit\r");
+    expect(await console_.exit).toBe(0);
+    expect(at.requests.filter((request) => request.includes("140:"))).toEqual([]);
+  });
+
+  it.each(["exit\r", "\x03"])("take the next line after an Enter whose LF came apart from its CR (%j)", async (next) => {
+    const at = await unit();
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    console_.type("device current\r");
+    await console_.prompts(2);
+    console_.type("\n");
+    await settle();
+    console_.type(next);
+    expect(await console_.exit).toBe(0);
+    expect(console_.stdout()).toBe("<id-a>  URX44\n");
+  });
+
+  it("fail a normal end whose last write to the terminal fails", async () => {
+    const at = await unit();
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    // The write that turns bracketed paste off, at the end.
+    console_.failEditor((chunk) => chunk === "\x1b[?2004l");
+    console_.type("exit\r");
+    expect(await console_.exit).toBe(1);
     await expect.poll(() => at.openSockets()).toBe(0);
   });
 });

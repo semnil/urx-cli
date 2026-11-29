@@ -1,10 +1,13 @@
 // Standard error as the console's line editor and session write it at the
 // prompt (U5): the prompt, the line being edited and its cursor, and a refused
 // paste's line. Each write must be accepted within the output deadline, as a
-// result's are; the first that fails or is not accepted in time is reported
-// once, and nothing is written after it.
+// result's are; one accepted after it is late too. The first that fails or is
+// late is reported once, and nothing is written after it. The session's last
+// write is waited for before the terminal is let go.
 
 import { OUTPUT_DEADLINE_MS, type OutputFailure } from "../output.js";
+
+const now = () => performance.now();
 
 /** The terminal's standard error: what Node's line editor reads of it and writes to it. */
 export interface EditorTarget {
@@ -70,6 +73,7 @@ export class EditorOutput {
       done?.(null);
       return false;
     }
+    const started = now();
     const timer = setTimeout(() => {
       this.#timers.delete(timer);
       this.#fail("output_timeout");
@@ -80,7 +84,9 @@ export class EditorOutput {
       return this.#target.write(chunk, (error) => {
         clearTimeout(timer);
         this.#timers.delete(timer);
-        if (error) this.#fail("output_error");
+        // An acceptance past the deadline is late, whatever it says.
+        if (now() - started > this.#deadlineMs) this.#fail("output_timeout");
+        else if (error) this.#fail("output_error");
         done?.(error);
       });
     } catch {
@@ -89,6 +95,31 @@ export class EditorOutput {
       this.#fail("output_error");
       return false;
     }
+  }
+
+  /**
+   * Writes the session's last `chunk` and waits until it is accepted, fails
+   * or is late, then stops watching: the failure, this write's or an earlier
+   * one, or null.
+   */
+  finish(chunk: string): Promise<OutputFailure | null> {
+    return new Promise((resolve) => {
+      const settle = () => {
+        const failure = this.#failure;
+        this.dispose();
+        resolve(failure);
+      };
+      if (this.#failure !== null || this.#disposed) {
+        settle();
+        return;
+      }
+      // Held: the input is let go by now, and this wait keeps the process until the write is settled.
+      const timer = setTimeout(settle, this.#deadlineMs + 1);
+      this.write(chunk, () => {
+        clearTimeout(timer);
+        settle();
+      });
+    });
   }
 
   /** Stops watching the target: nothing more is written or reported. */

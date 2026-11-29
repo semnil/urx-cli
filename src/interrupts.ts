@@ -34,8 +34,8 @@ export function processInterrupts(target: NodeJS.Process = process): Interrupts 
 
 export const ABANDONED: unique symbol = Symbol("abandoned");
 
-/** Why a command is asked to stop from outside it: Ctrl+C, or the console's input ending (I1, I4). */
-export type StopCause = "interrupted" | "input_closed" | "input_error";
+/** Why a command is asked to stop from outside it: Ctrl+C, the console's input ending (I1, I4), or its terminal output failing (U5). */
+export type StopCause = "interrupted" | "input_closed" | "input_error" | "output_error" | "output_timeout";
 
 /**
  * Ctrl+C for one command, from the moment it is chosen until its result has

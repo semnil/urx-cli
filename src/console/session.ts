@@ -206,6 +206,8 @@ class Session {
   /** The running command's interruption: Ctrl+C, and the input's end, reach it (I1, I4). */
   #current: CommandInterruption | null = null;
   #ended: StopCause | null = null;
+  /** Settles once the running command has returned; null at the prompt. */
+  #running: Promise<void> | null = null;
   /** Set once the session is to end: no line is taken and no prompt shown after it. */
   #closing = false;
   #ending = false;
@@ -299,7 +301,7 @@ class Session {
     this.#input.setBusy(true);
     this.#output.write("\r\x1b[K");
     const failed = await writeWithDeadline(this.#io.stderr, failureLine(failure(cause)));
-    await this.#end(failed === null ? baseExitCode(cause) : EXIT.failure);
+    await this.#end(failed === null ? baseExitCode(cause) : EXIT.failure, cause === "output_error" || cause === "output_timeout" ? cause : undefined);
   }
 
   /** What ended the session since a command started, a connection's own end or the input's: it ends now, and true is returned. */
@@ -337,7 +339,8 @@ class Session {
   }
 
   async #submit(line: string): Promise<void> {
-    if (this.#ending) return;
+    // A line the editor read as the session began to end, such as in the same write as a failed echo, runs nothing.
+    if (this.#ending || this.#closing) return;
     this.#input.setBusy(true);
     this.#remember(line);
     const ending = await this.#line(line);
@@ -402,6 +405,8 @@ class Session {
     const io = this.#io;
     const interruption = new CommandInterruption(this.#keys);
     this.#current = interruption;
+    let returned!: () => void;
+    this.#running = new Promise((resolve) => (returned = resolve));
     if (this.#ended !== null) interruption.stop(this.#ended);
     const diagnostics = new Diagnostics({ stderr: io.stderr, verbose: this.#verbose, build: io.build, runtime: io.runtime, now: io.now, interruption }, path);
     const run = new CommandRun(diagnostics, interruption);
@@ -414,6 +419,8 @@ class Session {
     } finally {
       interruption.dispose();
       this.#current = null;
+      this.#running = null;
+      returned();
     }
     // I3: a second Ctrl+C stops every wait, and the session with it.
     if (interruption.abandoned) return EXIT.interrupted;
@@ -499,16 +506,27 @@ class Session {
     }));
   }
 
-  /** Ends the session with `code`: the editor and the terminal let go, then the connection closed (N2, E3). */
-  async #end(code: number): Promise<void> {
+  /**
+   * Ends the session with `code`: the editor and the terminal let go, a
+   * command still running stopped with `stopping` and waited for, then the
+   * connection closed, the one such a command opened included (N2, E3). A
+   * last write to the terminal that fails or is late fails a session that
+   * would have ended normally.
+   */
+  async #end(code: number, stopping?: StopCause): Promise<void> {
     if (this.#ending) return;
     this.#ending = true;
     const io = this.#io;
     this.#editor.close();
     this.#input.close();
-    this.#output.write(PASTE_MODE_OFF);
-    this.#output.dispose();
     let exit = code;
+    const last = await this.#output.finish(PASTE_MODE_OFF);
+    if (last !== null && exit === EXIT.success) exit = baseExitCode(last);
+    const running = this.#running;
+    if (running !== null) {
+      this.#current?.stop(stopping ?? "interrupted");
+      await running;
+    }
     const connected = this.#connected;
     this.#hold(null);
     if (connected !== null) {

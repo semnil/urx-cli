@@ -58,6 +58,36 @@ describe("the terminal output at the prompt (U5)", () => {
     expect(failures).toEqual(["output_timeout"]);
   });
 
+  it("report a write accepted after the deadline as late, whatever its answer", () => {
+    for (const answer of [null, new Error("EIO")]) {
+      const failures: string[] = [];
+      const target = {
+        write: (_chunk: string | Uint8Array, callback?: (error?: Error | null) => void) => {
+          // The acceptance comes after the deadline, on the same thread, before any timer runs.
+          const until = performance.now() + 40;
+          while (performance.now() < until);
+          callback?.(answer);
+          return true;
+        },
+        on: () => undefined,
+        removeListener: () => undefined,
+      };
+      new EditorOutput(target, (failure) => failures.push(failure), 20).write("urx> ");
+      expect(failures, String(answer)).toEqual(["output_timeout"]);
+    }
+  });
+
+  it("wait for the last write, and give its failure or an earlier one", async () => {
+    const accept = terminal(() => "accept");
+    expect(await new EditorOutput(accept.target, () => undefined).finish("\x1b[?2004l")).toBeNull();
+    expect(accept.written).toEqual(["\x1b[?2004l"]);
+    expect(await new EditorOutput(terminal(() => "fail").target, () => undefined).finish("x")).toBe("output_error");
+    expect(await new EditorOutput(terminal(() => "never").target, () => undefined, 20).finish("x")).toBe("output_timeout");
+    const earlier = new EditorOutput(terminal(() => "fail").target, () => undefined);
+    earlier.write("urx> ");
+    expect(await earlier.finish("x")).toBe("output_error");
+  });
+
   it("report the terminal's error event, and nothing once disposed", async () => {
     const first = terminal(() => "accept");
     const failures: string[] = [];
