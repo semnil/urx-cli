@@ -154,8 +154,9 @@ export class ApplyCommand {
     const device = this.device as VerifiedDevice;
     if (plan === null || run.first() !== null) return;
     const context = new OperationContext(transport, device.model);
-    // A Ctrl+C reaches every operation on the connection, the lock guard's registration included (U5).
-    run.interruption.onInterrupt(() => {
+    // A Ctrl+C reaches every operation on the connection, the lock guard's registration included (U5), while this
+    // application runs; a command file's later Ctrl+C is its later line's.
+    const unsubscribe = run.interruption.onInterrupt(() => {
       context.cancel("interrupted");
       transport.cancelAll("interrupted");
     });
@@ -175,6 +176,7 @@ export class ApplyCommand {
     } catch (error) {
       run.stopWith(error);
     } finally {
+      unsubscribe();
       context.finish();
     }
   }
