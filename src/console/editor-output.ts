@@ -113,8 +113,12 @@ export class EditorOutput {
         settle();
         return;
       }
-      // Held: the input is let go by now, and this wait keeps the process until the write is settled.
-      const timer = setTimeout(settle, this.#deadlineMs + 1);
+      // Held: the input is let go by now, and this wait keeps the process until the write is settled. A write not
+      // accepted when it ends is late, whichever of this wait and the write's own deadline runs first.
+      const timer = setTimeout(() => {
+        this.#fail("output_timeout");
+        settle();
+      }, this.#deadlineMs + 1);
       this.write(chunk, () => {
         clearTimeout(timer);
         settle();
