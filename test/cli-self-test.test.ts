@@ -13,9 +13,9 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_RETURN_RULES, INSERT_FX_PARAMETER_RULES, INSERT_FX_RULES, settingDefinitions, type FxParameterRule, type Model, type SettingId } from "@urx/device-control/catalog";
-import { deviceDriven } from "@urx/device-control/operations";
+import { deviceDriven, targetsOf } from "@urx/device-control/operations";
 import { afterEach, describe, expect, it } from "vitest";
-import { EXCLUDED_SETTINGS, SIDE_EFFECT_PARAMETERS, SIDE_EFFECT_SETTINGS, SILENCE_SETTINGS } from "../src/self-test.js";
+import { EXCLUDED_SETTINGS, SIDE_EFFECT_PARAMETERS, SIDE_EFFECT_SETTINGS, SILENCE_SETTINGS } from "../src/self-test-classes.js";
 import { startPeer, type Peer, type PeerUnit } from "./device-center-peer.js";
 import { fullUnit, keyOf, keysOf, otherRaw, undecodable } from "./self-test-fixture.js";
 
@@ -247,6 +247,27 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     expect(itemsOf(record).filter((item) => item.verdict === "unsettled")).toHaveLength(1);
   });
 
+  it("refuses a value read between its write's steps before any write", async () => {
+    // 0.01 dB: the input gain's write plans 0 dB for it.
+    const gain = keyOf("URX22", "input.gain", { input: 1 }) as string;
+    const { peer } = await unit("URX22", { ...fullUnit("URX22"), [gain]: 1 });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(1);
+    const record = result(run.stdout);
+    expect(record.data.refused).toBe(true);
+    expect(itemOf(record, "input.gain", { input: 1 })?.verdict).toBe("unrestorable");
+    expect(writesOf(peer.requests)).toEqual([]);
+  });
+
+  it("floors only settings on a grid, at every target on every model", async () => {
+    const { targetRuleOf } = await import("../src/values.js");
+    for (const model of ["URX22", "URX44", "URX44V"] as const) {
+      for (const setting of SILENCE_SETTINGS) {
+        for (const target of targetsOf(settingDefinitions[setting].rule, model) as Record<string, string | number>[]) expect(targetRuleOf(setting, target)?.kind, `${model} ${setting} ${JSON.stringify(target)}`).toBe("grid");
+      }
+    }
+  });
+
   it("refuses an unrestorable value read before any write", async () => {
     // Raw 0 is no stereo channel and side (F13-L-A): the panel selection reads unmapped, which no write gives.
     const { peer } = await unit("URX22", { ...fullUnit("URX22"), "762:0:0": 0 });
@@ -261,6 +282,10 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     const human = await urx(["self-test"], peer.listPort);
     expect(human.stdout).toContain("check: 1 values read cannot be written back as read; nothing was written");
     expect(human.stdout).toContain("panel stereo-selection: unrestorable, read unmapped");
+    const dry = await urx(["self-test", "--dry-run"], peer.listPort);
+    expect(dry.exit).toBe(1);
+    expect(dry.stdout).toContain("; nothing is written (dry run)");
+    expect(dry.stdout).toContain("check: 1 values read cannot be written back as read; nothing would be written");
   });
 
   it("tests a recorder source only while the recorder is stopped", async () => {
@@ -1016,6 +1041,34 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     expect(itemOf(record, "channel.insert-fx.parameter", { channel: 1, effect: "pitch-fix", parameter: "key" })?.verdict).toBe("round_tripped");
   });
 
+  it("takes a write its prerequisite refuses as not applicable, and writes back what changed it", async () => {
+    const values = fullUnit("URX22");
+    const type = keyOf("URX22", "channel.insert-fx.type", { channel: 1 }) as string;
+    const bass = keyOf("URX22", "channel.insert-fx.parameter", { channel: 1, effect: "clean", parameter: "bass" }) ?? "697:0:9";
+    const none = (INSERT_FX_RULES["channel.insert-fx.type"].value as unknown as { none: { raw: string } }).none.raw;
+    expect(String(values[type])).not.toBe(none);
+    let changed = false;
+    const { peer, writes, state } = await unit("URX22", values, {
+      // The Bass's test write turns channel 1's Insert-FX to none: the next Clean parameter's write is refused by its prerequisite.
+      onWrite: (key, _value, parameters) => {
+        if (changed || key !== bass) return;
+        changed = true;
+        (parameters as Map<string, number | string>).set(type, Number(none));
+        peer?.notify("<id-a>", `/vd/parameters/${type}`, Number(none));
+      },
+    });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    // The parameters written before it cannot be read back either: unread, a finding.
+    expect(run.exit).toBe(1);
+    const record = result(run.stdout);
+    expect(changed).toBe(true);
+    expect(itemOf(record, "channel.insert-fx.parameter", { channel: 1, effect: "clean", parameter: "middle" })?.verdict).toBe("not_applicable");
+    expect(itemOf(record, "channel.insert-fx.parameter", { channel: 1, effect: "clean", parameter: "bass" })?.verdict).toBe("unread");
+    expect(record.data.restore_lines).toEqual([]);
+    expect(writes.filter((write) => write.key === type).length).toBeGreaterThanOrEqual(3);
+    expectAsRead(state(), values);
+  });
+
   it("writes an Insert-FX selector holding an effect to none, and one holding none to another holder's effect", async () => {
     const rule = INSERT_FX_RULES["channel.insert-fx.type"].value as unknown as { none: { raw: string }; choices: { token: string; raw: string; models?: string[] }[] };
     const effect = rule.choices.find((choice) => choice.models === undefined || choice.models.includes("URX44")) as { token: string; raw: string };
@@ -1179,6 +1232,89 @@ describe("a stopped self-test (ST-5, ST-6)", { timeout: FULL_RUN_MS }, () => {
     expect(itemOf(record, "channel.on", { channel: 2 })?.verdict).toBe("uncertain");
     expect(record.data.restore_lines).toContain("channel on set --channel=1 --value=off");
     expect(record.data.restore_lines).toContain("channel on set --channel=2 --value=off");
+  });
+});
+
+describe("a self-test stopped at any point (ST-5, ST-6)", { timeout: 120_000 }, () => {
+  const pan = keyOf("URX22", "channel.pan", { channel: 1 }) as string;
+  const oneKnob = keyOf("URX22", "channel.comp.one-knob.on", { channel: 1 }) as string;
+  for (const [label, model, at, count] of [
+    ["the guard's registration", "URX22", "regist 895:0:0", 1],
+    ["a capture read", "URX22", "get 139:0:0", 1],
+    ["an effect parameter's capture read", "URX22", "get 681:0:7", 1],
+    ["a subscription's registration", "URX22", "regist 140:0:0", 1],
+    ["a level's floor write", "URX22", "post 725:0:0", 1],
+    ["a control's read before a setting it may drive", "URX22", `get ${oneKnob}`, 4],
+    ["the recorder state's read before a source write", "URX44V", "get 836:0:0", 2],
+    ["a write back", "URX22", `post ${pan}`, 2],
+    ["a final read", "URX22", `get ${pan}`, 4],
+  ] as const satisfies readonly (readonly [string, Model, string, number])[]) {
+    it(`exits 130 at Ctrl+C while ${label} is unanswered, and its restore lines put the unit back`, async () => {
+      const values = { ...fullUnit(model), "725:0:0": 50 };
+      const signal = interrupts();
+      const counts = new Map<string, number>();
+      let held = false;
+      const { peer: stopped, state } = await unit(model, values, {
+        holdIf: (method, key) => {
+          const request = `${method} ${key}`;
+          counts.set(request, (counts.get(request) ?? 0) + 1);
+          if (held || request !== at || counts.get(request) !== count) return false;
+          held = true;
+          queueMicrotask(() => signal.send());
+          return true;
+        },
+      });
+      const run = await urx(["self-test", "--json"], stopped.listPort, { interrupts: signal });
+      expect(held, label).toBe(true);
+      expect(run.exit, label).toBe(130);
+      const lines = result(run.stdout).data.restore_lines as string[];
+      if (lines.length > 0) expect((await urx(["run", commandFile(lines)], stopped.listPort)).exit, label).toBe(0);
+      expectAsRead(state(), values);
+    });
+  }
+
+  it("exits 130 at Ctrl+C while the run waits for a write's notification", async () => {
+    const values = { ...fullUnit("URX22"), [pan]: 10 };
+    const signal = interrupts();
+    const { peer: stopped, state } = await unit("URX22", values, {
+      unnotified: [`/vd/parameters/${pan}`],
+      onWrite: (key) => {
+        if (key === pan) signal.send();
+      },
+    });
+    const run = await urx(["self-test", "--json"], stopped.listPort, { interrupts: signal, timing: { deadlineMs: 5000, windowMs: 5 } });
+    expect(run.exit).toBe(130);
+    const lines = result(run.stdout).data.restore_lines as string[];
+    expect(lines).toContain("channel pan set --channel=1 --value=10");
+    expect((await urx(["run", commandFile(lines)], stopped.listPort)).exit).toBe(0);
+    expectAsRead(state(), values);
+  });
+
+  it("exits 130 at Ctrl+C at a read or a write anywhere in the run, and its restore lines put the unit back", async () => {
+    const values = { ...fullUnit("URX22"), "725:0:0": 50 };
+    // The reads and writes of a whole run, to stop at points spread over it, the last read among them.
+    let events = 0;
+    const whole = await unit("URX22", values, { onRead: () => void (events += 1), onWrite: () => void (events += 1) });
+    expect((await urx(["self-test", "--json"], whole.peer.listPort)).exit).toBe(0);
+    await whole.peer.close();
+    expect(events).toBeGreaterThan(1000);
+    const points = Array.from({ length: 16 }, (_, index) => 1 + Math.floor((index * (events - 1)) / 15));
+    for (const point of points) {
+      const signal = interrupts();
+      let seen = 0;
+      const at = () => {
+        seen += 1;
+        if (seen === point) signal.send();
+      };
+      const { peer: stopped, state } = await unit("URX22", values, { onRead: at, onWrite: at });
+      const run = await urx(["self-test", "--json"], stopped.listPort, { interrupts: signal });
+      expect(run.exit, `stopped at ${point} of ${events}`).toBe(130);
+      const record = result(run.stdout);
+      const lines = record.data.restore_lines as string[];
+      if (lines.length > 0) expect((await urx(["run", commandFile(lines)], stopped.listPort)).exit, `replay after ${point}`).toBe(0);
+      expectAsRead(state(), values);
+      await stopped.close();
+    }
   });
 });
 

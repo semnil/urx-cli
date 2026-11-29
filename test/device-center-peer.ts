@@ -53,6 +53,12 @@ export interface PeerUnit {
   readonly readSequences?: Readonly<Record<string, readonly (number | string | { readonly code: number })[]>>;
   /** Parameter write paths, such as `/vd/parameters/771:0:6`, whose replies are held until `Peer.answerHeld`. */
   readonly holdWrites?: readonly string[];
+  /**
+   * Called with each registration (`regist`, `unregist`), parameter GET
+   * (`get`) or write (`post`) and its parameter (`paramId:x:y`) before it is
+   * answered: true holds that one reply until `Peer.answerHeld`.
+   */
+  readonly holdIf?: (method: "regist" | "unregist" | "get" | "post", key: string) => boolean;
   /** Holds the device record's answer (`/vd/device`) until `answerHeld`: an opening that waits on its identity check. */
   readonly holdDevice?: boolean;
   /**
@@ -220,7 +226,7 @@ function unitServer(unit: PeerUnit, requests: string[], held: (() => void)[], ow
       const operation = new URLSearchParams(query).get("operation");
       if (vdp.method === "post" && operation !== null && REGISTRATIONS.includes(operation)) {
         const answer = () => socket.write(line({ vdp: { method: "post", uri: vdp.uri, data: { response_code: unit.registrationResponses?.[vdp.uri as string] ?? 200 } } }));
-        if (unit.holdRegistrations === true) held.push(answer);
+        if (unit.holdRegistrations === true || unit.holdIf?.(operation as "regist" | "unregist", path.slice(PARAMETERS.length)) === true) held.push(answer);
         else answer();
         return;
       }
@@ -235,7 +241,7 @@ function unitServer(unit: PeerUnit, requests: string[], held: (() => void)[], ow
         if (code === undefined && step === undefined && !parameters.has(key) && unit.defaultValue === undefined) return;
         const data = code !== undefined ? { response_code: code } : { current_value: step ?? parameters.get(key) ?? unit.defaultValue };
         const answer = () => socket.write(line({ vdp: { method: "get", uri: vdp.uri, data } }));
-        if (unit.holdReads?.includes(path) === true) held.push(answer);
+        if (unit.holdReads?.includes(path) === true || unit.holdIf?.("get", key) === true) held.push(answer);
         else answer();
       } else if (vdp.method === "post") {
         const code = unit.writeResponses?.[path] ?? unit.writeResponse ?? 200;
@@ -258,7 +264,7 @@ function unitServer(unit: PeerUnit, requests: string[], held: (() => void)[], ow
             for (const connection of own) connection.write(frame);
           }
         };
-        if (unit.holdWrites?.includes(path) === true) held.push(answer);
+        if (unit.holdWrites?.includes(path) === true || unit.holdIf?.("post", key) === true) held.push(answer);
         else answer();
       }
       return;

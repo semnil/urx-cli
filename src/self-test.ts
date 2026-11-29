@@ -51,50 +51,8 @@ import { AddonTransport } from "./native/transport.js";
 import { baseExitCode, EXIT, type ResultError } from "./result.js";
 import { settingLabel, type SettingIo } from "./setting.js";
 import { decimalText, isSupported, quoted, sameValue, targetRuleOf, valueJson, valueText } from "./values.js";
+import { EXCLUDED_SETTINGS, SIDE_EFFECT_PARAMETERS, SIDE_EFFECT_SETTINGS, SILENCE_SETTINGS } from "./self-test-classes.js";
 
-/** Settings the run never writes: +48V, every oscillator setting (its sound and where it goes), the clock, and the power (F22-T-A). */
-export const EXCLUDED_SETTINGS: ReadonlySet<SettingId> = new Set<SettingId>([
-  "input.phantom",
-  ...(Object.keys(settingDefinitions) as SettingId[]).filter((setting) => setting.startsWith("oscillator.")),
-  "device.sample-rate",
-  "device.follow-usb",
-  "device.auto-power-off",
-  "device.auto-power-off-time",
-]);
-
-/** Settings written to their lowest value before every other write, and written back after every other write back. */
-export const SILENCE_SETTINGS: ReadonlySet<SettingId> = new Set<SettingId>(["output.level", "bus.fader", "input.gain", "source.gain"]);
-
-/** Settings whose own contract states that a write changes other settings (ST-2): each is round-tripped on its own first. */
-export const SIDE_EFFECT_SETTINGS: ReadonlySet<SettingId> = new Set<SettingId>([
-  "channel.stereo-link",
-  "channel.pan-mode",
-  "channel.processing-mode",
-  "channel.ssmcs.preset",
-  "channel.comp.one-knob.on",
-  "channel.comp.auto-makeup",
-  "channel.comp.one-knob.level",
-  "channel.eq.one-knob.on",
-  "channel.eq.one-knob.type",
-  "channel.eq.one-knob.level",
-  "bus.peq.one-knob.on",
-  "bus.peq.one-knob.type",
-  "bus.peq.one-knob.level",
-  "channel.insert-fx.type",
-  "bus.insert-fx.type",
-  "bus.fx.type",
-  "bus.type",
-  "bus.eq.type",
-  "bus.pan-link",
-  "bus.geq.link",
-]);
-
-/**
- * The effect parameters whose write sets others or decides which the unit
- * drives: the Multi-band compressor's 1-knob, a Delay's Sync, Pitch Fix's
- * MIDI Enable and Scale.
- */
-export const SIDE_EFFECT_PARAMETERS: ReadonlySet<string> = new Set(["one-knob-on", "one-knob-level", "sync", "midi-enable", "scale"]);
 
 /** How many times the controls of one item are read again before its write while their notifications keep coming. */
 const MANUAL_ROUNDS = 4;
@@ -229,12 +187,7 @@ function ownFailureOf(context: OperationContext, error: unknown): OperationFailu
 
 /** The addresses a write of the item sends to, as urx-device names them; none where it refuses the target. */
 function addressesOf(model: Model, item: Item): readonly ParameterAddress[] {
-  try {
-    return writeAddressesOf(model, item.setting, item.target);
-  } catch (error) {
-    if (operationFailureOf(error) === undefined) throw error;
-    return [];
-  }
+  return writeAddressesOf(model, item.setting, item.target);
 }
 
 /** A number in the form a write takes: decimal text, so a plan rounds its exact value. */
@@ -305,8 +258,8 @@ function candidates(model: Model, item: Item, context?: number): unknown[] {
     const at = KNOB.triples.findIndex(([name, first, second]) => name === triple.function && first === triple.parameter1 && second === triple.parameter2);
     return rotation(KNOB.triples, KNOB.triples[at]).map(([name, first, second]) => ({ function: name, parameter1: first, parameter2: second }));
   }
-  const rule = item.rule;
-  if (rule === undefined) return [];
+  // Every item but the knob assignment has a value rule.
+  const rule = item.rule as NonNullable<Item["rule"]>;
   const number = numberOf(own);
   switch (rule.kind) {
     case "switch":
@@ -318,7 +271,7 @@ function candidates(model: Model, item: Item, context?: number): unknown[] {
     case "selector":
       return rotation([...(rule.none === undefined ? [] : [rule.none.value]), ...rule.choices.filter((choice) => choice.models === undefined || choice.models.includes(model)).map((choice) => choice.token)], own);
     case "port-choice": {
-      const present = (rule.byModel[model] ?? []).map((each) => each.token);
+      const present = (rule.byModel[model] as NonNullable<(typeof rule.byModel)[string]>).map((each) => each.token);
       return rotation((rule.writes ?? [rule.none.value, ...present]).filter((token) => token === rule.none.value || present.includes(token)), own);
     }
     case "stereo-selection":
@@ -341,7 +294,7 @@ function candidates(model: Model, item: Item, context?: number): unknown[] {
       );
     case "context-stops": {
       // The stops at the Room Size the run read, or at every Room Size where it read none; the write plans them at the one it reads.
-      const tables = rule.contexts[item.target.effect as string] ?? [];
+      const tables = rule.contexts[item.target.effect as string] as NonNullable<(typeof rule.contexts)[string]>;
       const table = context === undefined ? undefined : tables[context];
       return neighbours(
         [...new Set(table ?? tables.flat())].sort((a, b) => a - b).map((stop) => stop / rule.scale),
@@ -355,17 +308,16 @@ function candidates(model: Model, item: Item, context?: number): unknown[] {
 function contextOf(item: Item, items: readonly Item[]): number | undefined {
   const rule = item.rule;
   if (rule?.kind !== "context-stops" || item.setting !== "bus.fx.parameter") return undefined;
-  const parameter = Object.entries(FX.effects[item.target.effect as string]?.parameters ?? {}).find(([, field]) => field?.slot === rule.contextSlot)?.[0];
+  const parameter = Object.entries((FX.effects[item.target.effect as string] as NonNullable<(typeof FX.effects)[string]>).parameters).find(([, field]) => field?.slot === rule.contextSlot)?.[0];
   const sibling = items.find((other) => other.setting === item.setting && other.target.bus === item.target.bus && other.target.effect === item.target.effect && other.target.parameter === parameter);
   return numberOf(sibling?.restoreValue);
 }
 
 /** The value a silence item is written to: its rule's -inf where it has one, its lowest value otherwise. */
 function silenceValue(item: Item): unknown {
-  const rule = item.rule;
-  if (rule?.kind === "grid") return rule.sentinel?.value ?? asValue(rule.min);
-  if (rule?.kind === "stops") return rule.sentinel?.value ?? asValue((rule.stops[0] as number) / rule.scale);
-  return undefined;
+  // Every level and gain the run floors is on a grid (the tests check it).
+  const rule = item.rule as Extract<NonNullable<Item["rule"]>, { readonly kind: "grid" }>;
+  return rule.sentinel?.value ?? asValue(rule.min);
 }
 
 /** The text a `--value` takes for a value: on or off, a token or a name as it is, a number's decimal text. */
@@ -384,8 +336,9 @@ function setLine(binding: SettingBinding, target: Target, value: unknown): strin
     const match = /^channel-([0-9]+)-(left|right)$/.exec(String(value));
     if (match !== null) Object.assign(given, { channel: match[1], side: match[2] });
   } else given["value"] = valueArgument(value);
-  const set = COMMANDS.find((command) => command.path.join(" ") === [...binding.path, "set"].join(" "));
-  const args = (set?.arguments ?? []).filter((spec) => given[spec.name] !== undefined).map((spec) => `--${spec.name}=${argumentText(String(given[spec.name]))}`);
+  // Every bound writable setting has its set command.
+  const set = COMMANDS.find((command) => command.path.join(" ") === [...binding.path, "set"].join(" ")) as (typeof COMMANDS)[number];
+  const args = set.arguments.filter((spec) => given[spec.name] !== undefined).map((spec) => `--${spec.name}=${argumentText(String(given[spec.name]))}`);
   return [...binding.path, "set", ...args].join(" ");
 }
 
@@ -394,7 +347,7 @@ function setLine(binding: SettingBinding, target: Target, value: unknown): strin
  * components that take another string, or every address of the item.
  */
 function changedKeys(item: Item, from: unknown, to: unknown): readonly string[] {
-  const keys = item.keys ?? [];
+  const keys = item.keys as readonly string[];
   if (!isTriple(from) || !isTriple(to)) return keys;
   return keys.filter((_, index) => {
     const name = KNOB.components[index]?.name as keyof Triple;
@@ -408,6 +361,12 @@ const classOf = (setting: SettingId): Class =>
 
 /** A setting read's value or its failure of its own; null once the run has stopped. */
 type ReadOutcome = { readonly value: unknown } | { readonly failure: OperationFailure } | null;
+
+/** A stored value as a notification of its address carries it. */
+interface StoredValue {
+  readonly kind: "numeric" | "text";
+  readonly value: string;
+}
 
 /** One self-test, from its arguments to its result. */
 class SelfTestCommand {
@@ -434,8 +393,8 @@ class SelfTestCommand {
   #sent = 0;
   /** The count of the run's events after the subscriptions: each read or write sent, and each notification received. */
   #clock = 0;
-  /** Per address key, the event count of its latest notification and the value it carried. */
-  readonly #heard = new Map<string, { readonly at: number; readonly raw: string }>();
+  /** Per address key, the event count of its latest notification and the value it carried, with its kind. */
+  readonly #heard = new Map<string, { readonly at: number; readonly stored: StoredValue }>();
   /** Per address key, the count of notifications when its latest arrived. */
   readonly #seen = new Map<string, number>();
   #notified = 0;
@@ -496,18 +455,16 @@ class SelfTestCommand {
    * order, and each FX bus's effect's parameters, from the selectors the run
    * read.
    */
-  async #effectItems(run: CommandRun, context: OperationContext, items: readonly Item[]): Promise<Item[] | null> {
+  #effectItems(items: readonly Item[]): Item[] {
     const found: Item[] = [];
     const add = (setting: SettingId, target: Target) => {
       const binding = SETTING_BINDINGS.find((each) => each.setting === setting) as SettingBinding;
       found.push(this.#item(binding, target, SIDE_EFFECT_PARAMETERS.has(target.parameter as string) ? "side_effect" : "plain"));
     };
-    const selected = async (setting: SettingId, target: Target): Promise<string | undefined | null> => {
+    // Every selector is an item of its own, read at capture: the effect it read, or none where it read nothing.
+    const selected = (setting: SettingId, target: Target): string | undefined => {
       const own = items.find((item) => item.setting === setting && Object.entries(target).every(([key, value]) => item.target[key] === value));
-      if (own !== undefined) return typeof own.captured === "string" ? own.captured : undefined;
-      const read = await this.#read(run, context, "capture", setting, target);
-      if (read === null) return null;
-      return "value" in read && typeof read.value === "string" ? read.value : undefined;
+      return typeof own?.captured === "string" ? own.captured : undefined;
     };
     for (const [setting, type] of [
       ["channel.insert-fx.parameter", "channel.insert-fx.type"],
@@ -517,8 +474,7 @@ class SelfTestCommand {
       const engines = new Set<number>();
       // The holders the model has, in K36 order.
       for (const holder of targetsOf(settingDefinitions[type].rule, this.#model) as Target[]) {
-        const effect = await selected(type, holder);
-        if (effect === null) return null;
+        const effect = selected(type, holder);
         const entry = effect === undefined ? undefined : effects[effect];
         if (effect === undefined || entry === undefined || engines.has(entry.engine)) continue;
         engines.add(entry.engine);
@@ -527,8 +483,7 @@ class SelfTestCommand {
     }
     for (const bus of FX.knownBuses) {
       if (FX.buses[bus] === undefined) continue;
-      const effect = await selected("bus.fx.type", { bus });
-      if (effect === null) return null;
+      const effect = selected("bus.fx.type", { bus });
       const entry = effect === undefined ? undefined : FX.effects[effect];
       if (effect === undefined || entry === undefined) continue;
       for (const parameter of fxParameterOrder(effect)) add("bus.fx.parameter", { bus, effect, parameter });
@@ -562,7 +517,6 @@ class SelfTestCommand {
    * the code of the refusal.
    */
   async #plan(context: OperationContext, item: Item, value: unknown): Promise<{ readonly planned: unknown } | { readonly code: string }> {
-    if (value === undefined) return { code: "invalid_input" };
     try {
       validateSetting(this.#model, item.setting as never, item.target as never, value as never);
       return { planned: (await dryRunSetting(context, item.setting as never, item.target as never, value as never)).planned };
@@ -748,7 +702,9 @@ class SelfTestCommand {
       for (const heard of newer) {
         const name = KNOB.components[heard.index]?.name;
         if (name === undefined) return { known: false };
-        triple[name] = heard.raw;
+        // A component is a string: a numeric notification of it is not one.
+        if (heard.stored.kind !== "text") return { known: false };
+        triple[name] = heard.stored.value;
       }
       // Each component the write changes is confirmed by a notification of it after the write.
       const confirmed = write === undefined || changedKeys(item, observation.value, write.value).every((key) => newer.some((heard) => heard.key === key));
@@ -756,15 +712,20 @@ class SelfTestCommand {
     }
     if (newer.length === 0) return write === undefined ? { known: true, value: observation.value } : { known: false };
     if (item.keys?.length !== 1) return { known: false };
-    const decoded = this.#decode(item, (newer.at(-1) as { readonly raw: string }).raw);
+    const decoded = this.#decode(item, (newer.at(-1) as { readonly stored: StoredValue }).stored);
     return decoded === undefined ? { known: false } : { known: true, value: writeValueOf(item, decoded) };
   }
 
-  /** A stored value of the item's address read as the setting's own read reads it; undefined where it does not decode. */
-  #decode(item: Item, raw: string): unknown {
-    const locate = (settingHandlers[item.setting] as { locate?: (model: string, target: unknown) => { decode: (raw: string) => unknown } }).locate;
+  /**
+   * A stored value of the item's address read as the setting's own read
+   * reads it, by its locate, of the kind that read takes; undefined where it
+   * does not decode, as for a setting without a locate.
+   */
+  #decode(item: Item, stored: StoredValue): unknown {
+    const locate = (settingHandlers[item.setting] as { locate?: (model: string, target: unknown) => { text: boolean; decode: (raw: string) => unknown } }).locate;
     try {
-      return locate?.(this.#model, item.target)?.decode(raw);
+      const own = locate?.(this.#model, item.target);
+      return own !== undefined && stored.kind === (own.text ? "text" : "numeric") ? own.decode(stored.value) : undefined;
     } catch {
       return undefined;
     }
@@ -799,7 +760,7 @@ class SelfTestCommand {
     this.#notified += 1;
     const key = keyOf(notification.address);
     this.#seen.set(key, this.#notified);
-    this.#heard.set(key, { at: ++this.#clock, raw: notification.value });
+    this.#heard.set(key, { at: ++this.#clock, stored: { kind: notification.kind, value: notification.value } });
     this.#wake?.();
   }
 
@@ -854,7 +815,12 @@ class SelfTestCommand {
           (error: unknown) => ({ error }),
         ),
       );
-      if (write === ABANDONED) return false;
+      // A write the run stopped waiting for may still be taken: it owes a write back, and what the item holds is not known.
+      if (write === ABANDONED) {
+        if (testing) item.written = true;
+        item.write = { at: sentAt, value };
+        return false;
+      }
       if ("planned" in write) {
         if (testing) item.written = true;
         if (!same(write.planned, item.current)) pending.owed.set(item, changedKeys(item, item.current, write.planned));
@@ -993,8 +959,7 @@ class SelfTestCommand {
       if (!("value" in state) || state.value !== "stopped") for (const item of items) if (item.setting === "recorder.source") item.verdict = "not_applicable";
     }
     if (!(await this.#capture(run, context, items))) return;
-    const effects = await this.#effectItems(run, context, items);
-    if (effects === null) return;
+    const effects = this.#effectItems(items);
     if (!(await this.#capture(run, context, effects))) return;
     const ordered = k36Order([...items, ...effects]);
     this.#items = ordered;
