@@ -5,8 +5,8 @@
 
 import type { Diagnostics, Stage } from "./diagnostics.js";
 import { ABANDONED, type CommandInterruption } from "./interrupts.js";
-import { operationFailureOf, type OperationFailure } from "@urx/device-control/operations";
-import { failure, failureLine, operationFailure, stderrFailure, stdoutFailure as stdoutFailureOf } from "./messages.js";
+import { cleanupFailureOf, operationFailureOf, type OperationFailure } from "@urx/device-control/operations";
+import { failure, failureLine, laterFailure, operationFailure, stderrFailure, stdoutFailure as stdoutFailureOf } from "./messages.js";
 import { writeChunksWithDeadline, type OutputFailure, type OutputStream } from "./output.js";
 import { baseExitCode, EXIT, jsonLinePieces, type CauseCode, type ResultError } from "./result.js";
 
@@ -104,7 +104,15 @@ export class CommandRun {
   /** An operation's failure as a stop: its cause, or an internal error for anything else. */
   stopWith(error: unknown): void {
     const operation = operationFailureOf(error);
-    this.#stops.stop(operation === undefined ? { code: "internal_error", message: "An internal error occurred." } : operationFailure(operation as OperationFailure));
+    if (operation === undefined) {
+      this.#stops.stop({ code: "internal_error", message: "An internal error occurred." });
+      return;
+    }
+    this.#stops.stop(operationFailure(operation as OperationFailure));
+    // A cause found after it, and what the operation's own cleanup could not undo, once each beside it (E3).
+    if (operation.later !== undefined) this.#stops.stop(laterFailure(operation.later));
+    const cleanup = cleanupFailureOf(operation.progress);
+    if (cleanup !== undefined && (cleanup.code !== operation.later?.code || cleanup.phase !== operation.later?.phase)) this.#stops.stop(laterFailure(cleanup));
   }
 
   /** Standard output's failure, once the result or a watch row could not be written; nothing is written to it after. */
@@ -153,7 +161,7 @@ export class CommandRun {
     // The record is written as it is encoded, in bounded writes under one deadline (O7, F18-Z-A).
     const human = outcome.human;
     const text = broken !== null ? null : json ? jsonLinePieces(record) : typeof human === "string" ? [human] : human;
-    const written = text === null ? null : await interruption.race(writeChunksWithDeadline(stdout, text));
+    const written = text === null ? null : await interruption.race(writeChunksWithDeadline(stdout, text, undefined, undefined, () => interruption.abandoned));
     if (written === ABANDONED) return EXIT.interrupted;
     // A failed write of the result stops the command where the CLI detects it, after any earlier stop.
     const stdoutFailure: { readonly failure: OutputFailure; readonly error: ResultError } | null =
