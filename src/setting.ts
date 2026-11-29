@@ -402,8 +402,9 @@ export class SettingCommand {
     const device = this.device as VerifiedDevice;
     const { binding, verb, target, knob, command, where } = this;
     const context = new OperationContext(transport, device.model);
-    // A Ctrl+C reaches every operation on the connection, the lock guard's registration included (U5).
-    run.interruption.onInterrupt(() => {
+    // A Ctrl+C reaches every operation on the connection, the lock guard's registration included (U5), while this
+    // command runs; a command file's later Ctrl+C is its later line's.
+    const unsubscribe = run.interruption.onInterrupt(() => {
       context.cancel("interrupted");
       transport.cancelAll("interrupted");
     });
@@ -479,6 +480,7 @@ export class SettingCommand {
     } catch (error) {
       stopped(error);
     } finally {
+      unsubscribe();
       context.finish();
     }
   }

@@ -266,9 +266,12 @@ describe("the channel source, pair, name, color and Rec Point settings (F03-I, F
     }
   });
 
-  it("give the pair link a get command only, and refuse a side on a pair (F03-J-B)", () => {
+  it("give the pair link and mode get and set commands, say a change can change the pair's other settings, and refuse a side on a pair (F03-J-B)", () => {
     expect(settingCommandOf(["channel", "stereo-link", "get"])?.verb).toBe("get");
-    expect(settingCommandOf(["channel", "stereo-link", "set"])).toBeUndefined();
+    expect(settingCommandOf(["channel", "stereo-link", "set"])?.verb).toBe("set");
+    for (const setting of ["stereo-link", "pan-mode"]) {
+      expect(renderHelp(["channel", setting, "set"], "one-shot"), setting).toContain("a change can change other settings of the pair on the device");
+    }
     expect(settingCommandOf(["channel", "pan-mode", "set"])?.verb).toBe("set");
     expect(parse(["channel", "pan-mode", "get", "--channel", "1", "--side", "left"], "one-shot").kind).toBe("error");
     expect(parse(["channel", "source", "get", "--channel", "5", "--side", "left"], "one-shot").kind).toBe("command");

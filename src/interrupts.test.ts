@@ -52,3 +52,28 @@ describe("a command's waits (I3)", () => {
     expect(interruption.waits).toBe(0);
   });
 });
+
+describe("a command's Ctrl+C handlers", () => {
+  it("call the handlers still registered at the first Ctrl+C, each once, and none a command removed", () => {
+    let handler: InterruptHandler = () => {};
+    const interruption = new CommandInterruption({ subscribe: (each) => ((handler = each), () => {}) });
+    const called: string[] = [];
+    const removeDone = interruption.onInterrupt(() => called.push("done"));
+    // A handler that removes another, and itself, while they are called skips neither.
+    let removeOther = () => {};
+    const removeSelf = interruption.onInterrupt(() => {
+      called.push("self");
+      removeSelf();
+      removeOther();
+    });
+    removeOther = interruption.onInterrupt(() => called.push("other"));
+    removeDone();
+    handler(1);
+    handler(2);
+    expect(called).toEqual(["self", "other"]);
+    // Removing twice is harmless; a handler registered after the Ctrl+C is called at once.
+    removeDone();
+    interruption.onInterrupt(() => called.push("late"));
+    expect(called).toEqual(["self", "other", "late"]);
+  });
+});

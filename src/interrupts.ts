@@ -59,7 +59,7 @@ export class CommandInterruption {
         return;
       }
       this.#interrupted = true;
-      for (const handler of this.#handlers) handler();
+      for (const handler of [...this.#handlers]) handler();
     });
   }
 
@@ -72,10 +72,18 @@ export class CommandInterruption {
     return this.#abandoned;
   }
 
-  /** Calls `handler` at the first interruption, or now if it has arrived already. */
-  onInterrupt(handler: () => void): void {
+  /**
+   * Calls `handler` at the first interruption, or now if it has arrived
+   * already; the function returned removes it, as a command does once its own
+   * work is over.
+   */
+  onInterrupt(handler: () => void): () => void {
     this.#handlers.push(handler);
     if (this.#interrupted) handler();
+    return () => {
+      const index = this.#handlers.indexOf(handler);
+      if (index >= 0) this.#handlers.splice(index, 1);
+    };
   }
 
   /** `work`, or ABANDONED once a second interruption stops the wait for it. */
