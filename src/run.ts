@@ -113,11 +113,13 @@ export async function runFile(io: SettingIo, request: RunRequest, json: boolean)
   if (error === null && stops.length > 0) fail(stops[0] as ResultError, null);
   // A Ctrl+C during a line is that line's error and the run's own stop too: it is reported once.
   const later = stops.filter((stop) => stop !== error && !(stop.code === "interrupted" && (error as ResultError | null)?.code === "interrupted"));
-  if (interruption.interrupted) exit = EXIT.interrupted;
-  else if (error !== null && exit === EXIT.success) exit = baseExitCode((error as ResultError).code);
-
-  // A line that succeeded makes a later failure, a failed write of the summary included, a partial success (E1).
+  // The exit, by one precedence (E1): a Ctrl+C; else the failed line's own exit, which already counts an earlier
+  // line's success as a partial success; else, for a failure of the run itself (the guard's release, the
+  // connection's end) or a failed write of the summary, a partial success where a line succeeded and the cause's
+  // own code where none did.
   const partial = [...outcomes.values()].includes("succeeded");
+  if (interruption.interrupted) exit = EXIT.interrupted;
+  else if (error !== null && exit === EXIT.success) exit = partial ? EXIT.partial : baseExitCode((error as ResultError).code);
   if (stdoutBroken || interruption.abandoned) {
     for (const stop of later) await diagnostics.additional(stop);
     return interruption.interrupted || interruption.abandoned ? EXIT.interrupted : exit === EXIT.success ? (partial ? EXIT.partial : EXIT.failure) : exit;
@@ -130,7 +132,7 @@ export async function runFile(io: SettingIo, request: RunRequest, json: boolean)
   for (const stop of later) await diagnostics.additional(stop);
   if (written !== null) {
     await diagnostics.line(failureLine({ code: written, message: written === "output_timeout" ? "Standard output did not accept the output within 5 seconds." : "Standard output could not be written." }));
-    return interruption.interrupted ? EXIT.interrupted : partial ? EXIT.partial : EXIT.failure;
+    return interruption.interrupted ? EXIT.interrupted : exit !== EXIT.success ? exit : partial ? EXIT.partial : EXIT.failure;
   }
   // A Ctrl+C while the summary was written sets the exit code alone (E1).
   return interruption.interrupted ? EXIT.interrupted : exit;
