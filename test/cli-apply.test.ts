@@ -8,9 +8,9 @@
 // bounded writes (F18-Z-A), and a command file's apply line (F18-U-B, T2).
 // Needs `pnpm build` and `pnpm build:native`.
 
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { parseUrxf, type Model } from "@urx/device-control/catalog";
 import { planCurrent } from "@urx/device-control/operations";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -200,7 +200,36 @@ describe("a dry run (O13, W3)", () => {
     expect(lines.some((line) => /^bus fx parameter \(bus fx-1 rev-x-hall reverb-time\): would send .+; the value to send depends on a write not sent$/.test(line))).toBe(true);
     expect(lines.some((line) => /^bus fx parameter \(bus fx-1 rev-x-hall reverb-time\): unverified \(revx_room_size, step \d+\): /.test(line))).toBe(true);
     expect(lines.some((line) => /: not applied \((excluded_by_scope|not_writable|inactive_bank|device_controlled)\)$/.test(line))).toBe(true);
-    expect(lines.at(-2)).toMatch(/^settings apply: \d+ writes, \d+ not applied; nothing was sent \(dry run\)$/);
+    expect(lines.at(-2)).toMatch(/^settings apply: (\d+) writes, \1 checked, \d+ not applied; nothing was sent \(dry run\)$/);
+  }, 60_000);
+
+  it("say for a person which writes a stopped preview checked, which one failed and which it did not reach (O13)", async () => {
+    const params = currentOf("URX22");
+    const human = async (values: Record<string, number | string>) => {
+      const at = await unit("URX22", deviceValuesOf(params), { parameters: values });
+      const run = await urx(["settings", "apply", file(fileBytes(chunkBytes("CURRENT", params))), "--dry-run"], at.listPort);
+      await at.close();
+      peer = undefined;
+      return run.stdout.split("\n").filter((line) => line !== "");
+    };
+    const kinds = (lines: readonly string[]) => ({
+      checked: lines.filter((line) => /: would send /.test(line)).length,
+      failed: lines.filter((line) => /: the preview of .+ failed \(/.test(line)).length,
+      unreached: lines.filter((line) => /: .+ not checked; the preview stopped before it$/.test(line)).length,
+    });
+    // The Console Lock on: the preview stops before its first write.
+    const locked = await human({ "895:0:0": 1 });
+    expect(kinds(locked)).toMatchObject({ checked: 0, failed: 0 });
+    expect(kinds(locked).unreached).toBeGreaterThan(0);
+    expect(locked.at(-1)).toMatch(/^settings apply: (\d+) writes, 0 checked, \d+ not applied; nothing was sent \(dry run\); the preview stopped$/);
+    // FX 1's type selector holds a raw no FX type has: the first step that reads it fails, and the rest are not reached.
+    const stopped = await human({ "679:0:0": 3 });
+    const counts = kinds(stopped);
+    expect(counts.checked).toBeGreaterThan(0);
+    expect(counts.failed).toBe(1);
+    expect(counts.unreached).toBeGreaterThan(0);
+    const failedAt = stopped.findIndex((line) => / failed \(invalid_response\)$/.test(line));
+    expect(stopped.slice(1, failedAt).every((line) => / would send |: unverified \(/.test(line))).toBe(true);
   }, 60_000);
 });
 
@@ -290,6 +319,22 @@ describe("a failure partway (O11, E1)", () => {
     expect(outcomes.slice(0, 2)).toEqual(["accepted", "accepted"]);
     expect(outcomes.slice(3).every((outcome) => outcome === "not_sent")).toBe(true);
   }, 120_000);
+});
+
+describe("failures beside the import's own (E3)", () => {
+  it("report the rate observation's failed release beside the import's own stop, though both have one code", async () => {
+    const params = currentOf("URX22");
+    const at = await unit("URX22", deviceValuesOf(params), {
+      readResponses: { "/vd/parameters/766:0:0": 404 },
+      registrationResponses: { "/vd/parameters/766:0:0?operation=unregist": 404 },
+    });
+    const run = await urx(["settings", "apply", file(fileBytes(chunkBytes("CURRENT", params))), "--json"], at.listPort);
+    const [result] = records(run.stdout);
+    expect(result?.error?.code).toBe("device_rejected");
+    // The release's own failure, once, beside the rate read's.
+    expect(run.stderr.split("\n").filter((line) => line.startsWith("urx: also: device_rejected:"))).toHaveLength(1);
+    expect(writesOf(at.requests)).toEqual([]);
+  }, 30_000);
 });
 
 describe("the result in bounded writes (F18-Z-A)", () => {
@@ -389,6 +434,42 @@ describe("an apply line in a command file (F18-U-B, T2)", () => {
       cancels.mockRestore();
     }
   }, 60_000);
+
+  it("open a line's settings file as the same path given alone opens it, its .. and links left to the system (T2)", async () => {
+    const params = currentOf("URX22");
+    const at = await unit("URX22", deviceValuesOf(params));
+    // The folder's own setup.urxf is malformed; show/setup.urxf is a good file, `alias` links to show/live, and
+    // `plain` is a file where a folder could be.
+    const root = dirname(file("x", "setup.urxf"));
+    mkdirSync(join(root, "show", "live"), { recursive: true });
+    writeFileSync(join(root, "show", "setup.urxf"), fileBytes(chunkBytes("CURRENT", params)));
+    symlinkSync(join(root, "show", "live"), join(root, "alias"), process.platform === "win32" ? "junction" : "dir");
+    writeFileSync(join(root, "plain"), "");
+    const outcome = (record: Record<string, any> | undefined) => [record?.error?.code ?? null, (record?.data?.steps as unknown[] | undefined)?.length ?? 0];
+    for (const relative of ["alias/../setup.urxf", "missing/../setup.urxf", "plain/../setup.urxf", "show/setup.urxf"]) {
+      const alone = await urx(["settings", "apply", `${root}/${relative}`, "--json", "--dry-run"], at.listPort);
+      const commands = file(`settings apply ${relative}\n`, `commands-${Math.random().toString(36).slice(2)}.urx`);
+      const run = await urx(["run", commands, "--json", "--dry-run"], at.listPort);
+      expect(outcome(records(run.stdout)[0]), relative).toEqual(outcome(records(alone.stdout)[0]));
+    }
+    expect(writesOf(at.requests)).toEqual([]);
+  }, 60_000);
+
+  it("report a refused release of the lock registration a Ctrl+C stopped beside that Ctrl+C, once (D30, E3)", async () => {
+    const params = currentOf("URX22");
+    const at = await unit("URX22", deviceValuesOf(params), { holdRegistrations: true, registrationResponses: { [`${LOCK}?operation=unregist`]: 403 } });
+    const interrupt = interrupts();
+    const pending = urx(["settings", "apply", file(fileBytes(chunkBytes("CURRENT", params))), "--json"], at.listPort, { interrupts: interrupt });
+    await vi.waitFor(() => expect(at.requests).toContain(`<id-a> post ${LOCK}?operation=regist`));
+    interrupt.send();
+    const timer = setInterval(() => at.answerHeld(), 10);
+    const result = await pending;
+    clearInterval(timer);
+    expect(result.exit).toBe(130);
+    expect(records(result.stdout)[0]?.error?.code).toBe("interrupted");
+    expect(result.stderr.split("\n").filter((line) => line.startsWith("urx: also: device_rejected:"))).toHaveLength(1);
+    expect(writesOf(at.requests)).toEqual([]);
+  }, 30_000);
 
   it("fail the line of a missing file, keep the earlier result and leave the later lines unrun", async () => {
     const at = await unit("URX22", { "139:0:0": -600 });

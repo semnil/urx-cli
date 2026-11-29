@@ -181,6 +181,25 @@ describe("one output operation in bounded writes (O7, F18-Z-A)", () => {
     expect(written.map((chunk) => chunk.length)).toEqual([65_000, 35_000]);
   });
 
+  it("hand over no write once the deadline has come or the wait was given up, whenever the last write completed", async () => {
+    const pieces = () => Array.from({ length: 3 }, () => "x".repeat(CHUNK_BYTES));
+    // The clock reaches the deadline before the first, the second or the third write is handed over.
+    for (const at of [0, 1, 2]) {
+      const written: string[] = [];
+      let started = false;
+      const stream: OutputStream = { write: (chunk, done) => (written.push(chunk), done(), true) };
+      // The deadline starts at 0; the clock reads 5000 from the moment `at` writes were handed over.
+      const now = () => (started ? (written.length >= at ? 5000 : 0) : ((started = true), 0));
+      expect(await writeChunksWithDeadline(stream, pieces(), 5000, now), `${at}`).toBe("output_timeout");
+      expect(written, `${at}`).toHaveLength(at);
+    }
+    // A second Ctrl+C after the first write: nothing more is handed over.
+    const written: string[] = [];
+    const stream: OutputStream = { write: (chunk, done) => (written.push(chunk), done(), true) };
+    expect(await writeChunksWithDeadline(stream, pieces(), 5000, () => 0, () => written.length >= 1)).toBe("output_error");
+    expect(written).toHaveLength(1);
+  });
+
   it("split a piece longer than 64 KiB between code points, never inside one", async () => {
     const written: string[] = [];
     const stream: OutputStream = { write: (chunk, done) => (written.push(chunk), done(), true) };

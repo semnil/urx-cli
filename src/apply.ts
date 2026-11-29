@@ -7,7 +7,7 @@
 // outcome, and every known setting the file's values are not applied to,
 // with the reason.
 
-import { resolve } from "node:path";
+import { isAbsolute, sep } from "node:path";
 import { isModel, parseUrxf, URXF_MAX_BYTES, UrxfError, type SettingId, type UrxfFault, type UrxfFile } from "@urx/device-control/catalog";
 import {
   applyCurrent,
@@ -93,9 +93,14 @@ export class ApplyCommand {
   #plan: CurrentPlan | null = null;
   #applied: ApplyResult | null = null;
 
-  /** `path` is the file as given; a relative one is resolved against `base`, a command file's folder (T2), or the working directory. */
+  /**
+   * `path` is the file as given; a relative one is taken from `base`, a
+   * command file's folder (T2), else the working directory. It is joined as
+   * text, its `..` and links left to the system to follow, so a path opens
+   * the file it opens when given alone.
+   */
   constructor(path: string, dryRun: boolean, base?: string) {
-    this.#path = base === undefined ? path : resolve(base, path);
+    this.#path = base === undefined || isAbsolute(path) ? path : `${base}${sep}${path}`;
     this.dryRun = dryRun;
     this.refusal = path === "" || path.includes("\0") ? { code: "invalid_input", message: "The settings file path is empty or holds a NUL character." } : null;
   }
@@ -187,13 +192,11 @@ export class ApplyCommand {
     this.#applied = applied;
     // The cancellation a Ctrl+C or the console's ended input asked for is already the stop.
     const asked = (code: string) => code === run.interruption.stopped;
-    if (applied.error !== null && !asked(applied.error)) run.stop(failure(applied.error as CauseCode));
-    // A cause found after the first stop, once beside it (E3).
+    // The import's own stop, a cause found after it, then the rate observation's failed release, each once (E3):
+    // the release is told apart from the stop by where it failed, not by its code.
+    if (applied.stop !== null && !asked(applied.stop)) run.stop(failure(applied.stop as CauseCode));
     if (applied.later !== null && !asked(applied.later.code)) run.stop(laterFailure(applied.later));
-    // The rate observation's failed release, where it is not itself the error: an error no step carries is the release's.
-    const release = applied.cleanup;
-    const releaseIsError = release !== null && release === applied.error && applied.steps.every((step) => step.error === null);
-    if (release !== null && !releaseIsError) run.stop(failure(release as CauseCode));
+    if (applied.cleanup !== null) run.stop(failure(applied.cleanup as CauseCode));
   }
 
   /** Lets go of the plan and the outcomes once the result is written (F18-U-B): a command file's later lines do not keep them. */
@@ -233,13 +236,17 @@ export class ApplyCommand {
 
   *#human(plan: CurrentPlan, steps: readonly StepResult[], error: ResultError | null): Generator<string> {
     const model = (this.device as VerifiedDevice).model;
+    // The steps the application began, in plan order; a dry run previewed each one before them that has no error.
+    const reached = this.#applied?.reached ?? 0;
     // The file does not record the model it came from (F18-M-A).
     yield `settings apply: ${steps.length} writes planned from the file's CURRENT values, read for the connected ${model}; the file does not record which model saved it\n`;
     for (const [index, step] of steps.entries()) {
       const label = labelOf(step.setting, step.target);
       const asked = step.planned === null || sameValue(step.requested, step.planned) ? "" : ` (requested ${shown(step.setting, step.target, step.requested)})`;
       const value = shown(step.setting, step.target, step.planned ?? step.requested);
-      if (this.dryRun) {
+      if (this.dryRun && step.error !== null) yield `${label}: the preview of ${value} failed (${step.error})${asked}\n`;
+      else if (this.dryRun && index >= reached) yield `${label}: ${value} not checked; the preview stopped before it${asked}\n`;
+      else if (this.dryRun) {
         // A value whose conversion waits on an earlier unsent write is shown as requested (O13).
         yield `${label}: would send ${value}${asked}${step.planned === null ? "; the value to send depends on a write not sent" : ""}\n`;
         for (const code of step.unverified) yield `${label}: unverified (${code}, step ${index + 1}): ${UNVERIFIED}\n`;
@@ -250,8 +257,9 @@ export class ApplyCommand {
     }
     for (const omission of plan.omissions) yield `${labelOf(omission.setting, omission.target)}: not applied (${omission.reason})\n`;
     const count = (outcome: string) => steps.filter((step) => step.outcome === outcome).length;
+    const checked = steps.filter((step, index) => index < reached && step.error === null).length;
     yield this.dryRun
-      ? `settings apply: ${steps.length} writes, ${plan.omissions.length} not applied; nothing was sent (dry run)${error === null ? "" : "; the preview stopped"}\n`
+      ? `settings apply: ${steps.length} writes, ${checked} checked, ${plan.omissions.length} not applied; nothing was sent (dry run)${error === null ? "" : "; the preview stopped"}\n`
       : `settings apply: ${count("accepted")} accepted, ${count("rejected")} rejected, ${count("uncertain")} uncertain, ${count("not_sent")} not sent, ${plan.omissions.length} not applied\n`;
   }
 
