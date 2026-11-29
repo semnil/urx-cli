@@ -20,6 +20,8 @@ class FakeConnection implements NativeConnection {
   readonly terminate = unused;
   readonly prepareSubscription = unused;
   readonly adoptNotifications = unused;
+  readonly notificationCutoff = unused;
+  readonly hasAdoptedNotifications = unused;
   constructor(private readonly closing: () => Promise<unknown>) {}
   close() {
     return this.closing();

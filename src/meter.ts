@@ -20,7 +20,7 @@ import {
   type MeterPoint,
   type MeterRefusal,
 } from "@urx/device-control/catalog";
-import { operationFailureOf, type OperationFailure } from "@urx/device-control/operations";
+import { cleanupFailureOf, operationFailureOf, type OperationFailure } from "@urx/device-control/operations";
 import { CommandRun } from "./command-run.js";
 import { connect, disconnect, type VerifiedDevice } from "./connect.js";
 import type { Diagnostics } from "./diagnostics.js";
@@ -31,6 +31,7 @@ import type { RoutedNotification } from "./native/notifications.js";
 import { AddonTransport } from "./native/transport.js";
 import { writeWithDeadline, type OutputStream } from "./output.js";
 import { jsonLine, type ResultError } from "./result.js";
+import { alternatives, numberOf } from "./setting.js";
 
 /** The fixed least time between two rows (M7). */
 export const METER_INTERVAL_MS = 100;
@@ -75,6 +76,8 @@ interface Side {
   fresh: boolean;
   omitted: number;
   timer: ReturnType<typeof setTimeout> | undefined;
+  /** When the side last received a reading, or the registration completed, in ms since the epoch (M8). */
+  since: number;
 }
 
 const TAPS: ReadonlySet<string> = new Set(Object.values(LEVEL_TAPS).flatMap((taps) => Object.keys(taps)));
@@ -82,14 +85,6 @@ const POINTS = ["cue", "oscillator"] as const;
 const ENGINES = ["input-insert", "output-insert"] as const;
 const BANDS = ["1", "2", "3"] as const;
 
-/** A channel number: ASCII digits that are exactly a safe integer (C12). */
-function numberOf(text: string | true | undefined): number | undefined {
-  if (typeof text !== "string" || !/^[0-9]+$/.test(text)) return undefined;
-  const value = Number(text);
-  return Number.isSafeInteger(value) ? value : undefined;
-}
-
-const alternatives = (words: readonly string[]): string => (words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} or ${words[words.length - 1]}`);
 const refused = (message: string): ResultError => ({ code: "invalid_input", message });
 
 /** The selection the arguments make, checked before discovery: one target, its tokens from the closed lists. */
@@ -191,8 +186,9 @@ export async function runMeter(io: MeterIo, request: MeterRequest, json: boolean
           const operation = transport.createOperation();
           await run.note("execution", "started");
           const executing = run.mark();
+          // A stop while the stage was noted, a Ctrl+C or a failed standard error, leaves `watch` to start no subscription.
           sides = point.shape === "mono" ? [side(null, point.address)] : [side("left", point.left), side("right", point.right)];
-          const stopped = (error: unknown) => {
+          const stopped = (error: unknown, registering = false) => {
             const failed = operationFailureOf(error);
             if (failed === undefined) {
               run.stop({ code: "internal_error", message: "An internal error occurred." });
@@ -200,6 +196,10 @@ export async function runMeter(io: MeterIo, request: MeterRequest, json: boolean
             }
             if (!(failed.code === "interrupted" && run.interruption.interrupted)) run.stop(operationFailure(failed as OperationFailure));
             if (failed.later !== undefined) run.stop(laterFailure(failed.later));
+            // What a failed registration's own cleanup could not undo is reported beside it once (K10, E3); a release's
+            // own failure is that release's, which its progress repeats.
+            const cleanup = registering ? cleanupFailureOf(failed.progress) : undefined;
+            if (cleanup !== undefined && (cleanup.code !== failed.later?.code || cleanup.phase !== failed.later?.phase)) run.stop(laterFailure(cleanup));
           };
           await watch(run, io, json, command, { id: device.id, model: device.model }, target, where, unit, sides, decode, intervalMs, deadlineMs, transport, operation, stopped, () => {
             watching = true;
@@ -221,7 +221,7 @@ export async function runMeter(io: MeterIo, request: MeterRequest, json: boolean
 }
 
 function side(name: Side["name"], address: MeterAddress): Side {
-  return { name, address, latest: null, fresh: false, omitted: 0, timer: undefined };
+  return { name, address, latest: null, fresh: false, omitted: 0, timer: undefined, since: 0 };
 }
 
 /** The omissions so far (O15): `{value}` for a mono point, `{left, right}` for a stereo one; zeros before any reading. */
@@ -261,12 +261,16 @@ async function watch(
   deadlineMs: number,
   transport: AddonTransport,
   operation: ReturnType<AddonTransport["createOperation"]>,
-  stopped: (error: unknown) => void,
+  stopped: (error: unknown, registering?: boolean) => void,
   started: () => void,
 ): Promise<void> {
   let ending = false;
   let end: () => void = () => {};
   const ended = new Promise<void>((resolve) => (end = resolve));
+  let writing: Promise<void> | null = null;
+  let lastRowAt: number | null = null;
+  let rowTimer: ReturnType<typeof setTimeout> | undefined;
+  let broken = false;
   const stop = (error: ResultError | null) => {
     if (error !== null) run.stop(error);
     if (ending) return;
@@ -279,11 +283,6 @@ async function watch(
     operation.cancel("interrupted");
     stop(null);
   });
-
-  let writing: Promise<void> | null = null;
-  let lastRowAt: number | null = null;
-  let rowTimer: ReturnType<typeof setTimeout> | undefined;
-  let broken = false;
 
   const row = (): string => {
     const shown = sides.map((each) => each.latest as NonNullable<Side["latest"]>);
@@ -323,6 +322,23 @@ async function watch(
   };
 
   const gap = () => stop({ code: "meter_timeout", message: sides.some((each) => each.latest === null) ? "The meter's first readings did not arrive within 3 seconds." : "A meter side received nothing for 3 seconds." });
+  // A side's deadline is 3 seconds from its last receipt (or the registration's end), whenever JavaScript handled it.
+  // When its timer runs, every reading the connection received before that moment is handed over first, whatever
+  // batches it comes in (K12); the verdict then compares the side's last receipt with the moment the timer ran, and a
+  // side that received one in time is rescheduled.
+  const arm = (each: Side) => {
+    clearTimeout(each.timer);
+    each.timer = setTimeout(due, Math.max(0, each.since + deadlineMs - Date.now()));
+  };
+  const due = () => {
+    if (ending) return;
+    const ran = Date.now();
+    void transport.notificationsAdopted().then(() => {
+      if (ending) return;
+      if (sides.some((each) => ran - each.since >= deadlineMs)) gap();
+      else for (const each of sides) arm(each);
+    });
+  };
   const deliver = (routed: RoutedNotification) => {
     if (ending) return;
     const { notification } = routed;
@@ -330,6 +346,13 @@ async function watch(
     // Another point's reading is not this watch's and refreshes no deadline.
     const at = sides.find((each) => each.address.meterId === notification.meterId && each.address.x === notification.x);
     if (at === undefined) return;
+    // A reading that arrives after a side's deadline passed is not adopted: that side's gap ended the watch, even
+    // where its timer has not run yet (M8).
+    const received = Number(routed.receivedAtMs);
+    if (sides.some((each) => each.since > 0 && received - each.since >= deadlineMs)) {
+      gap();
+      return;
+    }
     const reading = decode(notification.value);
     if (reading === undefined) {
       stop({ code: "invalid_response", message: `The device sent a ${where} reading outside the meter's range.` });
@@ -338,27 +361,43 @@ async function watch(
     if (at.fresh) at.omitted += 1;
     at.latest = { reading, observedAt: isoOf(routed.receivedAtMs) };
     at.fresh = true;
-    clearTimeout(at.timer);
-    at.timer = setTimeout(gap, deadlineMs);
+    at.since = received;
+    arm(at);
     emit();
   };
 
   let subscription: ReturnType<AddonTransport["prepareMeterSubscription"]> | null = null;
   try {
-    subscription = transport.prepareMeterSubscription(
-      sides.map((each) => each.address),
-      operation,
-      deliver,
-    );
-    const activated = await run.interruption.race(subscription.activate());
-    if (activated !== ABANDONED && run.first() === null) {
-      started();
-      // The first readings have 3 seconds from the end of the registration (M8).
-      for (const each of sides) if (each.latest === null) each.timer = setTimeout(gap, deadlineMs);
-      await run.interruption.race(ended);
+    // No subscription starts once the command has stopped, as after a Ctrl+C or a failed standard error (U5).
+    if (run.first() === null && !ending) {
+      subscription = transport.prepareMeterSubscription(
+        sides.map((each) => each.address),
+        operation,
+        deliver,
+      );
+      const activating = subscription;
+      // A failed activation has released what it registered (K10); its own cleanup's failure goes beside it.
+      const activated = await run.interruption.race(
+        activating.activate().catch((error: unknown) => {
+          subscription = null;
+          throw error;
+        }),
+      );
+      if (activated !== ABANDONED && run.first() === null && !ending) {
+        started();
+        // The first readings have 3 seconds from the end of the registration (M8).
+        // A side that already has a reading counts from that reading.
+        const registered = Date.now();
+        for (const each of sides) {
+          if (each.latest !== null) continue;
+          each.since = registered;
+          arm(each);
+        }
+        await run.interruption.race(ended);
+      }
     }
   } catch (error) {
-    stopped(error);
+    stopped(error, true);
   }
   stop(null);
   // On the way out: the row being written, then one every side has a new reading for; a lone new side is omitted.

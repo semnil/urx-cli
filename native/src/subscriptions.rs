@@ -394,6 +394,25 @@ impl Connection {
         let ticket = lock(&self.delivery.batches).remove(&batch_ticket);
         ticket.is_some_and(|ticket| self.inner.adopt_notifications(ticket))
     }
+
+    /// The notification records this connection has received and queued so
+    /// far, as decimal text: a receive cutoff (K12). A record whose frame
+    /// the transport is still routing is counted once queued, so the cutoff
+    /// covers every record received before it. No device I/O.
+    #[napi]
+    pub fn notification_cutoff(&self) -> String {
+        self.inner.notification_cutoff().to_string()
+    }
+
+    /// Whether every notification record queued before `cutoff` (from
+    /// `notificationCutoff`) has been acknowledged; false for text that is
+    /// not a cutoff. No device I/O.
+    #[napi]
+    pub fn has_adopted_notifications(&self, cutoff: String) -> bool {
+        cutoff
+            .parse::<u64>()
+            .is_ok_and(|cutoff| self.inner.has_adopted_notifications(cutoff))
+    }
 }
 
 #[cfg(test)]
