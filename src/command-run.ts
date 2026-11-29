@@ -70,8 +70,8 @@ export class CommandRun {
   constructor(diagnostics: Diagnostics, interruption: CommandInterruption) {
     this.#diagnostics = diagnostics;
     this.#interruption = interruption;
-    this.#unsubscribe = interruption.onInterrupt(() => {
-      if (!this.#decided) this.#stops.stop(failure("interrupted"));
+    this.#unsubscribe = interruption.onInterrupt((cause) => {
+      if (!this.#decided) this.#stops.stop(failure(cause));
     });
   }
 
@@ -141,8 +141,8 @@ export class CommandRun {
 
   /**
    * An operation's failure as a stop: its cause, or an internal error for
-   * anything else. The cancellation a Ctrl+C asked for is that Ctrl+C,
-   * already the stop. A cause found after it, and the release a Console Lock
+   * anything else. The cancellation a Ctrl+C or the console's ended input
+   * asked for is already the stop. A cause found after it, and the release a Console Lock
    * guard could not make after its registration failed (its `progress.cleanup`
    * code), are reported beside it once each (E3). A failed release's own
    * cleanup is that release's failure, which is the stop already. Of the
@@ -156,7 +156,7 @@ export class CommandRun {
       this.#stops.stop({ code: "internal_error", message: "An internal error occurred." });
       return;
     }
-    const asked = (code: string) => code === "interrupted" && this.#interruption.interrupted;
+    const asked = (code: string) => code === this.#interruption.stopped;
     const found = [operationFailure(operation as OperationFailure), operation.later === undefined ? null : laterFailure(operation.later)];
     this.stopInOrder(found, since === undefined ? 0 : (operation.beforeCancel ?? 0), since ?? 0, asked);
     const cleanup = (operation.progress as { readonly cleanup?: unknown } | null)?.cleanup;

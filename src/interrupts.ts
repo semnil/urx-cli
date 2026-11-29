@@ -34,14 +34,19 @@ export function processInterrupts(target: NodeJS.Process = process): Interrupts 
 
 export const ABANDONED: unique symbol = Symbol("abandoned");
 
+/** Why a command is asked to stop from outside it: Ctrl+C, the console's input ending (I1, I4), or its terminal output failing (U5). */
+export type StopCause = "interrupted" | "input_closed" | "input_error" | "output_error" | "output_timeout";
+
 /**
  * Ctrl+C for one command, from the moment it is chosen until its result has
- * been written: an interruption in any part of it is the command's.
+ * been written: an interruption in any part of it is the command's. The
+ * console can also stop it when its input ends (I4).
  */
 export class CommandInterruption {
   #interrupted = false;
   #abandoned = false;
-  readonly #handlers: (() => void)[] = [];
+  #stopped: StopCause | null = null;
+  readonly #handlers: ((cause: StopCause) => void)[] = [];
   /**
    * The waits under way, each ended by the second interruption. A wait leaves
    * once its work settles, so what is kept grows with the waits at one time,
@@ -59,7 +64,7 @@ export class CommandInterruption {
         return;
       }
       this.#interrupted = true;
-      for (const handler of [...this.#handlers]) handler();
+      this.stop("interrupted");
     });
   }
 
@@ -72,14 +77,26 @@ export class CommandInterruption {
     return this.#abandoned;
   }
 
+  /** The cause the command was first asked to stop with, or null. */
+  get stopped(): StopCause | null {
+    return this.#stopped;
+  }
+
+  /** Asks the command to stop with `cause`: only the first ask reaches its handlers. */
+  stop(cause: StopCause): void {
+    if (this.#stopped !== null) return;
+    this.#stopped = cause;
+    for (const handler of [...this.#handlers]) handler(cause);
+  }
+
   /**
-   * Calls `handler` at the first interruption, or now if it has arrived
-   * already; the function returned removes it, as a command does once its own
-   * work is over.
+   * Calls `handler` at the first ask to stop, or now if it has come already;
+   * the function returned removes it, as a command does once its own work is
+   * over.
    */
-  onInterrupt(handler: () => void): () => void {
+  onInterrupt(handler: (cause: StopCause) => void): () => void {
     this.#handlers.push(handler);
-    if (this.#interrupted) handler();
+    if (this.#stopped !== null) handler(this.#stopped);
     return () => {
       const index = this.#handlers.indexOf(handler);
       if (index >= 0) this.#handlers.splice(index, 1);

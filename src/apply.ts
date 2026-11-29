@@ -24,9 +24,9 @@ import {
 import { readBounded, type BoundedRead } from "./bounded-file.js";
 import { SETTING_BINDINGS } from "./cli/settings.js";
 import { CommandRun, type Outcome } from "./command-run.js";
-import { connect, disconnect, type VerifiedDevice } from "./connect.js";
+import { onConnection, type ConsoleCommand, type VerifiedDevice } from "./connect.js";
 import { ABANDONED } from "./interrupts.js";
-import { addonFailure, failure, laterFailure } from "./messages.js";
+import { failure, laterFailure } from "./messages.js";
 import { AddonTransport } from "./native/transport.js";
 import { baseExitCode, EXIT, type CauseCode, type ResultError } from "./result.js";
 import { targetText, type SettingIo, type SharedRun } from "./setting.js";
@@ -161,9 +161,9 @@ export class ApplyCommand {
     const since = run.mark();
     // A Ctrl+C reaches every operation on the connection, the lock guard's registration included (U5), while this
     // application runs; a command file's later Ctrl+C is its later line's.
-    const unsubscribe = run.interruption.onInterrupt(() => {
-      context.cancel("interrupted");
-      transport.cancelAll("interrupted");
+    const unsubscribe = run.interruption.onInterrupt((cause) => {
+      context.cancel(cause);
+      transport.cancelAll(cause);
     });
     try {
       if (shared !== null) {
@@ -192,8 +192,8 @@ export class ApplyCommand {
     const applied = await run.interruption.race(applyCurrent(context, plan, { guard, dryRun: this.dryRun, ...(pending === undefined ? {} : { pending }) }));
     if (applied === ABANDONED) return;
     this.#applied = applied;
-    // The cancellation a Ctrl+C asked for is that Ctrl+C, already the stop.
-    const asked = (code: string) => code === "interrupted" && run.interruption.interrupted;
+    // The cancellation a Ctrl+C or the console's ended input asked for is already the stop.
+    const asked = (code: string) => code === run.interruption.stopped;
     // The import's own stop, a cause found after it, then the rate observation's failed release, each once (E3):
     // the release is told apart from the stop by where it failed, not by its code. The import returns once it has
     // released its rate observation, after a Ctrl+C that came meanwhile: what it met before that Ctrl+C
@@ -304,31 +304,25 @@ export interface ApplyRequest {
   readonly arguments: ReadonlyMap<string, string | true>;
 }
 
-/** Runs one one-shot `settings apply` and returns its exit code. */
-export async function runApply(io: SettingIo, request: ApplyRequest, json: boolean): Promise<number> {
-  const run = new CommandRun(io.diagnostics, io.interruption);
+/** Runs one `settings apply` and returns its exit code: on its own connection, or the console's (`within`). */
+export async function runApply(io: SettingIo, request: ApplyRequest, json: boolean, within: ConsoleCommand = {}): Promise<number> {
+  const { held } = within;
+  const run = within.run ?? new CommandRun(io.diagnostics, io.interruption);
   const apply = new ApplyCommand(request.file, request.arguments.has("dry-run"));
   if (apply.refusal !== null) run.stop(apply.refusal);
   // The file is read and its structure checked before any device is involved.
   if (run.first() === null) await apply.capture(run);
-  const check = run.first() === null ? io.addon() : null;
-  if (check !== null && !check.ok) run.stop(addonFailure(check.problem));
-  else if (check !== null && run.first() === null) {
-    const deviceId = request.arguments.get("device");
-    const connected = await connect(run, io.diagnostics, check.addon, typeof deviceId === "string" ? deviceId : undefined, io.listPort);
-    if (connected !== null) {
-      apply.device = connected.device;
-      if (run.first() === null) {
-        const { connection, notifications } = connected.opened;
-        await run.note("execution", "started");
-        const executing = run.mark();
-        // The plan is the execution's first part: built for the connected model, before any request of its own.
-        apply.plan(run, connected.device.model);
-        await apply.execute(run, new AddonTransport(connection, notifications), null);
-        await run.ended("execution", executing);
-      }
-      await disconnect(run, connected);
-    }
-  }
+  const deviceId = request.arguments.get("device");
+  await onConnection(run, { ...io, ...(held === undefined ? {} : { held }) }, typeof deviceId === "string" ? deviceId : undefined, async (connected) => {
+    apply.device = connected.device;
+    if (run.first() !== null) return;
+    const { connection, notifications } = connected.opened;
+    await run.note("execution", "started");
+    const executing = run.mark();
+    // The plan is the execution's first part: built for the connected model, before any request of its own.
+    apply.plan(run, connected.device.model);
+    await apply.execute(run, new AddonTransport(connection, notifications), null);
+    await run.ended("execution", executing);
+  });
   return run.finish(io.stdout, json, apply.command, (error) => apply.outcome(error), (error) => apply.exit(error));
 }

@@ -274,12 +274,18 @@ impl Task for OpenTask {
         // The handler is installed before any request can be submitted, so no
         // device command races it (K37).
         let handler = Some(self.delivery.handler());
-        let opened =
-            match connection::open_with(port, &self.device_id, &options, &self.control, handler) {
-                Ok(opened) => Arc::new(opened),
-                // A failed open owns nothing afterwards (K37).
-                Err(link) => return Ok(Err((link.failure, Cleanup::COMPLETE))),
-            };
+        let opened = match connection::open_ending(
+            port,
+            &self.device_id,
+            &options,
+            &self.control,
+            handler,
+            self.delivery.end_handler(),
+        ) {
+            Ok(opened) => Arc::new(opened),
+            // A failed open owns nothing afterwards (K37).
+            Err(link) => return Ok(Err((link.failure, Cleanup::COMPLETE))),
+        };
         // A firm_list the version cannot be read from refuses the connection
         // with invalid_response (D15-B under R1-F-A); it is closed here, so
         // the failed open owns nothing, and its cleanup is what that close
@@ -332,9 +338,10 @@ impl Task for OpenTask {
 
 /// Opens the unit `deviceId` that `control`'s discovery found online, and
 /// verifies its identity on the operational connection (N2, K4). Its
-/// notification batches go to `handlers.notifications`.
+/// notification batches go to `handlers.notifications`, and its own end, once,
+/// to `handlers.ended`.
 #[napi(
-    ts_args_type = "deviceId: string, control: Control, handlers: { notifications: (batch: unknown) => void }"
+    ts_args_type = "deviceId: string, control: Control, handlers: { notifications: (batch: unknown) => void; ended: (cause: string) => void }"
 )]
 pub fn open_connection(
     device_id: String,
