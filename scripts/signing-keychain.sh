@@ -30,7 +30,7 @@ security create-keychain -p "${password}" "${keychain}"
 security set-keychain-settings -lut 21600 "${keychain}"
 security unlock-keychain -p "${password}" "${keychain}"
 security import "${certificate}" -k "${keychain}" -f pkcs12 -P "${MACOS_SIGNING_CERT_PASSWORD}" -T /usr/bin/codesign
-security set-key-partition-list -S apple-tool:,apple: -s -k "${password}" "${keychain}" > /dev/null
+security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${password}" "${keychain}" > /dev/null
 
 # This keychain first, then the user's own, which hold the system's intermediates.
 searched=("${keychain}")
