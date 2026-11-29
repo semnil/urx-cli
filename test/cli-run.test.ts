@@ -345,6 +345,31 @@ describe("a Ctrl+C, or a failed write, while the output is written (E1, O14, U5)
     }
   });
 
+  it("keep a failed line's own exit when the summary cannot be written, and exit 6 for a failure of the run itself after a success (E1)", async () => {
+    const closed = () => Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+    const knob = 'knob assignment set --bank 2 --knob c --function Monitor --parameter1 "Monitor 2" --parameter2 Level\n';
+    const cases = [
+      // The line's second write refused after its first was accepted: a partial success of its own.
+      [{ writeResponses: { "/vd/parameters/771:0:6": 400 } }, knob, 6],
+      // Its first write refused: nothing was accepted.
+      [{ writeResponse: 400 }, knob, 4],
+      // Both lines succeeded, then the guard's release failed: a failure of the run after a success.
+      [{ parameters, registrationResponses: { [`${LOCK}?operation=unregist`]: 404 } }, "channel on set --channel 1 --value on\nchannel on get --channel 2\n", 6],
+    ] as const;
+    for (const [settings, text, exit] of cases) {
+      for (const summaryFails of [false, true]) {
+        const at = await unit(settings as Partial<PeerUnit>);
+        const lines = text.split("\n").length - 1;
+        const run = await urx(["run", file(text), "--json"], at.listPort, { stdout: (_chunk, index) => (summaryFails && index === lines ? closed() : null) });
+        expect(run.exit, `${exit} ${summaryFails}`).toBe(exit);
+        if (summaryFails) expect(run.stderr, `${exit}`).toContain("output_error");
+        else expect(records(run.stdout).at(-1)?.type, `${exit}`).toBe("summary");
+        await at.close();
+        peer = undefined;
+      }
+    }
+  });
+
   it("cancel the connection's operations once at a Ctrl+C, however many lines ran before it (U5)", async () => {
     const at = await unit({ parameters, holdReads: ["/vd/parameters/140:0:2"] });
     const { AddonTransport } = (await import(new URL("native/transport.js", dist).href)) as typeof import("../src/native/transport.js");
