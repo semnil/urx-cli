@@ -1,5 +1,8 @@
 # urx-cli
 
+[![CI](https://github.com/semnil/urx-cli/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/semnil/urx-cli/actions/workflows/ci.yml)
+[![テストのカバレッジ](https://codecov.io/gh/semnil/urx-cli/branch/main/graph/badge.svg)](https://codecov.io/gh/semnil/urx-cli)
+
 [English](README.md)
 
 `urx` コマンド。つないだ YAMAHA URX22・URX44・URX44V を、端末やスクリプトから操作し、今の状態を調べる。機器の定義と Device Center との通信は [urx-device](https://github.com/semnil/urx-device) のものを使い、`vendor/urx-device` に固定した Git サブモジュール (別のリポジトリの特定のコミットを取り込む仕組み) として取り込む。

@@ -50,7 +50,25 @@ jobs:
         timeout-minutes: 10
       - run: pnpm build:native
         timeout-minutes: 10
+      # macOS measures the coverage the `coverage` job uploads; Windows runs the same tests
+      # without it.
+      - run: pnpm test:coverage
+        if: runner.os == 'macOS'
       - run: pnpm test
+        if: runner.os != 'macOS'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'macOS'
+        timeout-minutes: 5
+        # As the upload in the `coverage` job: a lost report fails a pull request, and a push to
+        # main carries on with the checks after it.
+        continue-on-error: ${{ github.event_name != 'pull_request' }}
+        with:
+          name: coverage-macos
+          path: coverage/lcov.info
+          if-no-files-found: error
+          # GitHub re-runs a failed job up to 30 days after the run, and a re-run of the
+          # `coverage` job alone takes this report from the run, not a new one.
+          retention-days: 30
       # The release build exports the commit under test and builds it again there.
       - run: pnpm build:release
         timeout-minutes: 15
@@ -136,17 +154,56 @@ jobs:
   # The one context the main ruleset requires (.github/required-checks.json).
   # `if: always()` keeps it from being skipped when a job it needs fails: a
   # skipped required check reports success.
-  ci-required:
+  # The upload to Codecov, apart from the jobs that install, build and test, so the OIDC
+  # token Codecov's tokenless upload exchanges is requested by no job that runs the
+  # project's dependencies or code.
+  coverage:
     needs: [typescript]
+    runs-on: ubuntu-latest
+    # A failure anywhere in this job fails a pull request, where `ci-required` requires it,
+    # and leaves a push to main's run green, as its upload step does.
+    continue-on-error: ${{ github.event_name != 'pull_request' }}
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 15
+    steps:
+      # The uploader matches the report's paths against the checked-out tree.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        timeout-minutes: 5
+        with:
+          name: coverage-macos
+          path: coverage-reports
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        timeout-minutes: 5
+        # On a pull request a failed upload fails the job, so the run that lost it is red: an
+        # upload that never arrives leaves `codecov/project` unreported, which nothing else
+        # shows. On a push to main no merge waits for it, and the run stays green.
+        continue-on-error: ${{ github.event_name != 'pull_request' }}
+        with:
+          disable_search: true
+          fail_ci_if_error: true
+          files: ./coverage-reports/lcov.info
+          flags: typescript
+          name: typescript-macos
+          use_oidc: true
+
+  ci-required:
+    needs: [typescript, coverage]
     if: always()
     runs-on: ubuntu-latest
     permissions: {}
     timeout-minutes: 5
     steps:
       - name: Fail unless every job passed
-        if: needs.typescript.result != 'success'
+        # The coverage job's result is a merge condition on a pull request alone, as its upload is.
+        if: needs.typescript.result != 'success' || (github.event_name == 'pull_request' && needs.coverage.result != 'success')
         env:
           TYPESCRIPT: ${{ needs.typescript.result }}
+          COVERAGE: ${{ needs.coverage.result }}
         run: |
-          echo "::error::CI did not pass — typescript=${TYPESCRIPT}"
+          echo "::error::CI did not pass — typescript=${TYPESCRIPT} coverage=${COVERAGE}"
           exit 1
