@@ -73,6 +73,8 @@ type Target =
   | { readonly bus: string; readonly side: "left" | "right" }
   | { readonly bus: string; readonly band: string }
   | { readonly bus: string; readonly effect: string; readonly parameter: string }
+  | { readonly bus: string; readonly effect: string; readonly parameter: string; readonly band: string }
+  | { readonly channel: number; readonly effect: string; readonly parameter: string }
   | { readonly bus: string; readonly side: "left" | "right"; readonly band: string }
   | { readonly output: string }
   | { readonly output: string; readonly side: "left" | "right" }
@@ -199,11 +201,15 @@ function targetOf(request: SettingRequest): Target | ResultError {
 const sourceTokensOf = (setting: SettingBinding["setting"]): readonly string[] =>
   Object.keys((settingDefinitions[setting].rule as { readonly sources?: Readonly<Record<string, unknown>> }).sources ?? {});
 
-/** How a person reads a target: `input 1`, `source aux`, `channel 5 left`, `channel 1 band low`, `send channel-1 to mix-1`, `bus fx-1`. */
+/** How a person reads a target: `input 1`, `source aux`, `channel 5 left`, `channel 1 band low`, `send channel-1 to mix-1`, `bus fx-1`, `bus stereo multi-band-comp attack band low`. */
 export function targetText(target: Target): string {
   if ("input" in target) return `input ${target.input}`;
   if ("destination" in target) return `send ${target.source} to ${target.destination}`;
-  if ("parameter" in target) return `bus ${target.bus} ${target.effect} ${target.parameter}`;
+  // An effect parameter's holder, an FX return's or an Insert-FX holder's, then its band where it names one.
+  if ("parameter" in target) {
+    if ("channel" in target) return `channel ${target.channel} ${target.effect} ${target.parameter}`;
+    return `bus ${target.bus} ${target.effect} ${target.parameter}${"band" in target ? ` band ${target.band}` : ""}`;
+  }
   if ("bus" in target) return `bus ${target.bus}${"side" in target ? ` ${target.side}` : ""}${"band" in target ? ` band ${target.band}` : ""}`;
   if ("output" in target) return `output ${target.output}${"side" in target ? ` ${target.side}` : ""}`;
   if ("track" in target) return `track ${target.track}`;
@@ -736,7 +742,7 @@ function lacksEverywhere(binding: SettingBinding, target: Target): boolean {
     const to = target.destination.startsWith("fx-") ? "fx" : "mix";
     return !(rule.routes ?? []).some((route) => from.includes(route.from) && route.to === to);
   }
-  if (binding.target === "fx-parameter" && "parameter" in target) {
+  if (binding.target === "fx-parameter" && "parameter" in target && "bus" in target) {
     const fx = fxRuleOfSetting(binding.setting);
     const effect = fx !== undefined && Object.hasOwn(fx.effects, target.effect) ? fx.effects[target.effect] : undefined;
     return (

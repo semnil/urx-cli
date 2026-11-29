@@ -13,6 +13,7 @@ import {
   type ContextStopsRule,
   type DecimalValue,
   type FxParameterRule,
+  type InsertEffectRule,
   type Model,
   type SettingId,
   type ValueRule,
@@ -480,6 +481,16 @@ export function fxValueRuleOf(setting: SettingId, effect: string | undefined, pa
   const rule = fxRuleOfSetting(setting);
   if (rule === undefined || effect === undefined || parameter === undefined || !Object.hasOwn(rule.effects, effect)) return undefined;
   const fields = rule.effects[effect]?.parameters ?? {};
+  const field = Object.hasOwn(fields, parameter) ? fields[parameter] : undefined;
+  return isSupported(field?.value) ? field?.value : undefined;
+}
+
+/** The value rule of an Insert-FX effect parameter at `effect`, where that effect has it (F06-P-A). */
+export function insertValueRuleOf(setting: SettingId, effect: string | undefined, parameter: string | undefined): Supported | undefined {
+  const rule = settingDefinitions[setting].rule as { readonly target?: string; readonly effects?: Readonly<Record<string, InsertEffectRule | undefined>> };
+  const effects = rule.effects ?? {};
+  if (rule.target !== "insert-parameter" || effect === undefined || parameter === undefined || !Object.hasOwn(effects, effect)) return undefined;
+  const fields = effects[effect]?.parameters ?? {};
   const field = Object.hasOwn(fields, parameter) ? fields[parameter] : undefined;
   return isSupported(field?.value) ? field?.value : undefined;
 }
