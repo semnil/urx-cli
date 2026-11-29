@@ -5,9 +5,11 @@
 
 import {
   FX_RETURN_RULES,
+  INSERT_FX_PARAMETER_RULES,
   MONO_CHANNELS,
   settingDefinitions,
   STEREO_CHANNELS,
+  type InsertEffectRule,
   type Model,
 } from "@urx/device-control/catalog";
 import { operationFailureOf, PHASES, settingHandlers, validateSetting } from "@urx/device-control/operations";
@@ -148,6 +150,22 @@ export function currentOf(model: Model, overrides: Readonly<Record<string, numbe
       if (field === undefined) continue;
       const codec = field.value.kind === "context-stops" ? undefined : codecOf(field.value);
       put(params, array, 0, field.slot, codec === undefined ? 0 : (CANDIDATES.find((raw) => codec.decode(`${raw}`) !== undefined) as number));
+    }
+  }
+  // Every engine array an Insert-FX effect can use, at a decodable stored value per slot: Guitar (697) in Clean's
+  // layout, Pitch Fix (701), the input Compander (689), and the output dynamics (693) in the Multi-band compressor's.
+  for (const [effect, setting] of [
+    ["clean", "channel.insert-fx.parameter"],
+    ["pitch-fix", "channel.insert-fx.parameter"],
+    ["compander-h", "channel.insert-fx.parameter"],
+    ["multi-band-comp", "bus.insert-fx.parameter"],
+  ] as const) {
+    const engine: InsertEffectRule | undefined = (INSERT_FX_PARAMETER_RULES[setting].effects as Readonly<Record<string, InsertEffectRule | undefined>>)[effect];
+    for (const field of Object.values(engine?.parameters ?? {})) {
+      if (field === undefined) continue;
+      const codec = codecOf(field.value);
+      const raw = CANDIDATES.find((each) => codec.decode(`${each}`) !== undefined) as number;
+      for (const slot of "bands" in field ? Object.values(field.bands) : [field.slot]) put(params, engine?.engine as number, 0, slot as number, raw);
     }
   }
   put(params, 766, 0, 0, 48000);

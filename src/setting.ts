@@ -15,12 +15,12 @@ import {
   settingHandlers,
   validateSetting,
   writeSetting,
+  type AffectedConditions,
   type CompositeReadProgress,
   type CompositeStep,
   type OperationFailure,
   type PendingEffects,
   type Reading,
-  type UnverifiedCondition,
   type VerifiedPlan,
   type WritePlan,
   type WriteProgress,
@@ -73,6 +73,8 @@ type Target =
   | { readonly bus: string; readonly side: "left" | "right" }
   | { readonly bus: string; readonly band: string }
   | { readonly bus: string; readonly effect: string; readonly parameter: string }
+  | { readonly bus: string; readonly effect: string; readonly parameter: string; readonly band: string }
+  | { readonly channel: number; readonly effect: string; readonly parameter: string }
   | { readonly bus: string; readonly side: "left" | "right"; readonly band: string }
   | { readonly output: string }
   | { readonly output: string; readonly side: "left" | "right" }
@@ -199,11 +201,15 @@ function targetOf(request: SettingRequest): Target | ResultError {
 const sourceTokensOf = (setting: SettingBinding["setting"]): readonly string[] =>
   Object.keys((settingDefinitions[setting].rule as { readonly sources?: Readonly<Record<string, unknown>> }).sources ?? {});
 
-/** How a person reads a target: `input 1`, `source aux`, `channel 5 left`, `channel 1 band low`, `send channel-1 to mix-1`, `bus fx-1`. */
+/** How a person reads a target: `input 1`, `source aux`, `channel 5 left`, `channel 1 band low`, `send channel-1 to mix-1`, `bus fx-1`, `bus stereo multi-band-comp attack band low`. */
 export function targetText(target: Target): string {
   if ("input" in target) return `input ${target.input}`;
   if ("destination" in target) return `send ${target.source} to ${target.destination}`;
-  if ("parameter" in target) return `bus ${target.bus} ${target.effect} ${target.parameter}`;
+  // An effect parameter's holder, an FX return's or an Insert-FX holder's, then its band where it names one.
+  if ("parameter" in target) {
+    if ("channel" in target) return `channel ${target.channel} ${target.effect} ${target.parameter}`;
+    return `bus ${target.bus} ${target.effect} ${target.parameter}${"band" in target ? ` band ${target.band}` : ""}`;
+  }
   if ("bus" in target) return `bus ${target.bus}${"side" in target ? ` ${target.side}` : ""}${"band" in target ? ` band ${target.band}` : ""}`;
   if ("output" in target) return `output ${target.output}${"side" in target ? ` ${target.side}` : ""}`;
   if ("track" in target) return `track ${target.track}`;
@@ -245,7 +251,7 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
  */
 export interface SharedRun {
   guard(): Promise<ConsoleLockGuard | null>;
-  readonly affected?: ReadonlySet<UnverifiedCondition>;
+  readonly affected?: AffectedConditions;
   /** A dry run's earlier unsent writes, for a settings application to read and add its own steps to (O13). */
   readonly pending?: PendingEffects;
 }
@@ -736,7 +742,7 @@ function lacksEverywhere(binding: SettingBinding, target: Target): boolean {
     const to = target.destination.startsWith("fx-") ? "fx" : "mix";
     return !(rule.routes ?? []).some((route) => from.includes(route.from) && route.to === to);
   }
-  if (binding.target === "fx-parameter" && "parameter" in target) {
+  if (binding.target === "fx-parameter" && "parameter" in target && "bus" in target) {
     const fx = fxRuleOfSetting(binding.setting);
     const effect = fx !== undefined && Object.hasOwn(fx.effects, target.effect) ? fx.effects[target.effect] : undefined;
     return (
@@ -750,16 +756,14 @@ function lacksEverywhere(binding: SettingBinding, target: Target): boolean {
   return false;
 }
 
-/** A write gate of the shared rule: every model, none, some models, or a send's measured instances by model. */
-type WriteGate = boolean | readonly string[] | Readonly<Record<string, readonly (readonly [number, number])[]>>;
+/** A write gate of the shared rule: every model, none, or some models. */
+type WriteGate = boolean | readonly string[];
 
-/** Whether `gate` defines a write on `model`, for a send's instance `y` to destination `number` where it lists instances. */
-function writesOn(gate: WriteGate | null | undefined, model: Model, y?: number, number?: number): boolean {
+/** Whether `gate` defines a write on `model`. */
+function writesOn(gate: WriteGate | null | undefined, model: Model): boolean {
   if (gate === true) return true;
   if (gate === false || gate === null || gate === undefined) return false;
-  if (Array.isArray(gate)) return gate.includes(model);
-  const pairs = (gate as Readonly<Record<string, readonly (readonly [number, number])[]>>)[model] ?? [];
-  return pairs.some(([each, at]) => each === y && at === number);
+  return gate.includes(model);
 }
 
 /**
@@ -794,14 +798,12 @@ function writesNowhere(binding: SettingBinding, target: Target): boolean {
   }
   if (binding.target === "send" && "destination" in target) {
     const to = target.destination.startsWith("fx-") ? "fx" : "mix";
-    const number = Number(target.destination.slice(-1));
     return MODELS.every((model) => {
-      // The source's kind and index on this model: a channel by its list, an FX return by its number.
+      // The source's kind on this model: a channel by its list, an FX return by its number.
       const channel = target.source.startsWith("channel-") ? channelIndex(model, Number(target.source.slice("channel-".length))) : undefined;
       const from = target.source.startsWith("fx-") ? "fx" : channel?.kind;
-      const y = target.source.startsWith("fx-") ? Number(target.source.slice("fx-".length)) - 1 : channel?.index;
       const route = (rule.routes ?? []).find((each) => each.from === from && each.to === to);
-      return route === undefined || !writesOn(route.write, model, y, number);
+      return route === undefined || !writesOn(route.write, model);
     });
   }
   return false;

@@ -8,10 +8,12 @@ import {
   isDecimalValue,
   MODELS,
   settingDefinitions,
+  STEREO_CHANNELS,
   type ChannelName,
   type ContextStopsRule,
   type DecimalValue,
   type FxParameterRule,
+  type InsertEffectRule,
   type Model,
   type SettingId,
   type ValueRule,
@@ -27,12 +29,12 @@ const SENTINEL_STATES: Readonly<Record<string, string>> = {
 
 /** The rule kinds this CLI reads and shows; others are bound with their settings. */
 type Supported =
-  | Extract<ValueRule, { kind: "switch" | "choice" | "grid" | "stops" | "text-index" | "port-choice" | "selector" | "name" | "numeric-set" | "flag" }>
+  | Extract<ValueRule, { kind: "switch" | "choice" | "grid" | "stops" | "text-index" | "port-choice" | "selector" | "name" | "numeric-set" | "flag" | "stereo-selection" }>
   | ContextStopsRule;
 
 type Selector = Extract<ValueRule, { kind: "selector" }>;
 
-const SUPPORTED: ReadonlySet<string> = new Set(["switch", "choice", "grid", "stops", "text-index", "port-choice", "selector", "name", "context-stops", "numeric-set", "flag"]);
+const SUPPORTED: ReadonlySet<string> = new Set(["switch", "choice", "grid", "stops", "text-index", "port-choice", "selector", "name", "context-stops", "numeric-set", "flag", "stereo-selection"]);
 
 export function isSupported(rule: ValueRule | ContextStopsRule | undefined): rule is Supported {
   return rule !== undefined && SUPPORTED.has(rule.kind);
@@ -159,6 +161,9 @@ export function parseValue(rule: Supported, text: string): unknown {
     case "name":
       // The exact text, an empty one included: urx-device checks its length and characters and never changes it (F03-K).
       return text;
+    case "stereo-selection":
+      // A fixed stereo channel and side as its token: urx-device maps it on the model, or refuses it (F13-L).
+      return text;
     case "flag":
       // A read-only integer flag (F12-I): no command writes it.
       return undefined;
@@ -197,7 +202,7 @@ export interface NumericJson {
  * O6 numbers otherwise (a preset number with no unit).
  */
 export function valueJson(rule: Supported, value: unknown): unknown {
-  if (rule.kind === "switch" || rule.kind === "flag" || rule.kind === "choice" || rule.kind === "port-choice" || rule.kind === "selector") return value;
+  if (rule.kind === "switch" || rule.kind === "flag" || rule.kind === "choice" || rule.kind === "port-choice" || rule.kind === "selector" || rule.kind === "stereo-selection") return value;
   if (rule.kind === "name") return typeof value === "string" ? value : nameReadingJson(value as ChannelName);
   if (typeof value === "string") return { value: null, state: SENTINEL_STATES[value] ?? value, unit: rule.unit } satisfies NumericJson;
   if (isDecimalValue(value)) return { value: rawNumber(value.decimal), state: "finite", unit: rule.unit } satisfies NumericJson;
@@ -231,7 +236,7 @@ export const quoted = (text: string): string => `"${escapeForDisplay(text.replac
 /** `value` for a person: on/off, the choice or source, a quoted name, or the number with its unit; a special value as its name. */
 export function valueText(rule: Supported, value: unknown): string {
   if (rule.kind === "switch" || rule.kind === "flag") return value === true ? "on" : "off";
-  if (rule.kind === "choice" || rule.kind === "port-choice" || rule.kind === "selector") return String(value);
+  if (rule.kind === "choice" || rule.kind === "port-choice" || rule.kind === "selector" || rule.kind === "stereo-selection") return String(value);
   if (rule.kind === "name") {
     if (typeof value === "string") return quoted(value);
     const name = value as ChannelName;
@@ -300,6 +305,13 @@ export function ruleHelp(rule: Supported): { readonly value: string; readonly pl
       };
     case "selector":
       return { value: selectorHelp(rule), placeholder: tokensPlaceholder(selectorTokens(rule)) };
+    case "stereo-selection": {
+      const byModel = MODELS.map((model) => `${STEREO_CHANNELS[model].join(", ")} on ${model}`);
+      return {
+        value: `channel-N-left or channel-N-right, where N is a fixed stereo channel by its first number: ${byModel.join("; ")}; a read can also be ${rule.unmapped}`,
+        placeholder: "channel-<n>-left|right",
+      };
+    }
     case "name":
       return {
         value: `A name of up to ${rule.maxCodePoints} characters (Unicode code points), sent exactly as given, its spaces included; an empty value sets an empty name, and a control character is refused`,
@@ -469,6 +481,16 @@ export function fxValueRuleOf(setting: SettingId, effect: string | undefined, pa
   const rule = fxRuleOfSetting(setting);
   if (rule === undefined || effect === undefined || parameter === undefined || !Object.hasOwn(rule.effects, effect)) return undefined;
   const fields = rule.effects[effect]?.parameters ?? {};
+  const field = Object.hasOwn(fields, parameter) ? fields[parameter] : undefined;
+  return isSupported(field?.value) ? field?.value : undefined;
+}
+
+/** The value rule of an Insert-FX effect parameter at `effect`, where that effect has it (F06-P-A). */
+export function insertValueRuleOf(setting: SettingId, effect: string | undefined, parameter: string | undefined): Supported | undefined {
+  const rule = settingDefinitions[setting].rule as { readonly target?: string; readonly effects?: Readonly<Record<string, InsertEffectRule | undefined>> };
+  const effects = rule.effects ?? {};
+  if (rule.target !== "insert-parameter" || effect === undefined || parameter === undefined || !Object.hasOwn(effects, effect)) return undefined;
+  const fields = effects[effect]?.parameters ?? {};
   const field = Object.hasOwn(fields, parameter) ? fields[parameter] : undefined;
   return isSupported(field?.value) ? field?.value : undefined;
 }

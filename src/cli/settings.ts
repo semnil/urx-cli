@@ -146,6 +146,19 @@ const FOLLOW_USB_EFFECTS = `With it on, the USB host sets the sample rate and ca
 const RECORDER_SOURCE_EFFECTS =
   "Changing a track's source can affect what is recorded; an accepted write does not show that audio is recorded, or that the source is kept on a track beyond the track count";
 
+/** What a MIX type write can do on the device (F05-B-A): measured, its sends to the bus were reset. */
+const BUS_TYPE_EFFECTS = "A change can reset the sends to the bus on the device";
+
+/**
+ * What an EQ type write can do on the device (F07-G-A): measured, the EQ went
+ * off and the PEQ 1-knob level was reset; a MIX bus selecting Flex12 GEQ can
+ * turn its GEQ link off; a rate change past the catalog's limit reverts it.
+ */
+const EQ_TYPE_EFFECTS = [
+  "Selecting another type can turn the bus's EQ off and reset its PEQ 1-knob level on the device, and selecting flex12-geq on a MIX bus can turn its GEQ link off",
+  ...(GEQ_KHZ === null ? [] : ["; a rate above flex12-geq's limit reverts the bus to PEQ and clears its GEQ values"]),
+].join("");
+
 /** Every bound setting, in the order help lists them (F02-B, F03-G, F03-H to F03-K, F03-R, F04, F05, F06, then F07 and F08). */
 export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
   // The physical MIC/LINE jacks (F02-B): the jack, not a channel routed from it.
@@ -265,7 +278,7 @@ export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
   ruled(["bus", "on"], "bus.on", "bus", "A bus master on or off, apart from its effect's bypass and its STEREO assignment"),
   ruled(["bus", "fader"], "bus.fader", "bus", "A bus master fader level"),
   ruled(["bus", "balance"], "bus.balance", "bus", "A bus master balance, left to right"),
-  ruled(["bus", "type"], "bus.type", "bus", "The type of a MIX bus, vari or fixed"),
+  ruled(["bus", "type"], "bus.type", "bus", "The type of a MIX bus, vari or fixed", undefined, { effects: BUS_TYPE_EFFECTS }),
   ruled(["bus", "pan-link"], "bus.pan-link", "bus", "Pan Link of a MIX bus on or off; turning it on can move its send pans to the sources' pan or balance on the device"),
   ruled(["bus", "stereo-assign"], "bus.stereo-assign", "bus", "Whether a MIX or FX bus is assigned to STEREO, apart from its master on switch"),
   ruled(["bus", "name"], "bus.name", "bus", "A bus's name, a display value that never renames its --bus token"),
@@ -281,7 +294,7 @@ export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
   // An FX return's effect parameters (F06-F-A, F06-V-B): the bus's type is read first and must be the expected effect.
   ruled(["bus", "fx", "parameter"], "bus.fx.parameter", "fx-parameter", "A parameter of an FX bus's effect, once one read of the bus's type finds the expected effect"),
   // Output EQ and GEQ (F07-G-A): a GEQ write, and its dry run, reads the bus's EQ type first; nothing else does.
-  ruled(["bus", "eq", "type"], "bus.eq.type", "bus", "The type of a bus's output EQ, PEQ or Flex12 GEQ"),
+  ruled(["bus", "eq", "type"], "bus.eq.type", "bus", "The type of a bus's output EQ, PEQ or Flex12 GEQ", undefined, { effects: EQ_TYPE_EFFECTS }),
   ruled(["bus", "eq", "on"], "bus.eq.on", "bus", "A bus's output EQ on or off"),
   ruled(["bus", "geq", "on"], "bus.geq.on", "bus-side", "One side's GEQ of a bus on or off", GEQ_WRITE),
   ruled(["bus", "geq", "link"], "bus.geq.link", "bus", "How the two sides of a bus's GEQ are linked; linking can copy one side's settings to the other on the device", GEQ_WRITE),
@@ -498,7 +511,7 @@ export function sideOptional(setting: SettingId): boolean {
 interface SendRoute {
   readonly from: "mono" | "stereo" | "fx";
   readonly to: "mix" | "fx";
-  readonly write: boolean | readonly Model[] | Readonly<Record<string, readonly (readonly [number, number])[]>>;
+  readonly write: boolean | readonly Model[];
 }
 
 /** A send setting's shared rule: the tokens it reads, and its routes. */
@@ -542,18 +555,7 @@ export function sendDestinationHelp(setting: SettingId, verb: SettingVerb): stri
   };
   for (const route of routes) {
     if (route.write === true) add(MODELS, `${FROM[route.from]} to ${TO[route.to]}`);
-    else if (Array.isArray(route.write)) add(route.write as readonly Model[], `${FROM[route.from]} to ${TO[route.to]}`);
-    else if (typeof route.write === "object") {
-      for (const model of MODELS) {
-        const pairs = (route.write as Readonly<Record<string, readonly (readonly [number, number])[]>>)[model] ?? [];
-        // The source's index on the model: a mono or stereo channel's place in its list, or an FX return's number less one.
-        const source = (y: number) =>
-          route.from === "fx" ? `fx-${y + 1}` : `channel-${(route.from === "mono" ? MONO_CHANNELS : STEREO_CHANNELS)[model][y] as number}`;
-        const bySource = new Map<string, string[]>();
-        for (const [y, number] of pairs) bySource.set(source(y), [...(bySource.get(source(y)) ?? []), `${route.to}-${number}`]);
-        for (const [from, destinations] of bySource) add([model], `${from} to ${all(destinations)}`);
-      }
-    }
+    else if (route.write !== false) add(route.write, `${FROM[route.from]} to ${TO[route.to]}`);
   }
   const written = [...(everywhere.length === 0 ? [] : [`${all(everywhere)} on every model`]), ...[...some].map(([models, phrases]) => `${all(phrases)} on ${models}`)];
   const writes = written.length === 0 ? "A write is defined for no send" : `A write is defined for ${written.join("; ")}`;

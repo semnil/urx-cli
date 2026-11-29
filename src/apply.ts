@@ -30,7 +30,7 @@ import { failure, laterFailure } from "./messages.js";
 import { AddonTransport } from "./native/transport.js";
 import { baseExitCode, EXIT, type CauseCode, type ResultError } from "./result.js";
 import { targetText, type SettingIo, type SharedRun } from "./setting.js";
-import { addressRuleOf, fxValueRuleOf, isSupported, sameValue, valueJson, valueRuleOf, valueText } from "./values.js";
+import { addressRuleOf, fxValueRuleOf, insertValueRuleOf, isSupported, sameValue, valueJson, valueRuleOf, valueText } from "./values.js";
 
 /** What a file whose structure is refused shows, by its fault (F18-F-A): never its bytes or offsets. */
 const FAULTS: Readonly<Record<UrxfFault, string>> = {
@@ -60,10 +60,10 @@ const labelOf = (setting: SettingId, target: object): string => {
   return Object.keys(target).length === 0 ? name : `${name} (${targetText(target as Parameters<typeof targetText>[0])})`;
 };
 
-/** The value rule a step's values are shown with: its band's, its bus's or output's, its FX parameter's, or the setting's. */
+/** The value rule a step's values are shown with: its effect parameter's (Insert-FX or FX return), its band's, its bus's or output's, or the setting's. */
 function ruleOf(setting: SettingId, target: object) {
   const named = target as { readonly band?: string; readonly bus?: string; readonly output?: string; readonly effect?: string; readonly parameter?: string };
-  if (named.parameter !== undefined) return fxValueRuleOf(setting, named.effect, named.parameter);
+  if (named.parameter !== undefined) return insertValueRuleOf(setting, named.effect, named.parameter) ?? fxValueRuleOf(setting, named.effect, named.parameter);
   if (named.band !== undefined) return valueRuleOf(setting, named.band);
   return addressRuleOf(setting, named.bus ?? named.output) ?? valueRuleOf(setting);
 }

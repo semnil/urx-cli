@@ -11,7 +11,7 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { parseUrxf, type Model } from "@urx/device-control/catalog";
+import { INSERT_FX_PARAMETER_RULES, parseUrxf, type Model } from "@urx/device-control/catalog";
 import { planCurrent } from "@urx/device-control/operations";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { startPeer, type Peer, type PeerUnit } from "./device-center-peer.js";
@@ -165,7 +165,8 @@ describe("the file read once and checked before any device is involved (F18-F-A,
     expect(bytes.length).toBe(8 * 1024 * 1024);
     const at = await unit("URX22", deviceValuesOf(params));
     const run = await urx(["settings", "apply", file(bytes), "--json", "--dry-run"], at.listPort);
-    expect(run.stderr).toBe(FIRMWARE);
+    // System 1.5.0.1 is validated on URX22 (D15): nothing on stderr.
+    expect(run.stderr).toBe("");
     expect(run.exit).toBe(0);
   }, 60_000);
 });
@@ -230,6 +231,66 @@ describe("a dry run (O13, W3)", () => {
     expect(counts.unreached).toBeGreaterThan(0);
     const failedAt = stopped.findIndex((line) => / failed \(invalid_response\)$/.test(line));
     expect(stopped.slice(1, failedAt).every((line) => / would send |: unverified \(/.test(line))).toBe(true);
+  }, 60_000);
+});
+
+describe("the Insert-FX parameters an import applies (F18-X-A, F18-N-A)", () => {
+  type Step = { setting: string; target: Record<string, string | number>; requested: unknown; planned: unknown };
+  const PARAMETER = new Set(["channel.insert-fx.parameter", "bus.insert-fx.parameter"]);
+  // How a result names a step's target: its holder, effect and parameter, then its band where it names one.
+  const labelOf = (step: { setting: string; target: Record<string, string | number> }) => {
+    const { channel, bus, effect, parameter, band } = step.target;
+    const holder = channel === undefined ? `bus ${bus}` : `channel ${channel}`;
+    return `${step.setting} (${holder} ${effect} ${parameter}${band === undefined ? "" : ` band ${band}`})`;
+  };
+  const ruleOf = (step: Step) => {
+    const effects = INSERT_FX_PARAMETER_RULES[step.setting as keyof typeof INSERT_FX_PARAMETER_RULES].effects as Record<string, { parameters: Record<string, { value: { kind: string; unit?: string | null } }> }>;
+    return effects[step.target.effect as string]?.parameters[step.target.parameter as string]?.value;
+  };
+  // Clean on channel 1, Pitch Fix on channel 2 and the Multi-band compressor on STEREO.
+  const SELECTED = { "135:0:0": 256, "135:0:1": 512, "578:0:0": 1792 };
+
+  it("name each step's holder, effect, parameter and band, and show its value with the parameter's rule", async () => {
+    const params = currentOf("URX44", SELECTED);
+    const bytes = fileBytes(chunkBytes("CURRENT", params));
+    const at = await unit("URX44", deviceValuesOf(params));
+    const [result] = records((await urx(["settings", "apply", file(bytes), "--json", "--dry-run"], at.listPort)).stdout);
+    const steps = (result?.data.steps as Step[]).filter((step) => PARAMETER.has(step.setting));
+    expect(new Set(steps.map((step) => `${step.target.channel ?? step.target.bus} ${step.target.effect}`))).toEqual(new Set(["1 clean", "2 pitch-fix", "stereo multi-band-comp"]));
+    const lines = (await urx(["settings", "apply", file(bytes), "--dry-run"], at.listPort)).stdout.split("\n");
+    // Every step a line of its own: no two targets share a name.
+    expect(new Set(steps.map(labelOf)).size).toBe(steps.length);
+    for (const step of steps) {
+      const rule = ruleOf(step);
+      const line = lines.find((each) => each.startsWith(`${labelOf(step)}: would send `));
+      expect(line, labelOf(step)).toBeDefined();
+      const sent = (line as string).slice(`${labelOf(step)}: would send `.length).split(";")[0] as string;
+      // A switch as on/off, a choice as its token, and a number with its unit (O6).
+      if (rule?.kind === "switch") {
+        expect(typeof step.requested, labelOf(step)).toBe("boolean");
+        expect(sent, labelOf(step)).toBe(step.requested === true ? "on" : "off");
+      } else if (rule?.kind === "choice" || rule?.kind === "selector") {
+        expect(typeof step.requested, labelOf(step)).toBe("string");
+        expect(sent, labelOf(step)).toBe(step.requested);
+      } else {
+        expect(step.requested, labelOf(step)).toMatchObject({ unit: rule?.unit ?? null });
+        const unitText = rule?.unit === "ratio" ? ":1" : rule?.unit === undefined || rule.unit === null ? "" : ` ${rule.unit}`;
+        expect(sent.endsWith(unitText) || (rule?.unit === "ratio" && sent === "inf"), `${labelOf(step)}: ${sent}`).toBe(true);
+      }
+    }
+  }, 60_000);
+
+  it("name each omitted parameter's band, with the Multi-band compressor's 1-knob on", async () => {
+    // Slot 6 of the output dynamics engine is the Multi-band compressor's 1-knob On.
+    const params = currentOf("URX44", { ...SELECTED, "693:0:6": 1 });
+    const at = await unit("URX44", deviceValuesOf(params));
+    const bytes = fileBytes(chunkBytes("CURRENT", params));
+    const [result] = records((await urx(["settings", "apply", file(bytes), "--json", "--dry-run"], at.listPort)).stdout);
+    const omitted = (result?.data.omissions as { setting: string; target: Record<string, string | number>; reason: string }[]).filter((each) => each.setting === "bus.insert-fx.parameter");
+    expect(omitted.filter((each) => each.target.parameter === "attack").map((each) => each.target.band)).toEqual(["low", "mid", "high"]);
+    const lines = (await urx(["settings", "apply", file(bytes), "--dry-run"], at.listPort)).stdout.split("\n");
+    for (const each of omitted) expect(lines, labelOf(each)).toContain(`${labelOf(each)}: not applied (${each.reason})`);
+    expect(new Set(omitted.map(labelOf)).size).toBe(omitted.length);
   }, 60_000);
 });
 
@@ -461,7 +522,8 @@ describe("an apply line in a command file (F18-U-B, T2)", () => {
     file(fileBytes(chunkBytes("CURRENT", params)), "setup.urxf");
     const commands = file("channel fader get --channel 1\nsettings apply setup.urxf\nchannel fader get --channel 1\n", "commands.urx");
     const run = await urx(["run", commands, "--json"], at.listPort);
-    expect(run.stderr).toBe(FIRMWARE);
+    // System 1.5.0.1 is validated on URX22 (D15): nothing on stderr.
+    expect(run.stderr).toBe("");
     expect(run.exit).toBe(0);
     const lines = records(run.stdout);
     expect(lines.map((line) => [line.type, line.command, line.data.line ?? null])).toEqual([
