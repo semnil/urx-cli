@@ -21,7 +21,10 @@ name: Release
 # jobs between them hold no secret, and run every piece of third-party build
 # code (the pnpm packages, each crate's build script and procedural macros).
 # Each job hands the next one its output as an artifact, as a tar file where
-# the modes matter, since an artifact's files lose them.
+# the modes matter, since an artifact's files lose them. A signing job takes
+# what it is handed outside the checkout, a tar file only as one folder of
+# regular files (scripts/unpack-handoff.sh), so nothing a compile job packed
+# can replace the scripts it runs.
 #
 #   macos-compile         the release build, unsigned
 #   macos-sign-programs   signs the launcher, the addon and the removal tool
@@ -118,16 +121,16 @@ jobs:
           MACOS_NOTARIZATION_PASSWORD: ${{ secrets.MACOS_NOTARIZATION_PASSWORD }}
           MACOS_NOTARIZATION_TEAM_ID: ${{ secrets.MACOS_NOTARIZATION_TEAM_ID }}
         run: |
-          set=()
+          given=()
           for name in MACOS_SIGNING_CERT MACOS_SIGNING_CERT_PASSWORD MACOS_SIGNING_IDENTITY MACOS_NOTARIZATION_USERNAME MACOS_NOTARIZATION_PASSWORD MACOS_NOTARIZATION_TEAM_ID; do
-            if [[ -n "${!name}" ]]; then set+=("${name}"); fi
+            if [[ -n "${!name}" ]]; then given+=("${name}"); fi
           done
-          if (( ${#set[@]} == 6 )); then
+          if (( ${#given[@]} == 6 )); then
             echo 'signed=true' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if (( ${#set[@]} > 0 )); then
-            echo "::error::only ${set[*]} of the six macOS signing and notarization secrets are set"
+          if (( ${#given[@]} > 0 )); then
+            echo "::error::only ${given[*]} of the six macOS signing and notarization secrets are set"
             exit 1
           fi
           if [[ "${GITHUB_REF_TYPE}" == 'tag' ]]; then
@@ -250,7 +253,9 @@ jobs:
         with:
           name: macos-release
           path: ${{ runner.temp }}/handoff
-      - run: tar -xf "$RUNNER_TEMP/handoff/macos-release.tar"
+      # The file comes from a job that ran third-party build code: it is unpacked
+      # outside the checkout, as one folder of regular files, or the job fails.
+      - run: bash scripts/unpack-handoff.sh "$RUNNER_TEMP/handoff/macos-release.tar" dist-release "$RUNNER_TEMP/in"
       - name: Make the signing keychain
         if: needs.signing-material.outputs.signed == 'true'
         env:
@@ -261,8 +266,8 @@ jobs:
       - name: Sign the programs
         env:
           URX_SIGNING_IDENTITY: ${{ needs.signing-material.outputs.signed == 'true' && secrets.MACOS_SIGNING_IDENTITY || '-' }}
-        run: node scripts/sign-macos.mjs programs dist-release
-      - run: COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf "$RUNNER_TEMP/macos-release-signed.tar" dist-release
+        run: node scripts/sign-macos.mjs programs "$RUNNER_TEMP/in/dist-release"
+      - run: COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -C "$RUNNER_TEMP/in" -cf "$RUNNER_TEMP/macos-release-signed.tar" dist-release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         timeout-minutes: 5
         with:
@@ -292,6 +297,7 @@ jobs:
         with:
           name: macos-release-signed
           path: ${{ runner.temp }}/handoff
+      # Packed by a signing job from the folder it checked and signed.
       - run: tar -xf "$RUNNER_TEMP/handoff/macos-release-signed.tar"
       - name: Download the Node archive
         timeout-minutes: 5
@@ -334,7 +340,9 @@ jobs:
         with:
           name: macos-installer
           path: ${{ runner.temp }}/handoff
-      - run: tar -xf "$RUNNER_TEMP/handoff/macos-installer.tar"
+      # The file comes from a job that ran third-party build code: it is unpacked
+      # outside the checkout, as one folder of regular files, or the job fails.
+      - run: bash scripts/unpack-handoff.sh "$RUNNER_TEMP/handoff/macos-installer.tar" dist-installer "$RUNNER_TEMP/in"
       - name: Make the signing keychain
         if: needs.signing-material.outputs.signed == 'true'
         env:
@@ -345,8 +353,8 @@ jobs:
       - name: Sign urx-install
         env:
           URX_SIGNING_IDENTITY: ${{ needs.signing-material.outputs.signed == 'true' && secrets.MACOS_SIGNING_IDENTITY || '-' }}
-        run: node scripts/sign-macos.mjs installer dist-installer
-      - run: COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf "$RUNNER_TEMP/macos-installer-signed.tar" dist-installer
+        run: node scripts/sign-macos.mjs installer "$RUNNER_TEMP/in/dist-installer"
+      - run: COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -C "$RUNNER_TEMP/in" -cf "$RUNNER_TEMP/macos-installer-signed.tar" dist-installer
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         timeout-minutes: 5
         with:
@@ -376,6 +384,7 @@ jobs:
         with:
           name: macos-installer-signed
           path: ${{ runner.temp }}/handoff
+      # Packed by a signing job from the folder it checked and signed.
       - run: tar -xf "$RUNNER_TEMP/handoff/macos-installer-signed.tar"
       - run: node scripts/build-macos-distribution.mjs
         timeout-minutes: 10
@@ -410,7 +419,7 @@ jobs:
         timeout-minutes: 5
         with:
           name: macos-distribution
-          path: dist-macos
+          path: ${{ runner.temp }}/dist-macos
       - name: Make the signing keychain
         if: needs.signing-material.outputs.signed == 'true'
         env:
@@ -427,12 +436,12 @@ jobs:
           URX_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARIZATION_USERNAME }}
           URX_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARIZATION_PASSWORD }}
           URX_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARIZATION_TEAM_ID }}
-        run: node scripts/sign-macos.mjs image dist-macos
+        run: node scripts/sign-macos.mjs image "$RUNNER_TEMP/dist-macos"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         timeout-minutes: 5
         with:
           name: macos-distribution-signed
-          path: dist-macos/
+          path: ${{ runner.temp }}/dist-macos/
           if-no-files-found: error
           retention-days: 7
 

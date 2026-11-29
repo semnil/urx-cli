@@ -1,4 +1,4 @@
-import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -457,6 +457,17 @@ describe("the image step (K41, K20)", () => {
     const { folder, image, recovery } = distribution();
     const tools = fakeTools({ image, recovery });
     expect(() => signImage(folder, signer({ identity: IDENTITY, run: tools.run }), { run: tools.run })).toThrow("no notarization credentials were given");
+    expect(tools.calls).toEqual([]);
+  });
+
+  // Windows makes a link only with a privilege the tests do not have.
+  it.skipIf(process.platform === "win32")("takes the image and the ZIP only as regular files", () => {
+    const { folder, names } = distribution();
+    const linked = distribution();
+    rmSync(join(linked.folder, names.recovery));
+    symlinkSync(join(folder, names.recovery), join(linked.folder, names.recovery));
+    const tools = fakeTools({ image: linked.image, recovery: linked.recovery });
+    expect(() => signImage(linked.folder, signer({ identity: "-", run: tools.run }), { run: tools.run, report: quiet })).toThrow(`${join(linked.folder, names.recovery)} is not a regular file`);
     expect(tools.calls).toEqual([]);
   });
 

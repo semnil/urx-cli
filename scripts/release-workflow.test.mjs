@@ -16,7 +16,12 @@
 //     git configuration, restores no cache, uses no action but the checkout,
 //     setup-node and the artifact actions, runs no build, test or install, runs
 //     no node script but scripts/sign-macos.mjs and no bash script but
-//     scripts/signing-keychain.sh, and names a secret only in those steps;
+//     scripts/signing-keychain.sh and scripts/unpack-handoff.sh, and names a
+//     secret only in the keychain and signing steps;
+//   - a signing job takes what it is handed outside the checkout: it downloads
+//     into the runner's temporary folder, unpacks a tar file only with
+//     scripts/unpack-handoff.sh, and signs there, so nothing a compile job
+//     packed can replace the scripts it runs;
 //   - the macOS jobs hand their outputs on in order, each job needing the one
 //     before it and downloading the artifact it uploads, and `release`
 //     downloads the signed files and the Windows setup;
@@ -102,7 +107,12 @@ function exposures(workflow) {
       const run = commands(step.run);
       if (run.some((command) => BUILDS.test(command))) found.push(`${label} runs a build, a test or an install`);
       if (run.some((command) => /^node\b/.test(command) && !/^node scripts\/sign-macos\.mjs\s/.test(command))) found.push(`${label} runs a node script other than scripts/sign-macos.mjs`);
-      if (run.some((command) => /^(?:bash|sh|zsh)\b/.test(command) && command !== "bash scripts/signing-keychain.sh")) found.push(`${label} runs a shell script other than scripts/signing-keychain.sh`);
+      if (run.some((command) => /^(?:bash|sh|zsh)\b/.test(command) && command !== "bash scripts/signing-keychain.sh" && !/^bash scripts\/unpack-handoff\.sh "\$RUNNER_TEMP\/[^"]+" [a-z-]+ "\$RUNNER_TEMP\/[^"]+"$/.test(command))) {
+        found.push(`${label} runs a shell script other than scripts/signing-keychain.sh and scripts/unpack-handoff.sh into the temporary folder`);
+      }
+      if (run.some((command) => /^(?:\S*\/)?(?:bsd|gnu)?tar\b/.test(command) && /\s-[a-zA-Z]*x|\s--extract\b/.test(command))) found.push(`${label} unpacks a tar file itself`);
+      if (run.some((command) => /^node scripts\/sign-macos\.mjs\s/.test(command) && !/^node scripts\/sign-macos\.mjs \w+ "\$RUNNER_TEMP\//.test(command))) found.push(`${label} signs inside the checkout`);
+      if (action(step) === "actions/download-artifact" && !String(step.with?.path ?? "").startsWith("${{ runner.temp }}/")) found.push(`${label} downloads into the checkout`);
       const signs = run.length === 1 && (run[0] === "bash scripts/signing-keychain.sh" || /^node scripts\/sign-macos\.mjs\s/.test(run[0]));
       if (namesSecret(step) && !signs) found.push(`${label} holds a secret`);
     }
@@ -163,8 +173,13 @@ describe("the release workflow's signing material", () => {
     expect(exposures(mutated((w) => (stepOf(w, job, sign).run = "node scripts/build-macos-installer.mjs && node scripts/sign-macos.mjs programs dist-release")))).toContain(
       `${job} step 6 (Sign the programs) runs a node script other than scripts/sign-macos.mjs`,
     );
-    expect(exposures(mutated((w) => w.jobs[job].steps.splice(2, 0, { run: "bash scripts/other.sh" })))).toContain(`${job} step 3 (bash scripts/other.sh) runs a shell script other than scripts/signing-keychain.sh`);
-    expect(exposures(mutated((w) => (stepOf(w, job, (step) => step.run?.startsWith("tar -xf")).env = { CERT: "${{ secrets.MACOS_SIGNING_CERT }}" })))).toContain(`${job} step 4 (tar -xf "$RUNNER_TEMP/handoff/macos-release.tar") holds a secret`);
+    expect(exposures(mutated((w) => w.jobs[job].steps.splice(2, 0, { run: "bash scripts/other.sh" })))).toContain(
+      `${job} step 3 (bash scripts/other.sh) runs a shell script other than scripts/signing-keychain.sh and scripts/unpack-handoff.sh into the temporary folder`,
+    );
+    const unpackStep = (step) => step.run?.startsWith("bash scripts/unpack-handoff.sh");
+    expect(exposures(mutated((w) => (stepOf(w, job, unpackStep).env = { CERT: "${{ secrets.MACOS_SIGNING_CERT }}" })))).toContain(
+      `${job} step 4 (${WORKFLOW.jobs[job].steps[3].run.trim()}) holds a secret`,
+    );
     expect(exposures(mutated((w) => (stepOf(w, job, (step) => action(step) === "actions/checkout").with = { submodules: true, "persist-credentials": false })))).toContain(
       `${job} step 1 (${WORKFLOW.jobs[job].steps[0].uses}) checks out with submodules or keeps the token in the git configuration`,
     );
@@ -174,6 +189,28 @@ describe("the release workflow's signing material", () => {
     expect(exposures(mutated((w) => (stepOf(w, job, (step) => action(step) === "actions/setup-node").with.cache = "pnpm")))).toContain(`${job} step 2 (${WORKFLOW.jobs[job].steps[1].uses}) restores a cache`);
     expect(exposures(mutated((w) => w.jobs[job].steps.splice(2, 0, { uses: "swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0" })))).toContain(
       `${job} step 3 (swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0) uses an action a signing job does not`,
+    );
+  });
+
+  it("is refused in a signing job that takes what it is handed inside the checkout", () => {
+    for (const job of SIGNING) {
+      const download = (step) => action(step) === "actions/download-artifact";
+      expect(exposures(mutated((w) => (stepOf(w, job, download).with.path = "dist-macos")))).toContain(
+        `${job} step 3 (${WORKFLOW.jobs[job].steps[2].uses}) downloads into the checkout`,
+      );
+      const sign = (step) => step.run?.startsWith("node scripts/sign-macos.mjs");
+      const signAt = WORKFLOW.jobs[job].steps.findIndex(sign);
+      expect(exposures(mutated((w) => (stepOf(w, job, sign).run = stepOf(w, job, sign).run.replace(/"\$RUNNER_TEMP\/[^"]*"/, "dist-release"))))).toContain(
+        `${job} step ${signAt + 1} (${WORKFLOW.jobs[job].steps[signAt].name}) signs inside the checkout`,
+      );
+    }
+    const job = "macos-sign-programs";
+    const unpackStep = (step) => step.run?.startsWith("bash scripts/unpack-handoff.sh");
+    for (const unpacking of ['tar -xf "$RUNNER_TEMP/handoff/macos-release.tar"', '/usr/bin/tar -x -f "$RUNNER_TEMP/handoff/macos-release.tar"', 'tar --extract -f "$RUNNER_TEMP/handoff/macos-release.tar"']) {
+      expect(exposures(mutated((w) => (stepOf(w, job, unpackStep).run = unpacking)))).toContain(`${job} step 4 (${unpacking}) unpacks a tar file itself`);
+    }
+    expect(exposures(mutated((w) => (stepOf(w, job, unpackStep).run = 'bash scripts/unpack-handoff.sh "$RUNNER_TEMP/handoff/macos-release.tar" dist-release .')))).toContain(
+      `${job} step 4 (bash scripts/unpack-handoff.sh "$RUNNER_TEMP/handoff/macos-release.tar" dist-release .) runs a shell script other than scripts/signing-keychain.sh and scripts/unpack-handoff.sh into the temporary folder`,
     );
   });
 

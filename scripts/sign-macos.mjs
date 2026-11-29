@@ -41,7 +41,7 @@
 // Usage: node scripts/sign-macos.mjs programs|installer|image <folder>
 
 import { spawnSync } from "node:child_process";
-import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bundleProblems } from "./build-bundle.mjs";
@@ -323,6 +323,7 @@ export function signImage(folder, sign, { run = runTool, credentials, report = (
   const release = distributionRelease(readdirSync(folder));
   if (release === undefined) throw new Error(`${folder} does not hold exactly one release's disk image and recovery ZIP`);
   const names = distributionNames(release);
+  for (const name of [names.image, names.recovery]) if (!lstatSync(join(folder, name)).isFile()) throw new Error(`${join(folder, name)} is not a regular file`);
   const image = join(folder, names.image);
   if (!sign.adhoc && credentials === undefined) throw new Error("a Developer ID signature is notarized, and no notarization credentials were given");
   const scratch = scratchFolder("urx-sign-");
