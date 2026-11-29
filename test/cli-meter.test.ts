@@ -432,6 +432,54 @@ describe("a meter watch (F10-M-A, M6–M8, O15)", () => {
     void interrupt;
   });
 
+  it("judge a side's deadline only after the readings received before its timer ran are handed over (M8, K12)", async () => {
+    const at = await unit();
+    const interrupt = interrupts();
+    const stdout = output();
+    const { AddonTransport } = (await import(new URL("native/transport.js", dist).href)) as typeof import("../src/native/transport.js");
+    type Routed = Parameters<Parameters<InstanceType<typeof AddonTransport>["prepareMeterSubscription"]>[2]>[0];
+    const { prepareMeterSubscription, notificationsAdopted } = AddonTransport.prototype;
+    // The watch's readings, held back from it while `holding`: received in time, not yet handed to JavaScript.
+    const held: (() => void)[] = [];
+    let holding = false;
+    let waits = 0;
+    const subscribe = vi.spyOn(AddonTransport.prototype, "prepareMeterSubscription").mockImplementation(function (this: InstanceType<typeof AddonTransport>, addresses, operation, deliver) {
+      return prepareMeterSubscription.call(this, addresses, operation, (routed: Routed) => (holding ? held.push(() => deliver(routed)) : deliver(routed)));
+    });
+    // A deadline's wait hands over what is held, later, as the addon would, then resolves.
+    const wait = vi.spyOn(AddonTransport.prototype, "notificationsAdopted").mockImplementation(function (this: InstanceType<typeof AddonTransport>) {
+      waits += 1;
+      return new Promise<void>((resolve) =>
+        setTimeout(() => {
+          holding = false;
+          for (const each of held.splice(0)) each();
+          resolve(notificationsAdopted.call(this));
+        }, 20),
+      );
+    });
+    try {
+      const pending = urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--json"], at.listPort, { interrupts: interrupt, stdout });
+      await until(() => expect(registered(at, "/vd/meters/115:0")).toEqual(["regist"]));
+      at.notify("<id-a>", "/vd/meters/115:0", -100);
+      await until(() => expect(rows(stdout)).toBe(1));
+      // A reading received well within the 300 ms deadline, held until the deadline's timer has run.
+      holding = true;
+      at.notify("<id-a>", "/vd/meters/115:0", -200);
+      await until(() => expect(held).toHaveLength(1));
+      // It keeps the watch; then silence, and the next deadline, with nothing held, ends it.
+      const result = await pending;
+      const lines = records(result.stdout);
+      expect(lines.map((line) => line.data.reading?.value ?? null)).toEqual([-10, -20, null]);
+      expect(lines[2]?.error.code).toBe("meter_timeout");
+      expect(waits).toBeGreaterThanOrEqual(2);
+      expect(result.exit).toBe(1);
+    } finally {
+      subscribe.mockRestore();
+      wait.mockRestore();
+    }
+    void interrupt;
+  });
+
   it("report what a refused registration's own cleanup could not undo, once, beside the refusal (K10, E3)", async () => {
     const at = await unit({ registrationResponses: { "/vd/meters/125:1?operation=regist": 404, "/vd/meters/125:0?operation=unregist": 404 } });
     const result = await urx(["meter", "level", "watch", "--bus", "stereo", "--tap", "post", "--json"], at.listPort);

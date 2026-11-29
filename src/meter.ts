@@ -323,17 +323,21 @@ async function watch(
 
   const gap = () => stop({ code: "meter_timeout", message: sides.some((each) => each.latest === null) ? "The meter's first readings did not arrive within 3 seconds." : "A meter side received nothing for 3 seconds." });
   // A side's deadline is 3 seconds from its last receipt (or the registration's end), whenever JavaScript handled it.
-  // When its timer runs, readings the addon already received are handed over first: the verdict waits one turn of
-  // the event loop, after the notifications waiting in it, and a side that received one in time is rescheduled.
+  // When its timer runs, every reading the connection received before that moment is handed over first, whatever
+  // batches it comes in (K12); the verdict then compares the side's last receipt with the moment the timer ran, and a
+  // side that received one in time is rescheduled.
   const arm = (each: Side) => {
     clearTimeout(each.timer);
-    each.timer = setTimeout(() => setImmediate(due), Math.max(0, each.since + deadlineMs - Date.now()));
+    each.timer = setTimeout(due, Math.max(0, each.since + deadlineMs - Date.now()));
   };
   const due = () => {
     if (ending) return;
-    const now = Date.now();
-    if (sides.some((each) => now - each.since >= deadlineMs)) gap();
-    else for (const each of sides) arm(each);
+    const ran = Date.now();
+    void transport.notificationsAdopted().then(() => {
+      if (ending) return;
+      if (sides.some((each) => ran - each.since >= deadlineMs)) gap();
+      else for (const each of sides) arm(each);
+    });
   };
   const deliver = (routed: RoutedNotification) => {
     if (ending) return;
