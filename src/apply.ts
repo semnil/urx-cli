@@ -236,13 +236,17 @@ export class ApplyCommand {
 
   *#human(plan: CurrentPlan, steps: readonly StepResult[], error: ResultError | null): Generator<string> {
     const model = (this.device as VerifiedDevice).model;
+    // The steps the application began, in plan order; a dry run previewed each one before them that has no error.
+    const reached = this.#applied?.reached ?? 0;
     // The file does not record the model it came from (F18-M-A).
     yield `settings apply: ${steps.length} writes planned from the file's CURRENT values, read for the connected ${model}; the file does not record which model saved it\n`;
     for (const [index, step] of steps.entries()) {
       const label = labelOf(step.setting, step.target);
       const asked = step.planned === null || sameValue(step.requested, step.planned) ? "" : ` (requested ${shown(step.setting, step.target, step.requested)})`;
       const value = shown(step.setting, step.target, step.planned ?? step.requested);
-      if (this.dryRun) {
+      if (this.dryRun && step.error !== null) yield `${label}: the preview of ${value} failed (${step.error})${asked}\n`;
+      else if (this.dryRun && index >= reached) yield `${label}: ${value} not checked; the preview stopped before it${asked}\n`;
+      else if (this.dryRun) {
         // A value whose conversion waits on an earlier unsent write is shown as requested (O13).
         yield `${label}: would send ${value}${asked}${step.planned === null ? "; the value to send depends on a write not sent" : ""}\n`;
         for (const code of step.unverified) yield `${label}: unverified (${code}, step ${index + 1}): ${UNVERIFIED}\n`;
@@ -253,8 +257,9 @@ export class ApplyCommand {
     }
     for (const omission of plan.omissions) yield `${labelOf(omission.setting, omission.target)}: not applied (${omission.reason})\n`;
     const count = (outcome: string) => steps.filter((step) => step.outcome === outcome).length;
+    const checked = steps.filter((step, index) => index < reached && step.error === null).length;
     yield this.dryRun
-      ? `settings apply: ${steps.length} writes, ${plan.omissions.length} not applied; nothing was sent (dry run)${error === null ? "" : "; the preview stopped"}\n`
+      ? `settings apply: ${steps.length} writes, ${checked} checked, ${plan.omissions.length} not applied; nothing was sent (dry run)${error === null ? "" : "; the preview stopped"}\n`
       : `settings apply: ${count("accepted")} accepted, ${count("rejected")} rejected, ${count("uncertain")} uncertain, ${count("not_sent")} not sent, ${plan.omissions.length} not applied\n`;
   }
 

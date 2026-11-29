@@ -200,7 +200,36 @@ describe("a dry run (O13, W3)", () => {
     expect(lines.some((line) => /^bus fx parameter \(bus fx-1 rev-x-hall reverb-time\): would send .+; the value to send depends on a write not sent$/.test(line))).toBe(true);
     expect(lines.some((line) => /^bus fx parameter \(bus fx-1 rev-x-hall reverb-time\): unverified \(revx_room_size, step \d+\): /.test(line))).toBe(true);
     expect(lines.some((line) => /: not applied \((excluded_by_scope|not_writable|inactive_bank|device_controlled)\)$/.test(line))).toBe(true);
-    expect(lines.at(-2)).toMatch(/^settings apply: \d+ writes, \d+ not applied; nothing was sent \(dry run\)$/);
+    expect(lines.at(-2)).toMatch(/^settings apply: (\d+) writes, \1 checked, \d+ not applied; nothing was sent \(dry run\)$/);
+  }, 60_000);
+
+  it("say for a person which writes a stopped preview checked, which one failed and which it did not reach (O13)", async () => {
+    const params = currentOf("URX22");
+    const human = async (values: Record<string, number | string>) => {
+      const at = await unit("URX22", deviceValuesOf(params), { parameters: values });
+      const run = await urx(["settings", "apply", file(fileBytes(chunkBytes("CURRENT", params))), "--dry-run"], at.listPort);
+      await at.close();
+      peer = undefined;
+      return run.stdout.split("\n").filter((line) => line !== "");
+    };
+    const kinds = (lines: readonly string[]) => ({
+      checked: lines.filter((line) => /: would send /.test(line)).length,
+      failed: lines.filter((line) => /: the preview of .+ failed \(/.test(line)).length,
+      unreached: lines.filter((line) => /: .+ not checked; the preview stopped before it$/.test(line)).length,
+    });
+    // The Console Lock on: the preview stops before its first write.
+    const locked = await human({ "895:0:0": 1 });
+    expect(kinds(locked)).toMatchObject({ checked: 0, failed: 0 });
+    expect(kinds(locked).unreached).toBeGreaterThan(0);
+    expect(locked.at(-1)).toMatch(/^settings apply: (\d+) writes, 0 checked, \d+ not applied; nothing was sent \(dry run\); the preview stopped$/);
+    // FX 1's type selector holds a raw no FX type has: the first step that reads it fails, and the rest are not reached.
+    const stopped = await human({ "679:0:0": 3 });
+    const counts = kinds(stopped);
+    expect(counts.checked).toBeGreaterThan(0);
+    expect(counts.failed).toBe(1);
+    expect(counts.unreached).toBeGreaterThan(0);
+    const failedAt = stopped.findIndex((line) => / failed \(invalid_response\)$/.test(line));
+    expect(stopped.slice(1, failedAt).every((line) => / would send |: unverified \(/.test(line))).toBe(true);
   }, 60_000);
 });
 
