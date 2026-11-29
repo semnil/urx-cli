@@ -67,19 +67,23 @@ export const CHUNK_BYTES = 64 * 1024;
  * of at most `CHUNK_BYTES` UTF-8 bytes, each submitted once the one before it
  * completed, all under the one deadline that starts here. A piece is split
  * only between code points. The first failure ends the operation, and nothing
- * after it is written.
+ * after it is written: no write is handed over once the deadline has come or
+ * `abandoned` says the wait for it was given up (a second Ctrl+C).
  */
 export async function writeChunksWithDeadline(
   stream: OutputStream,
   pieces: Iterable<string>,
   deadlineMs = OUTPUT_DEADLINE_MS,
   now: () => number = () => performance.now(),
+  abandoned: () => boolean = () => false,
 ): Promise<OutputFailure | null> {
   const deadline = now() + deadlineMs;
   let held = "";
   let bytes = 0;
   const flush = async (): Promise<OutputFailure | null> => {
     if (held === "") return null;
+    if (abandoned()) return "output_error";
+    if (now() >= deadline) return "output_timeout";
     const text = held;
     held = "";
     bytes = 0;
