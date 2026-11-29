@@ -6,6 +6,8 @@ function connection(adopts = true) {
   let closes = 0;
   const native: NativeNotifications = {
     adoptNotifications: (ticket) => (adopted.push(ticket), adopts),
+    notificationCutoff: () => "0",
+    hasAdoptedNotifications: () => true,
     close: () => (closes++, Promise.resolve({ kind: "success", value: null })),
   };
   return { native, adopted, closes: () => closes };
@@ -127,13 +129,15 @@ describe("notification routing (K12, K37)", () => {
     const router = new NotificationRouter();
     router.bind({
       adoptNotifications: () => true,
+      notificationCutoff: () => "0",
+      hasAdoptedNotifications: () => true,
       close: () => {
         throw new Error("binding");
       },
     });
     expect(() => router.receive(null)).not.toThrow();
     const rejecting = new NotificationRouter();
-    rejecting.bind({ adoptNotifications: () => true, close: () => Promise.reject(new Error("closed")) });
+    rejecting.bind({ adoptNotifications: () => true, notificationCutoff: () => "0", hasAdoptedNotifications: () => true, close: () => Promise.reject(new Error("closed")) });
     expect(() => rejecting.receive(null)).not.toThrow();
   });
 
@@ -156,5 +160,67 @@ describe("notification routing (K12, K37)", () => {
     const route = router.route("u", () => {});
     route.stop();
     expect(() => router.route("u", () => {})).not.toThrow();
+  });
+});
+
+describe("waiting for the records a connection has received (K12)", () => {
+  /** A connection that has queued `queued` records and counts the ones each acknowledged batch carried. */
+  function counting(queued: number, sizes: Record<string, number>) {
+    const state = { queued, acknowledged: 0, cutoffs: [] as string[] };
+    const native: NativeNotifications = {
+      adoptNotifications: (ticket) => ((state.acknowledged += sizes[ticket] ?? 0), true),
+      notificationCutoff: () => String(state.queued),
+      hasAdoptedNotifications: (cutoff) => (state.cutoffs.push(cutoff), state.acknowledged >= Number(cutoff)),
+      close: () => Promise.resolve({ kind: "success", value: null }),
+    };
+    return { state, native, adopted: [] as string[], closes: () => 0 };
+  }
+  /** Whether `promise` has settled once the microtasks and one event-loop turn have run. */
+  const settled = async (promise: Promise<void>) => {
+    let done = false;
+    void promise.then(() => (done = true));
+    await new Promise((resolve) => setImmediate(resolve));
+    return done;
+  };
+
+  it("wait for every record received before the call, whatever batches it comes in, and not for a later one", async () => {
+    const at = counting(3, { "batch-1": 2, "batch-2": 1, "batch-3": 1 });
+    const { router, received } = routed(["t"], at);
+    const wait = router.adopted();
+    // A record received after the call is not waited for.
+    at.state.queued = 4;
+    router.receive(batch("batch-1", [record(["t"]), record(["t"])]));
+    expect(await settled(wait)).toBe(false);
+    router.receive(batch("batch-2", [record(["t"])]));
+    expect(await settled(wait)).toBe(true);
+    expect(received).toHaveLength(3);
+    expect(at.state.cutoffs.every((cutoff) => cutoff === "3")).toBe(true);
+    // A call made with everything received already acknowledged does not wait.
+    router.receive(batch("batch-3", [record(["t"])]));
+    expect(await settled(router.adopted())).toBe(true);
+  });
+
+  it("stop waiting once nothing more can be delivered: a failed batch, or a connection that cannot answer", async () => {
+    const failing = counting(1, {});
+    const { router } = routed(["t"], failing);
+    const wait = router.adopted();
+    expect(await settled(wait)).toBe(false);
+    router.receive(null);
+    expect(await settled(wait)).toBe(true);
+    // After the failure, a new call does not wait either.
+    expect(await settled(router.adopted())).toBe(true);
+    // No connection bound yet.
+    expect(await settled(new NotificationRouter().adopted())).toBe(true);
+    // A cutoff that is not decimal text (which the addon answers false for), a cutoff that cannot be read, and a
+    // check that throws.
+    for (const native of [
+      { ...connection().native, notificationCutoff: () => 3, hasAdoptedNotifications: () => false },
+      { ...connection().native, notificationCutoff: () => "-1", hasAdoptedNotifications: () => false },
+      { ...connection().native, notificationCutoff: () => { throw new Error("closed"); } },
+      { ...connection().native, notificationCutoff: () => "1", hasAdoptedNotifications: () => { throw new Error("closed"); } },
+    ]) {
+      const unanswered = routed(["t"], { native, adopted: [], closes: () => 0 });
+      expect(await settled(unanswered.router.adopted())).toBe(true);
+    }
   });
 });

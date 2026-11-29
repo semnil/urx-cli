@@ -322,6 +322,15 @@ export class AddonTransport implements Transport {
     return new AdapterSubscription(native, operation, route);
   }
 
+  /**
+   * Resolves once every notification the connection received before this
+   * call has been handed to its subscriptions and acknowledged, whatever
+   * batches it came in (K12); at once once nothing more can be delivered.
+   */
+  notificationsAdopted(): Promise<void> {
+    return this.#notifications.adopted();
+  }
+
   async adoptResult(requestTicket: string): Promise<void> {
     if (!this.#connection.adoptResult(requestTicket)) throw new Error("the result's slot could not be released");
   }
