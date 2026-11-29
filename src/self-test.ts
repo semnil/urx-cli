@@ -30,6 +30,7 @@ import {
   OperationContext,
   operationFailureOf,
   readSetting,
+  settingHandlers,
   targetsOf,
   validateSetting,
   writeAddressesOf,
@@ -169,19 +170,16 @@ interface Item {
   keys?: readonly string[];
   /** Whether a test write was sent, so a write back is owed. */
   written: boolean;
-  /** Whether the last write back owed was accepted and read. */
-  restored: boolean;
-  /** The notification count once its last write back was read: a later notification of its address changed it again. */
-  settledAt?: number;
-  /** The notification count once it was last read after the subscriptions: a later notification of its address changed it. */
+  /** The value the run last saw it hold, from a read or an accepted write, with the event count when that read or write was sent. */
+  observation?: { readonly at: number; readonly value: unknown };
+  /** The notification count when its last read after the subscriptions was sent: a later notification of its address changed it. */
   readAt?: number;
   /** Whether its last read after a write or a notification failed, so the value the unit holds is not known. */
   unknown?: boolean;
   /** The count of writes the run had sent when it was last read. */
   readSent?: number;
-  /** The read at the end of a run that wrote everything back, and whether it gave the value first read (ST-19). */
+  /** The read at the end of a run that wrote everything back (ST-19). */
   finalRead?: unknown;
-  verified?: boolean;
   /** For a side-effect item, the notification count before its own round trip, and the items notified during it (ST-20). */
   roundTripFrom?: number;
   affects?: readonly Item[];
@@ -432,6 +430,10 @@ class SelfTestCommand {
   #recording = false;
   /** The count of setting writes sent, for the controls read again before a setting they may drive is written. */
   #sent = 0;
+  /** The count of the run's events after the subscriptions: each read or write sent, and each notification received. */
+  #clock = 0;
+  /** Per address key, the event count of its latest notification and the value it carried. */
+  readonly #heard = new Map<string, { readonly at: number; readonly raw: string }>();
   /** Per address key, the count of notifications when its latest arrived. */
   readonly #seen = new Map<string, number>();
   #notified = 0;
@@ -444,7 +446,7 @@ class SelfTestCommand {
 
   #item(binding: SettingBinding, target: Target, cls: Class): Item {
     const setting = binding.setting;
-    return { binding, setting, target, cls, rule: setting === "knob.assignment" ? undefined : targetRuleOf(setting, target), written: false, restored: false, unsettled: false, verdict: cls === "excluded" ? "excluded" : null };
+    return { binding, setting, target, cls, rule: setting === "knob.assignment" ? undefined : targetRuleOf(setting, target), written: false, unsettled: false, verdict: cls === "excluded" ? "excluded" : null };
   }
 
   /** Every target of every bound setting the catalog enumerates on the model, the excluded ones with their verdict. */
@@ -546,6 +548,7 @@ class SelfTestCommand {
       item.captured = read.value;
       item.restoreValue = writeValueOf(item, read.value);
       item.current = item.restoreValue;
+      item.observation = { at: 0, value: item.restoreValue };
     }
     return true;
   }
@@ -690,22 +693,63 @@ class SelfTestCommand {
       const outdated = controls.filter((control) => (control.readSent ?? 0) < this.#sent || this.#stale(control));
       if (outdated.length === 0) return !this.#held(item);
       for (const control of outdated) {
+        // A notification that arrives while the read is answered is newer than the read: it keeps the control to be read again.
+        const before = this.#notified;
+        const at = ++this.#clock;
         const read = await this.#read(run, context, phase, control.setting, control.target);
         if (read === null) return null;
-        control.readAt = this.#notified;
+        control.readAt = before;
         control.readSent = this.#sent;
         control.unknown = "failure" in read;
-        if ("value" in read) control.current = writeValueOf(control, read.value);
+        if ("value" in read) this.#observe(control, at, read.value);
       }
     }
     // Controls that keep changing while the run reads them are not known.
     return false;
   }
 
-  /** Whether a notification of one of the item's addresses came after its last write back, or after the first write where it was never written back. */
-  #changed(item: Item): boolean {
-    const since = item.settledAt ?? this.#baseline;
-    return item.keys !== undefined && item.keys.some((key) => (this.#seen.get(key) ?? 0) > since);
+  /** Takes a read sent at event `at` as what the item holds: its value in the form a write takes. */
+  #observe(item: Item, at: number, read: unknown): void {
+    item.current = writeValueOf(item, read);
+    item.observation = { at, value: item.current };
+  }
+
+  /**
+   * The value the item holds as the run last saw it (ST-19): its latest
+   * read or accepted write, or a later notification of its address read
+   * with the setting's own decoder, a knob assignment's component by
+   * component; unknown where a later notification cannot be read so.
+   */
+  #latest(item: Item, observation: { readonly at: number; readonly value: unknown }): { readonly known: boolean; readonly value?: unknown } {
+    const newer = (item.keys ?? [])
+      .flatMap((key, index) => {
+        const heard = this.#heard.get(key);
+        return heard !== undefined && heard.at > observation.at ? [{ index, ...heard }] : [];
+      })
+      .sort((a, b) => a.at - b.at);
+    if (newer.length === 0) return { known: true, value: observation.value };
+    if (item.setting === "knob.assignment" && isTriple(observation.value)) {
+      const triple: Record<string, unknown> = { ...observation.value };
+      for (const heard of newer) {
+        const name = KNOB.components[heard.index]?.name;
+        if (name === undefined) return { known: false };
+        triple[name] = heard.raw;
+      }
+      return { known: true, value: triple };
+    }
+    if (item.keys?.length !== 1) return { known: false };
+    const decoded = this.#decode(item, (newer.at(-1) as { readonly raw: string }).raw);
+    return decoded === undefined ? { known: false } : { known: true, value: writeValueOf(item, decoded) };
+  }
+
+  /** A stored value of the item's address read as the setting's own read reads it; undefined where it does not decode. */
+  #decode(item: Item, raw: string): unknown {
+    const locate = (settingHandlers[item.setting] as { locate?: (model: string, target: unknown) => { decode: (raw: string) => unknown } }).locate;
+    try {
+      return locate?.(this.#model, item.target)?.decode(raw);
+    } catch {
+      return undefined;
+    }
   }
 
   /** Whether the model writes any value at the item's target: one of its candidates passes the static checks. */
@@ -735,7 +779,9 @@ class SelfTestCommand {
   #deliver(notification: TransportNotification): void {
     if (notification.kind !== "numeric" && notification.kind !== "text") return;
     this.#notified += 1;
-    this.#seen.set(keyOf(notification.address), this.#notified);
+    const key = keyOf(notification.address);
+    this.#seen.set(key, this.#notified);
+    this.#heard.set(key, { at: ++this.#clock, raw: notification.value });
     this.#wake?.();
   }
 
@@ -777,6 +823,7 @@ class SelfTestCommand {
       pending.marks.set(item, this.#notified);
       this.#count(phase, "writes");
       this.#sent += 1;
+      const sentAt = ++this.#clock;
       const value = testing ? item.test?.requested : item.restoreValue;
       const write = await run.interruption.race(
         writeSetting(context, item.setting as never, item.target as never, value as never).then(
@@ -789,6 +836,7 @@ class SelfTestCommand {
         if (testing) item.written = true;
         if (!same(write.planned, item.current)) pending.owed.set(item, changedKeys(item, item.current, write.planned));
         item.current = write.planned;
+        item.observation = { at: sentAt, value: write.planned };
         pending.sent.push(item);
         continue;
       }
@@ -847,9 +895,11 @@ class SelfTestCommand {
     }
     for (const item of owed.keys()) item.unsettled = true;
     for (const item of sent) {
+      const before = this.#notified;
+      const at = ++this.#clock;
       const read = await this.#read(run, context, phase, item.setting, item.target);
       if (read === null) return false;
-      item.readAt = this.#notified;
+      item.readAt = before;
       item.readSent = this.#sent;
       item.unknown = "failure" in read;
       if ("failure" in read) {
@@ -857,16 +907,13 @@ class SelfTestCommand {
         continue;
       }
       const planned = item.current;
-      item.current = writeValueOf(item, read.value);
+      this.#observe(item, at, read.value);
       if (testing) {
         item.testRead = read.value;
         item.test = { requested: item.test?.requested, planned };
         if (!same(item.current, planned)) item.verdict ??= "mismatch";
       } else {
         item.restoreRead = read.value;
-        // Written back only when it reads back as it was read.
-        item.restored = same(item.current, item.restoreValue);
-        if (item.restored) item.settledAt = this.#notified;
         if (!same(item.current, planned) || !same(planned, item.restoreValue)) item.verdict ??= "restore_mismatch";
       }
     }
@@ -974,7 +1021,7 @@ class SelfTestCommand {
     this.#baseline = this.#notified;
     // Silence first, each level or gain read back at its lowest value before anything that can make a sound is written.
     if (!(await this.#phase(run, context, "silence", silence, "test"))) return;
-    const owedBack = (item: Item) => item.written || this.#changed(item);
+    const owedBack = (item: Item) => item.written || this.#unrestored(item);
     if (!silence.every((item) => item.written && item.verdict === null && same(item.current, item.test?.planned))) {
       if (!(await this.#phase(run, context, "unsilence", silence.filter(owedBack), "back"))) return;
       run.stop({ code: "precondition_failed", message: "An output level, a bus master or an input gain did not read back at its lowest value, so no other setting was written; the levels were written back." });
@@ -1000,19 +1047,20 @@ class SelfTestCommand {
 
   /**
    * Reads each item the run can write back once more after everything was
-   * written back, and takes what it reads as whether the item is as it was
-   * read (ST-19): a change the unit makes without a notification is found,
-   * and one it made and undid is not counted. A read that fails leaves the
-   * item to the run's own account of its writes.
+   * written back, as what it holds unless a notification of it comes later
+   * (ST-19): a change the unit makes without a notification is found, and
+   * one it made and undid is not counted. A read that fails leaves the item
+   * to what the run saw before.
    */
   async #verify(run: CommandRun, context: OperationContext): Promise<void> {
     for (const item of this.#items) {
       if (!this.#restorable(item)) continue;
+      const at = ++this.#clock;
       const read = await this.#read(run, context, "verify", item.setting, item.target);
       if (read === null) return;
       if ("failure" in read) continue;
       item.finalRead = read.value;
-      item.verified = same(writeValueOf(item, read.value), item.restoreValue);
+      this.#observe(item, at, read.value);
     }
   }
 
@@ -1023,15 +1071,16 @@ class SelfTestCommand {
   }
 
   /**
-   * Whether the run left the item other than it was read: written and not
-   * read back as it was read, or notified as changed after its last write
-   * back, or after the first write where it was never written back, as a
-   * side-effect write changes other settings natively (ST-2).
+   * Whether the run left the item other than it was read (ST-13, ST-19):
+   * the value it holds as the run last saw it, from a read, an accepted
+   * write or a later notification, is not the value first read, or is not
+   * known, as after a write whose acceptance is unknown.
    */
   #unrestored(item: Item): boolean {
-    if (item.verified !== undefined) return !item.verified;
-    if (item.written && !item.restored) return true;
-    return item.restoreValue !== undefined && this.#changed(item);
+    if (item.verdict === "uncertain") return true;
+    if (item.restoreValue === undefined || item.observation === undefined) return false;
+    const latest = this.#latest(item, item.observation);
+    return !latest.known || !same(latest.value, item.restoreValue);
   }
 
   /** The items the run left other than they were read: K36 order, the silence items last (ST-6). */
@@ -1154,7 +1203,7 @@ class SelfTestCommand {
       if (item.test !== undefined && item.written) parts.push(`wrote ${this.#text(item, item.test.planned)}`);
       if (item.testRead !== undefined) parts.push(`read back ${this.#text(item, item.testRead)}`);
       if (item.restoreRead !== undefined) parts.push(`after the write back ${this.#text(item, item.restoreRead)}`);
-      if (item.verified === false) parts.push(`at the end ${this.#text(item, item.finalRead)}`);
+      if (item.finalRead !== undefined && !same(writeValueOf(item, item.finalRead), item.restoreValue)) parts.push(`at the end ${this.#text(item, item.finalRead)}`);
       yield `${label(item)}: ${parts.join(", ")}\n`;
     }
     if (restoreLines.length > 0) {

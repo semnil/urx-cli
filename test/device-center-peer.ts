@@ -68,8 +68,8 @@ export interface PeerUnit {
    * the value written.
    */
   readonly storeWrite?: (path: string, value: number | string) => number | string | null | undefined;
-  /** Called with the parameter (`paramId:x:y`) of each GET before it is answered. */
-  readonly onRead?: (key: string) => void;
+  /** Called with the parameter (`paramId:x:y`) of each GET before it is answered, and every value the unit holds. */
+  readonly onRead?: (key: string, parameters: ReadonlyMap<string, number | string>) => void;
   /** Paths whose accepted writes `notifyWrites` does not notify: a notification that never arrives. */
   readonly unnotified?: readonly string[];
   /** Other parameters, by `paramId:x:y`, an accepted write to a path also sets: a native side effect. */
@@ -227,7 +227,7 @@ function unitServer(unit: PeerUnit, requests: string[], held: (() => void)[], ow
       if (path.startsWith(METERS)) return;
       const key = path.slice(PARAMETERS.length);
       if (vdp.method === "get") {
-        unit.onRead?.(key);
+        unit.onRead?.(key, parameters);
         const sequence = unit.readSequences?.[path];
         const step = sequence === undefined ? undefined : sequence[Math.min((reads.get(path) ?? 0), sequence.length - 1)];
         reads.set(path, (reads.get(path) ?? 0) + 1);
