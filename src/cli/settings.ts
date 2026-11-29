@@ -190,8 +190,8 @@ export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
   }),
   // The input port that feeds a channel (F03-I-A): one side of a stereo channel at a time.
   ruled(["channel", "source"], "channel.source", "channel-side", "The input port that feeds the channel, or one side of a stereo channel"),
-  // A mono pair, by its first channel (F03-J-B). Its link is read only while its write is not established (F03-G).
-  ruled(["channel", "stereo-link"], "channel.stereo-link", "pair", "Whether a mono pair is linked as one stereo channel"),
+  // A mono pair, by its first channel (F03-J-B). Its link is written once, at that channel (F03-G).
+  ruled(["channel", "stereo-link"], "channel.stereo-link", "pair", "Whether a mono pair is linked as one stereo channel; a change can change other settings of the pair on the device"),
   ruled(["channel", "pan-mode"], "channel.pan-mode", "pair", "Whether the pan control of a mono pair works as PAN or as balance; a change can change other settings of the pair on the device"),
   // Names and colors (F03-K-A): a stereo channel has one of each.
   ruled(["channel", "name"], "channel.name", "channel", "The channel's name; a stereo channel has one name for both sides"),

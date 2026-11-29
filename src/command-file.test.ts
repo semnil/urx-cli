@@ -59,7 +59,9 @@ describe("a command file's lines (B1, C9, O14)", () => {
   });
 
   it("refuse text that is not UTF-8, and more commands than the bound, with no inventory", () => {
-    expect(linesOf(new Uint8Array([0x61, 0xff, 0x0a]))).toEqual({ code: "file_error", message: "The command file is not UTF-8 text." });
+    // Read, but not text: invalid content, not a file error (E2).
+    expect(linesOf(new Uint8Array([0x61, 0xff, 0x0a]))).toEqual({ code: "invalid_input", message: "The command file is not UTF-8 text." });
+    expect(linesOf(new Uint8Array([0x61, 0xe3, 0x81]))).toEqual({ code: "invalid_input", message: "The command file is not UTF-8 text." });
     const many = "device list\n".repeat(COMMANDS);
     expect(linesOf(bytes(many))).toMatchObject({ inventory: { length: COMMANDS } });
     expect(linesOf(bytes(`${many}device list\n`))).toMatchObject({ code: "invalid_input" });

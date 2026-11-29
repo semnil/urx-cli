@@ -59,7 +59,7 @@ export function linesOf(bytes: Uint8Array): CommandText | FileFailure {
   try {
     text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body);
   } catch {
-    return { code: "file_error", message: "The command file is not UTF-8 text." };
+    return { code: "invalid_input", message: "The command file is not UTF-8 text." };
   }
   const encoder = new TextEncoder();
   const physical = text.split("\n");

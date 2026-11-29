@@ -52,11 +52,13 @@ export class CommandRun {
   #stdoutBroken: OutputFailure | null = null;
   /** The result's own failed write. */
   #resultFailure: OutputFailure | null = null;
+  /** Removes this command's Ctrl+C handler once its result is out. */
+  readonly #unsubscribe: () => void;
 
   constructor(diagnostics: Diagnostics, interruption: CommandInterruption) {
     this.#diagnostics = diagnostics;
     this.#interruption = interruption;
-    interruption.onInterrupt((cause) => {
+    this.#unsubscribe = interruption.onInterrupt((cause) => {
       if (!this.#decided) this.#stops.stop(failure(cause));
     });
   }
@@ -138,8 +140,10 @@ export class CommandRun {
     await this.note("result output", "started");
     // A second Ctrl+C stops every wait, and nothing more is written (I3).
     if (interruption.abandoned) return EXIT.interrupted;
-    // The result is decided here. The only stop found after it is a failed write of the result.
+    // The result is decided here. The only stop found after it is a failed write of the result; a Ctrl+C from here
+    // on sets the exit code alone, which `interruption` keeps.
     this.#decided = true;
+    this.#unsubscribe();
     const error = this.first();
     const outcome = decide(error);
     const record = { type: "result" as const, command, data: outcome.data, error };

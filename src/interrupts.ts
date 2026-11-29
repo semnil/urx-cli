@@ -86,13 +86,21 @@ export class CommandInterruption {
   stop(cause: StopCause): void {
     if (this.#stopped !== null) return;
     this.#stopped = cause;
-    for (const handler of this.#handlers) handler(cause);
+    for (const handler of [...this.#handlers]) handler(cause);
   }
 
-  /** Calls `handler` at the first ask to stop, or now if it has come already. */
-  onInterrupt(handler: (cause: StopCause) => void): void {
+  /**
+   * Calls `handler` at the first ask to stop, or now if it has come already;
+   * the function returned removes it, as a command does once its own work is
+   * over.
+   */
+  onInterrupt(handler: (cause: StopCause) => void): () => void {
     this.#handlers.push(handler);
     if (this.#stopped !== null) handler(this.#stopped);
+    return () => {
+      const index = this.#handlers.indexOf(handler);
+      if (index >= 0) this.#handlers.splice(index, 1);
+    };
   }
 
   /** `work`, or ABANDONED once a second interruption stops the wait for it. */
