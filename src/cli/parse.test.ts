@@ -160,6 +160,7 @@ describe("modes", () => {
       "settings apply": ["settings", "apply", "f.urxf"],
       "meter level watch": ["meter", "level", "watch", "--point", "cue"],
       "meter reduction watch": ["meter", "reduction", "watch", "--engine", "input-insert"],
+      "self-test": ["self-test"],
     };
     // Each setting command, with its required target (a band setting's band too) and value; a
     // read-only setting has no set, and every setting has a watch.
@@ -216,6 +217,18 @@ describe("modes", () => {
     expect(args(shell("device list --verbose"))).toEqual({ verbose: true });
     expect(kind(parse(["device", "list", "--verbose"], "console"))).toBe("error");
     expect(args(parse(["device", "list", "--json"], "console"))).toEqual({ json: true });
+  });
+
+  it("take self-test from the shell and the console, never from a command file (F22-T-A)", () => {
+    expect(kind(shell("self-test"))).toBe("command");
+    expect(kind(parse(["self-test", "--json"], "console"))).toBe("command");
+    expect(kind(parse(["self-test"], "command-file"))).toBe("error");
+    // --device, --verbose and --dry-run are the shell's, as for a setting write (C4, W3).
+    expect(kind(parse(["self-test", "--device", "x"], "console"))).toBe("error");
+    expect(kind(parse(["self-test", "--dry-run"], "console"))).toBe("error");
+    expect(kind(shell("self-test --device x --dry-run --verbose --json"))).toBe("command");
+    // Its items are fixed: no argument narrows them (F22-T-A).
+    expect(shell("self-test --setting channel.fader")).toMatchObject({ kind: "error", message: "Unknown argument for `urx self-test`. See `urx self-test --help`." });
   });
 
   it("require --id for device use", () => {

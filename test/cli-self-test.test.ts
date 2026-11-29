@@ -1,0 +1,481 @@
+// `urx self-test` through the built CLI, the addon and the production Rust
+// transport, against a controlled local peer that stores each accepted write
+// and notifies it as a unit does (K30, F22-T-A): the Console Lock guard before
+// the first read, the capture, the silence writes first and their write back
+// last, each side-effect round trip before the other test writes, every
+// written value written back in K36 order, the reads after each write's own
+// notification, the verdicts, the exclusions and the settings the unit
+// drives, the refusal of an unrestorable capture before any write, the stops
+// with their restore lines, the dry run and the command file. Needs
+// `pnpm build` and `pnpm build:native`.
+
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { FX_RETURN_RULES, INSERT_FX_RULES, settingDefinitions, type FxParameterRule, type Model, type SettingId } from "@urx/device-control/catalog";
+import { afterEach, describe, expect, it } from "vitest";
+import { EXCLUDED_SETTINGS, SIDE_EFFECT_SETTINGS, SILENCE_SETTINGS } from "../src/self-test.js";
+import { startPeer, type Peer, type PeerUnit } from "./device-center-peer.js";
+import { fullUnit, keyOf, keysOf } from "./self-test-fixture.js";
+
+const dist = new URL("../dist/", import.meta.url);
+
+let peer: Peer | undefined;
+let folder: string | undefined;
+afterEach(async () => {
+  await peer?.close();
+  peer = undefined;
+  if (folder !== undefined) rmSync(folder, { recursive: true, force: true });
+  folder = undefined;
+});
+
+function interrupts() {
+  const handlers = new Set<(count: number) => void>();
+  let count = 0;
+  return {
+    value: { subscribe: (handler: (count: number) => void) => (handlers.add(handler), () => handlers.delete(handler)) },
+    send: () => {
+      count += 1;
+      for (const handler of [...handlers]) handler(count);
+    },
+  };
+}
+
+/** How long one test may take: a run over every setting of a unit takes about a second here, and several on a loaded machine. */
+const FULL_RUN_MS = 30_000;
+
+/** The settle timing the tests run with: the peer notifies at once, so only a write it never notifies waits for the deadline. */
+const TIMING = { deadlineMs: 400, windowMs: 5 };
+
+async function urx(args: string[], listPort: number, options: { readonly interrupts?: ReturnType<typeof interrupts>; readonly timing?: typeof TIMING } = {}) {
+  const { main } = (await import(new URL("main.js", dist).href)) as typeof import("../src/main.js");
+  const { BUILD_INFO } = (await import(new URL("build-info.js", dist).href)) as typeof import("../src/build-info.js");
+  const chunks = { stdout: [] as string[], stderr: [] as string[] };
+  const stream = (name: "stdout" | "stderr") => ({ write: (chunk: string, done: (error?: Error | null) => void) => (chunks[name].push(chunk), done(null), true) });
+  const exit = await main(args, {
+    stdout: stream("stdout"),
+    stderr: stream("stderr"),
+    build: BUILD_INFO,
+    runtime: { version: process.versions.node, platform: process.platform, arch: process.arch },
+    device: { interrupts: options.interrupts?.value ?? { subscribe: () => () => {} }, now: () => performance.now(), listPort, selfTestTiming: options.timing ?? TIMING },
+  });
+  return { exit, stdout: chunks.stdout.join(""), stderr: chunks.stderr.join("") };
+}
+
+const LOCK = "/vd/parameters/895:0:0";
+const records = (text: string) => text.split("\n").filter((line) => line !== "").map((line) => JSON.parse(line) as Record<string, any>);
+const result = (text: string) => records(text).at(-1) as Record<string, any>;
+/** The parameters written, in order, by `paramId:x:y`. */
+const writesOf = (requests: readonly string[]) => requests.filter((request) => request.endsWith("?operation=value")).map((request) => (/parameters\/([0-9]+:[0-9]+:[0-9]+)/.exec(request) as RegExpExecArray)[1] as string);
+const readsOf = (requests: readonly string[]) => requests.filter((request) => / get \/vd\/parameters\//.test(request)).map((request) => (/parameters\/([0-9]+:[0-9]+:[0-9]+)/.exec(request) as RegExpExecArray)[1] as string);
+
+interface ItemRecord {
+  readonly setting: string;
+  readonly target: Record<string, string | number>;
+  readonly class: string;
+  readonly captured: unknown;
+  readonly planned: unknown;
+  readonly test_read: unknown;
+  readonly restore_read: unknown;
+  readonly verdict: string | null;
+}
+const itemsOf = (record: Record<string, any>) => record.data.items as ItemRecord[];
+const itemOf = (record: Record<string, any>, setting: string, target: Record<string, string | number>) =>
+  itemsOf(record).find((item) => item.setting === setting && JSON.stringify(item.target) === JSON.stringify(target));
+
+/** Starts a peer of one unit of `model` that stores and notifies each accepted write, with the Console Lock off. */
+async function unit(model: Model, parameters: Record<string, number | string>, settings: Partial<PeerUnit> = {}) {
+  const writes: { key: string; value: number | string | undefined }[] = [];
+  // The peer's own map of what the unit holds, live.
+  let state: ReadonlyMap<string, number | string> = new Map();
+  peer = await startPeer([
+    {
+      id: "<id-a>",
+      model,
+      firmware: "1.5.0.1",
+      notifyWrites: true,
+      defaultValue: 0,
+      ...settings,
+      parameters: { ...parameters, "895:0:0": 0, ...settings.parameters },
+      onWrite: (key, value, parameters) => {
+        writes.push({ key, value });
+        state = parameters;
+        settings.onWrite?.(key, value, parameters);
+      },
+    },
+  ]);
+  return { peer, writes, state: () => state };
+}
+
+/** Whether every value the unit holds is the one it held before the run; a routing source is written tagged, which a read takes untagged. */
+function expectAsRead(state: ReadonlyMap<string, number | string>, values: Readonly<Record<string, number | string>>) {
+  const untagged = (value: number | string) => (Number(value) >= 2 ** 31 && Number(value) < 2 ** 32 - 1 ? Number(value) - 2 ** 31 : Number(value));
+  for (const [key, value] of state) expect(typeof value === "string" ? value : untagged(value), key).toBe(typeof value === "string" ? values[key] : Number(values[key] ?? 0));
+}
+
+/** Writes `lines` to a command file of the test's own and returns its path. */
+function commandFile(lines: readonly string[]): string {
+  folder ??= mkdtempSync(join(tmpdir(), "urx-self-test-"));
+  const path = join(folder, `restore-${Math.random().toString(36).slice(2)}.urx`);
+  writeFileSync(path, `${lines.join("\n")}\n`);
+  return path;
+}
+
+describe("a self-test of every setting of the connected unit (F22-T-A)", { timeout: FULL_RUN_MS }, () => {
+  for (const model of ["URX22", "URX44", "URX44V"] as const) {
+    it(`round-trips every writable setting of the ${model}, floors levels first and writes them back last, and leaves the unit as it read it`, async () => {
+      const values = fullUnit(model);
+      const { peer, state } = await unit(model, values);
+      const run = await urx(["self-test", "--json"], peer.listPort);
+      expect(run.stderr).not.toContain("urx: error");
+      const record = result(run.stdout);
+      expect(record).toMatchObject({ type: "result", command: "self-test", error: null, data: { mode: "execute", refused: false, restored: true, restore_lines: [] } });
+      expect(run.exit).toBe(0);
+      const verdicts = new Set(itemsOf(record).map((item) => item.verdict));
+      expect([...verdicts].sort()).toEqual(["excluded", "not_applicable", "round_tripped", "unread"]);
+      // A knob assignment round-trips as its three strings, the one left unchanged sending no notification.
+      expect(itemsOf(record).filter((item) => item.setting === "knob.assignment").map((item) => item.verdict)).toEqual(Array(16).fill("round_tripped"));
+      expectAsRead(state(), values);
+      // +48V, the oscillator, the clock and the power are never written; every read-only setting is listed excluded and not written.
+      const writes = writesOf(peer.requests);
+      const readOnly = Object.keys(settingDefinitions).filter((setting) => !settingDefinitions[setting as SettingId].writable);
+      for (const key of keysOf(model, [...EXCLUDED_SETTINGS, ...readOnly])) expect(writes, key).not.toContain(key);
+      for (const item of itemsOf(record).filter((each) => EXCLUDED_SETTINGS.has(each.setting as SettingId))) expect(item).toMatchObject({ class: "excluded", verdict: "excluded" });
+      // The guard's registration and fresh lock read come before the first setting read.
+      const parameterRequests = peer.requests.filter((request) => request.includes("/vd/parameters/"));
+      expect(parameterRequests.slice(0, 2)).toEqual([`<id-a> post ${LOCK}?operation=regist`, `<id-a> get ${LOCK}`]);
+      // Silence writes first, their write backs last; each side-effect item written and written back before any plain test write.
+      const silence = keysOf(model, SILENCE_SETTINGS);
+      const sideEffects = keysOf(model, SIDE_EFFECT_SETTINGS);
+      const silenced = writes.findIndex((key) => !silence.has(key));
+      expect(silenced).toBeGreaterThan(0);
+      expect(writes.slice(0, silenced).every((key) => silence.has(key))).toBe(true);
+      expect(writes.slice(-silenced).every((key) => silence.has(key))).toBe(true);
+      const firstPlain = writes.findIndex((key, index) => index >= silenced && !sideEffects.has(key) && !/^(135|57[0-9]|58[0-9]|67[0-9]|68[0-9]):/.test(key));
+      const roundTrips = writes.slice(silenced, firstPlain);
+      expect(roundTrips.length).toBeGreaterThan(0);
+      for (let index = 0; index < roundTrips.length; index += 2) expect(roundTrips[index + 1], `round trip ${index / 2}`).toBe(roundTrips[index]);
+      // One subscription of every written address, before the first write.
+      const firstWrite = peer.requests.findIndex((request) => request.endsWith("?operation=value"));
+      const registered = new Set(peer.requests.slice(0, firstWrite).filter((request) => request.endsWith("?operation=regist")).map((request) => (/parameters\/([^?]+)/.exec(request) as RegExpExecArray)[1]));
+      for (const key of new Set(writes)) expect(registered.has(key), key).toBe(true);
+      expect(record.data.subscribed_addresses).toBe(new Set(writes).size);
+    });
+  }
+
+  it("prints a line per phase, the items that did not round-trip, and the counts", async () => {
+    const { peer } = await unit("URX22", fullUnit("URX22"));
+    const run = await urx(["self-test"], peer.listPort);
+    expect(run.exit).toBe(0);
+    const lines = run.stdout.split("\n");
+    expect(lines[0]).toMatch(/^self-test: [0-9]+ items on the URX22$/);
+    expect(lines[1]).toMatch(/^capture: [0-9]+ reads; [0-9]+ excluded, [0-9]+ not applicable, [0-9]+ unread$/);
+    expect(lines.slice(3, 8).map((line) => line.split(":")[0])).toEqual(["silence", "side effects", "test", "restore", "unsilence"]);
+    expect(run.stdout).toContain("input phantom (input 1): excluded");
+    expect(run.stdout).not.toContain(": round_tripped");
+    expect(lines.at(-2)).toMatch(/^self-test: .*[0-9]+ round_tripped.*; every written item was written back$/);
+  });
+
+  it("reads and plans every item in a dry run, and writes nothing", async () => {
+    const { peer, writes } = await unit("URX22", fullUnit("URX22"));
+    const run = await urx(["self-test", "--dry-run", "--json"], peer.listPort);
+    expect(run.exit).toBe(0);
+    expect(writes).toEqual([]);
+    expect(writesOf(peer.requests)).toEqual([]);
+    // No subscription beyond the guard's own.
+    expect(peer.requests.filter((request) => request.endsWith("?operation=regist"))).toEqual([`<id-a> post ${LOCK}?operation=regist`]);
+    const record = result(run.stdout);
+    expect(record.data.mode).toBe("dry_run");
+    const planned = itemsOf(record).filter((item) => item.planned !== null);
+    expect(planned.length).toBeGreaterThan(0);
+    expect(planned.every((item) => item.verdict === null)).toBe(true);
+    const phases = Object.fromEntries((record.data.phases as { phase: string; writes: number }[]).map((phase) => [phase.phase, phase.writes]));
+    expect(phases["test"]).toBeGreaterThan(0);
+    expect(phases["restore"]).toBe(phases["test"] + phases["side_effects"] / 2);
+    expect(record.data.subscribed_addresses).toBeGreaterThan(0);
+    const human = await urx(["self-test", "--dry-run"], peer.listPort);
+    expect(human.stdout).toContain("nothing is written (dry run)");
+    expect(human.stdout).toMatch(/channel fader \(channel 1\): would write 0\.01 dB, read 0 dB/);
+  });
+});
+
+describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
+  it("reports a clamped write as a mismatch and an ignored one, which no notification follows, as unsettled; both are written back", async () => {
+    const values = { ...fullUnit("URX22"), "140:0:0": 1, "139:0:0": 0 };
+    // The switch ignores every write; the fader stores -5 dB for any write but 0 dB.
+    const storeWrite = (path: string, value: number | string) => (path.endsWith("/140:0:0") ? null : path.endsWith("/139:0:0") && Number(value) !== 0 ? -500 : undefined);
+    const { peer, state } = await unit("URX22", values, { storeWrite });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(1);
+    const record = result(run.stdout);
+    expect(record.error).toBeNull();
+    expect(itemOf(record, "channel.on", { channel: 1 })).toMatchObject({ verdict: "unsettled", test_read: true, restore_read: true });
+    expect(itemOf(record, "channel.fader", { channel: 1 })).toMatchObject({ verdict: "mismatch", test_read: { value: -5, state: "finite", unit: "dB" } });
+    expect(itemsOf(record).filter((item) => item.verdict === "mismatch" || item.verdict === "unsettled")).toHaveLength(2);
+    expectAsRead(state(), values);
+    expect(writesOf(peer.requests).filter((key) => key === "140:0:0" || key === "139:0:0")).toHaveLength(4);
+    const human = await urx(["self-test"], peer.listPort);
+    expect(human.stdout).toContain("channel on (channel 1): unsettled, read on, wrote off, read back on, after the write back on");
+  });
+
+  it("reports a write the unit rejects, sends no write back for it, and exits 1", async () => {
+    const { peer } = await unit("URX22", fullUnit("URX22"), { writeResponses: { "/vd/parameters/140:0:1": 404 } });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(1);
+    const record = result(run.stdout);
+    expect(itemOf(record, "channel.on", { channel: 2 })?.verdict).toBe("rejected");
+    expect(itemOf(record, "channel.on", { channel: 1 })?.verdict).toBe("round_tripped");
+    expect(writesOf(peer.requests).filter((key) => key === "140:0:1")).toEqual(["140:0:1"]);
+  });
+
+  it("reports a write whose notification never arrives as unsettled, read anyway after the deadline", async () => {
+    const { peer } = await unit("URX22", fullUnit("URX22"), { unnotified: ["/vd/parameters/140:0:1"] });
+    const started = performance.now();
+    const run = await urx(["self-test", "--json"], peer.listPort, { timing: { deadlineMs: 150, windowMs: 5 } });
+    // The test write's and the write back's reads each wait for the deadline.
+    expect(performance.now() - started).toBeGreaterThanOrEqual(300);
+    expect(run.exit).toBe(1);
+    const record = result(run.stdout);
+    expect(itemOf(record, "channel.on", { channel: 2 })).toMatchObject({ verdict: "unsettled", test_read: true, restore_read: false });
+    expect(itemsOf(record).filter((item) => item.verdict === "unsettled")).toHaveLength(1);
+  });
+
+  it("refuses an unrestorable value read before any write", async () => {
+    // Raw 0 is no stereo channel and side (F13-L-A): the panel selection reads unmapped, which no write gives.
+    const { peer } = await unit("URX22", { ...fullUnit("URX22"), "762:0:0": 0 });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(1);
+    const record = result(run.stdout);
+    expect(record.error).toMatchObject({ code: "precondition_failed" });
+    expect(record.data).toMatchObject({ refused: true, restored: true, restore_lines: [] });
+    expect(itemOf(record, "panel.stereo-selection", {})?.verdict).toBe("unrestorable");
+    expect(itemsOf(record).filter((item) => item.verdict === "unrestorable")).toHaveLength(1);
+    expect(writesOf(peer.requests)).toEqual([]);
+    const human = await urx(["self-test"], peer.listPort);
+    expect(human.stdout).toContain("check: 1 values read cannot be written back as read; nothing was written");
+    expect(human.stdout).toContain("panel stereo-selection: unrestorable, read unmapped");
+  });
+
+  it("tests a recorder source only while the recorder is stopped", async () => {
+    const source = keysOf("URX44V", ["recorder.source"]);
+    const state = [...keysOf("URX44V", ["recorder.state"])][0] as string;
+    expect(source.size).toBeGreaterThan(0);
+    const recording = await unit("URX44V", { ...fullUnit("URX44V"), [state]: 3 });
+    const run = await urx(["self-test", "--json"], recording.peer.listPort);
+    expect(run.exit).toBe(0);
+    expect(itemsOf(result(run.stdout)).filter((item) => item.setting === "recorder.source").every((item) => item.verdict === "not_applicable")).toBe(true);
+    expect(readsOf(recording.peer.requests)).toContain(state);
+    expect(writesOf(recording.peer.requests).filter((key) => source.has(key))).toEqual([]);
+    await recording.peer.close();
+    const stopped = await unit("URX44V", { ...fullUnit("URX44V"), [state]: 0 });
+    const tested = await urx(["self-test", "--json"], stopped.peer.listPort);
+    expect(tested.exit).toBe(0);
+    expect(new Set(writesOf(stopped.peer.requests).filter((key) => source.has(key)))).toEqual(source);
+  });
+
+  it("does not write a setting the unit drives by what another setting reads, as a settings file's application does not", async () => {
+    const values = fullUnit("URX22");
+    const on = (setting: string, target: object) => (values[keyOf("URX22", setting, target) as string] = 1);
+    // Channel 1: the COMP and PEQ 1-knobs On. Channel 2: Auto Makeup On. FX 1: Mono Delay with Sync On.
+    on("channel.comp.one-knob.on", { channel: 1 });
+    on("channel.eq.one-knob.on", { channel: 1 });
+    on("channel.comp.auto-makeup", { channel: 2 });
+    const fx: FxParameterRule = FX_RETURN_RULES["bus.fx.parameter"];
+    const delay = fx.effects["mono-delay"];
+    values[keyOf("URX22", "bus.fx.type", { bus: "fx-1" }) as string] = Number(delay?.selector["fx-1"]);
+    values[`${fx.buses["fx-1"]?.array}:0:${delay?.parameters["sync"]?.slot}`] = 1;
+    // A Delay Time of 0.1 ms (raw 1): raw 0 is below its range.
+    values[`${fx.buses["fx-1"]?.array}:0:${delay?.parameters["delay-time"]?.slot}`] = 1;
+    const { peer } = await unit("URX22", values);
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(0);
+    const record = result(run.stdout);
+    // Every driven item read is not applicable, and none is written; a value 0 does not decode to is unread.
+    const writes = writesOf(peer.requests);
+    const driven = [
+      ...["channel.comp.threshold", "channel.comp.ratio", "channel.comp.gain", "channel.comp.knee", "channel.comp.attack", "channel.comp.release"].map((setting) => [setting, { channel: 1 }] as const),
+      ...["low", "low-mid", "high-mid", "high"].map((band) => ["channel.eq.band.gain", { channel: 1, band }] as const),
+      ["channel.comp.gain", { channel: 2 }] as const,
+    ];
+    for (const [setting, target] of driven) {
+      expect(["not_applicable", "unread"], `${setting} ${JSON.stringify(target)}`).toContain(itemOf(record, setting, target)?.verdict);
+      expect(writes).not.toContain(keyOf("URX22", setting, target));
+    }
+    expect(itemOf(record, "channel.comp.threshold", { channel: 1 })?.verdict).toBe("not_applicable");
+    expect(itemOf(record, "channel.eq.band.gain", { channel: 1, band: "low" })?.verdict).toBe("not_applicable");
+    expect(itemOf(record, "channel.comp.gain", { channel: 2 })?.verdict).toBe("not_applicable");
+    expect(itemOf(record, "bus.fx.parameter", { bus: "fx-1", effect: "mono-delay", parameter: "delay-time" })?.verdict).toBe("not_applicable");
+    // The same settings where nothing drives them are written.
+    expect(itemOf(record, "channel.comp.threshold", { channel: 2 })?.verdict).toBe("round_tripped");
+    expect(writes).toContain(keyOf("URX22", "channel.comp.threshold", { channel: 2 }));
+  });
+});
+
+describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
+  it("round-trips a side-effect item on its own, and the final write back restores what it changed natively", async () => {
+    const values = fullUnit("URX22");
+    const link = keyOf("URX22", "channel.stereo-link", { channel: 1 }) as string;
+    const pan = keyOf("URX22", "channel.pan", { channel: 1 }) as string;
+    values[pan] = 10;
+    const { peer, state, writes } = await unit("URX22", values, { writeEffects: { [`/vd/parameters/${link}`]: { [pan]: 0 } } });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(0);
+    // The link's own two writes follow each other, before the pan's test write.
+    const keys = writes.map((write) => write.key);
+    const linkWrites = keys.flatMap((key, index) => (key === link ? [index] : []));
+    expect(linkWrites.length).toBe(3);
+    expect(linkWrites[1]).toBe((linkWrites[0] as number) + 1);
+    expect(keys.indexOf(pan)).toBeGreaterThan(linkWrites[1] as number);
+    expect(String(state().get(pan))).toBe("10");
+    expect(String(state().get(link))).toBe("0");
+  });
+
+  it("lists among the restore lines a setting a side-effect write changed natively, when a stop comes before its write back", async () => {
+    const values = fullUnit("URX22");
+    const link = keyOf("URX22", "channel.stereo-link", { channel: 1 }) as string;
+    const pan = keyOf("URX22", "channel.pan", { channel: 1 }) as string;
+    values[pan] = 10;
+    const signal = interrupts();
+    let linkWrites = 0;
+    const { peer, state } = await unit("URX22", values, {
+      writeEffects: { [`/vd/parameters/${link}`]: { [pan]: 0 } },
+      // Ctrl+C once the link has been written and written back, before the pan's own test write.
+      onWrite: (key) => {
+        if (key === link && ++linkWrites === 2) signal.send();
+      },
+    });
+    const run = await urx(["self-test", "--json"], peer.listPort, { interrupts: signal });
+    expect(run.exit).toBe(130);
+    const record = result(run.stdout);
+    expect(writesOf(peer.requests)).not.toContain(pan);
+    expect(record.data.restore_lines).toContain("channel pan set --channel=1 --value=10");
+    expect(itemOf(record, "channel.pan", { channel: 1 })?.verdict).toBe("not_restored");
+    const replay = await urx(["run", commandFile(record.data.restore_lines as string[])], peer.listPort);
+    expect(replay.exit).toBe(0);
+    expectAsRead(state(), values);
+  });
+
+  it("writes an Insert-FX selector holding an effect to none, and one holding none to another holder's effect", async () => {
+    const values = fullUnit("URX44");
+    const rule = INSERT_FX_RULES["channel.insert-fx.type"].value as unknown as { none: { raw: string }; choices: { token: string; raw: string; models?: string[] }[] };
+    const effect = rule.choices.find((choice) => choice.models === undefined || choice.models.includes("URX44")) as { token: string; raw: string };
+    const first = keyOf("URX44", "channel.insert-fx.type", { channel: 1 }) as string;
+    const second = keyOf("URX44", "channel.insert-fx.type", { channel: 2 }) as string;
+    for (const channel of [1, 2, 3, 4]) values[keyOf("URX44", "channel.insert-fx.type", { channel }) as string] = Number(rule.none.raw);
+    values[first] = Number(effect.raw);
+    const { peer, writes, state } = await unit("URX44", values);
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(0);
+    const at = (key: string) => writes.filter((write) => write.key === key).map((write) => String(write.value));
+    expect(at(first).slice(0, 2)).toEqual([rule.none.raw, effect.raw]);
+    expect(at(second).slice(0, 2)).toEqual([effect.raw, rule.none.raw]);
+    expect(String(state().get(first))).toBe(effect.raw);
+    expect(String(state().get(second))).toBe(rule.none.raw);
+    // The engine's parameters are items once, at the first holder holding it.
+    const parameters = itemsOf(result(run.stdout)).filter((item) => item.setting === "channel.insert-fx.parameter");
+    expect(parameters.length).toBeGreaterThan(0);
+    expect(parameters.every((item) => item.target.channel === 1 && item.target.effect === effect.token)).toBe(true);
+  });
+});
+
+describe("a stopped self-test (ST-5, ST-6)", { timeout: FULL_RUN_MS }, () => {
+  it("stops at a Console Lock, writes nothing more, nothing back, and its restore lines put the unit back", async () => {
+    const values = { ...fullUnit("URX22"), "725:0:0": 50, "725:0:1": 30 };
+    const silence = keysOf("URX22", SILENCE_SETTINGS);
+    let writes = 0;
+    let locked = false;
+    const { peer, state } = await unit("URX22", values, {
+      onWrite: () => {
+        writes += 1;
+      },
+      // The lock is set while the silence writes' reads run, before any other test write.
+      onRead: () => {
+        if (locked || writes === 0) return;
+        locked = true;
+        peer?.notify("<id-a>", LOCK, 1);
+      },
+    });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(6);
+    const record = result(run.stdout);
+    expect(record.error).toMatchObject({ code: "precondition_failed" });
+    expect(record.data.restored).toBe(false);
+    // Every silence write was accepted before the lock; nothing was written after them.
+    expect(new Set(writesOf(peer.requests))).toEqual(silence);
+    expect(writesOf(peer.requests)).toHaveLength(silence.size);
+    const left = itemsOf(record).filter((item) => item.verdict === "not_restored");
+    expect(left.length).toBe(silence.size);
+    expect(left.every((item) => SILENCE_SETTINGS.has(item.setting as SettingId))).toBe(true);
+    expect(record.data.restore_lines).toHaveLength(silence.size);
+    expect(record.data.restore_lines).toContain("output level set --output=phones-1 --value=5");
+    // The lines run as a command file once the unit is unlocked write back what was read.
+    await peer.close();
+    const unlocked = await unit("URX22", Object.fromEntries(state()));
+    const replay = await urx(["run", commandFile(record.data.restore_lines as string[]), "--json"], unlocked.peer.listPort);
+    expect(replay.exit).toBe(0);
+    expectAsRead(unlocked.state(), values);
+  });
+
+  it("stops at Ctrl+C after a test write, writes nothing back, and lists the restore lines in K36 order with the silence items last", async () => {
+    const values = { ...fullUnit("URX22"), "725:0:0": 50 };
+    const silence = keysOf("URX22", SILENCE_SETTINGS);
+    const signal = interrupts();
+    let count = 0;
+    const { peer, state } = await unit("URX22", values, {
+      // At the first side-effect test write, after every silence write.
+      onWrite: () => {
+        count += 1;
+        if (count === silence.size + 1) signal.send();
+      },
+    });
+    const run = await urx(["self-test"], peer.listPort, { interrupts: signal });
+    expect(run.exit).toBe(130);
+    expect(writesOf(peer.requests)).toHaveLength(silence.size + 1);
+    const lines = run.stdout.split("\n");
+    const at = lines.indexOf("self-test: these lines write back what was not restored; save them to a file and run it with `urx run <file>` once the unit is unlocked or connected again:");
+    expect(at).toBeGreaterThan(0);
+    const restore = lines.slice(at + 1).filter((line) => line !== "" && !line.startsWith("self-test:"));
+    expect(restore).toHaveLength(silence.size + 1);
+    expect(restore[0]).toBe("channel stereo-link set --channel=1 --value=off");
+    expect(restore.slice(1).every((line) => /^(output level|bus fader|input gain|source gain) set /.test(line))).toBe(true);
+    expect(run.stderr).toContain("interrupted");
+    // The restore lines run as a command file put the unit back.
+    const replay = await urx(["run", commandFile(restore)], peer.listPort);
+    expect(replay.exit).toBe(0);
+    expectAsRead(state(), values);
+  });
+
+  it("stops at a write whose acceptance is unknown, keeps its uncertain verdict, exits 5 and lists the item among the restore lines", async () => {
+    // The unit takes the write to channel 2's switch and never answers it: the transport's response deadline passes.
+    const { peer } = await unit("URX22", fullUnit("URX22"), { holdWrites: ["/vd/parameters/140:0:1"] });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(5);
+    const record = result(run.stdout);
+    expect(record.error).toMatchObject({ code: "response_timeout" });
+    expect(itemOf(record, "channel.on", { channel: 1 })?.verdict).toBe("not_restored");
+    expect(itemOf(record, "channel.on", { channel: 2 })?.verdict).toBe("uncertain");
+    expect(record.data.restore_lines).toContain("channel on set --channel=1 --value=off");
+    expect(record.data.restore_lines).toContain("channel on set --channel=2 --value=off");
+  });
+});
+
+describe("where self-test runs (ST-7)", { timeout: FULL_RUN_MS }, () => {
+  it("is refused on a command-file line before any device is involved", async () => {
+    const { peer } = await unit("URX22", {});
+    const run = await urx(["run", commandFile(["self-test"]), "--json"], peer.listPort);
+    expect(run.exit).toBe(2);
+    expect(writesOf(peer.requests)).toEqual([]);
+  });
+
+  it("is listed in help with its arguments, none of which narrows its items", async () => {
+    const { peer } = await unit("URX22", {});
+    const root = await urx(["--help"], peer.listPort);
+    expect(root.stdout).toMatch(/\n {2}self-test +Write each setting of the connected device to another value and back/);
+    const own = await urx(["self-test", "--help"], peer.listPort);
+    expect(own.stdout).toContain("Usage: urx self-test [--device <device-id>] [--json] [--verbose] [--dry-run]");
+    expect(own.stdout).toContain("+48V, the oscillator, the sample rate, Follow USB and Auto Power OFF are never written");
+    const narrowed = await urx(["self-test", "--setting", "channel.fader", "--json"], peer.listPort);
+    expect(narrowed.exit).toBe(2);
+    expect(peer.requests).toEqual([]);
+  });
+});

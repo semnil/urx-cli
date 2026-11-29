@@ -1,0 +1,990 @@
+// `urx self-test` (F22-T-A): an operator-run round trip against the connected
+// unit. Each included setting is read once, written to another valid value,
+// read back, written back to the value read and read again. Output levels,
+// bus masters and input gains are written to their lowest value first and
+// written back last; a setting whose write changes other settings natively is
+// round-tripped on its own before the rest. A round trip shows that an
+// address keeps and returns a value; it is not support evidence (D01/D12).
+
+import {
+  decimalValue,
+  FX_RETURN_RULES,
+  INSERT_FX_PARAMETER_RULES,
+  isDecimalValue,
+  KNOB_RULES,
+  settingDefinitions,
+  STEREO_CHANNELS,
+  type FxParameterRule,
+  type InsertParameterRule,
+  type KnobAssignmentRule,
+  type Model,
+  type SettingId,
+} from "@urx/device-control/catalog";
+import {
+  ConsoleLockGuard,
+  deviceDriven,
+  dryRunSetting,
+  fxParameterOrder,
+  insertParameterOrder,
+  k36Order,
+  OperationContext,
+  operationFailureOf,
+  readSetting,
+  targetsOf,
+  validateSetting,
+  writeAddressesOf,
+  writeSetting,
+  type OperationFailure,
+  type ParameterAddress,
+  type TransportNotification,
+  type TransportSubscription,
+  type WriteProgress,
+} from "@urx/device-control/operations";
+import { COMMANDS } from "./cli/commands.js";
+import { isWritable, SETTING_BINDINGS, type SettingBinding } from "./cli/settings.js";
+import { argumentText } from "./command-file.js";
+import { CommandRun, type Outcome } from "./command-run.js";
+import { onConnection, type ConsoleCommand, type VerifiedDevice } from "./connect.js";
+import { ABANDONED } from "./interrupts.js";
+import { AddonTransport } from "./native/transport.js";
+import { baseExitCode, EXIT, type ResultError } from "./result.js";
+import { settingLabel, type SettingIo } from "./setting.js";
+import { decimalText, isSupported, quoted, sameValue, targetRuleOf, valueJson, valueText } from "./values.js";
+
+/** Settings the run never writes: +48V, the oscillator's sound, the clock, and the power (F22-T-A). */
+export const EXCLUDED_SETTINGS: ReadonlySet<SettingId> = new Set<SettingId>([
+  "input.phantom",
+  "oscillator.on",
+  "device.sample-rate",
+  "device.follow-usb",
+  "device.auto-power-off",
+  "device.auto-power-off-time",
+]);
+
+/** Settings written to their lowest value before every other write, and written back after every other write back. */
+export const SILENCE_SETTINGS: ReadonlySet<SettingId> = new Set<SettingId>(["output.level", "bus.fader", "input.gain", "source.gain"]);
+
+/** Settings whose own contract states that a write changes other settings (ST-2): each is round-tripped on its own first. */
+export const SIDE_EFFECT_SETTINGS: ReadonlySet<SettingId> = new Set<SettingId>([
+  "channel.stereo-link",
+  "channel.pan-mode",
+  "channel.processing-mode",
+  "channel.ssmcs.preset",
+  "channel.comp.one-knob.on",
+  "channel.comp.one-knob.level",
+  "channel.eq.one-knob.on",
+  "channel.eq.one-knob.type",
+  "channel.eq.one-knob.level",
+  "bus.peq.one-knob.on",
+  "bus.peq.one-knob.type",
+  "bus.peq.one-knob.level",
+  "channel.insert-fx.type",
+  "bus.insert-fx.type",
+  "bus.fx.type",
+  "bus.type",
+  "bus.eq.type",
+  "bus.pan-link",
+  "bus.geq.link",
+]);
+
+/** The Multi-band compressor's 1-knob parameters, which set other parameters of its engine. */
+const SIDE_EFFECT_PARAMETERS: ReadonlySet<string> = new Set(["one-knob-on", "one-knob-level"]);
+
+/** How long the reads after a phase's writes wait for those writes' own notifications: the transport's response bound. */
+const SETTLE_DEADLINE_MS = 5000;
+/** How long the reads wait after a write that changed nothing, which no notification follows. */
+const SETTLE_WINDOW_MS = 600;
+/** The longest single wait while settling, so a stop is seen without a notification. */
+const SETTLE_TICK_MS = 250;
+
+/** The input address entries one subscription takes (K11-A). */
+const SUBSCRIPTION_ENTRIES = 8192;
+
+/** The names a name is written to for its round trip: the first that differs from the name read. */
+const TEST_NAMES = ["urx-test", "urx-test-2"];
+
+/**
+ * The causes a failure is the item's own with, which leave the run going: a
+ * refusal by the unit, a prerequisite, a target or value the model refuses,
+ * an answer that is not a value. Any other cause stops the run (ST-5).
+ */
+const OWN_CAUSES: ReadonlySet<string> = new Set(["device_rejected", "precondition_failed", "invalid_input", "unsupported_operation", "invalid_response"]);
+
+/** The verdicts that fail the run once every written item is written back (F22-T-A). */
+const FINDINGS: ReadonlySet<string> = new Set(["mismatch", "restore_mismatch", "rejected", "unsettled"]);
+
+type Verdict =
+  | "round_tripped"
+  | "mismatch"
+  | "restore_mismatch"
+  | "rejected"
+  | "uncertain"
+  | "unsettled"
+  | "unread"
+  | "not_applicable"
+  | "unrestorable"
+  | "unrestorable_effect"
+  | "excluded"
+  | "not_restored";
+
+type Class = "excluded" | "silence" | "side_effect" | "plain";
+
+type Target = Readonly<Record<string, string | number>>;
+
+/** A knob assignment's three strings (F12-K-A). */
+interface Triple {
+  readonly function: unknown;
+  readonly parameter1: unknown;
+  readonly parameter2: unknown;
+}
+
+/** One setting at one target, through the run. */
+interface Item {
+  readonly binding: SettingBinding;
+  readonly setting: SettingId;
+  readonly target: Target;
+  readonly cls: Class;
+  /** The rule its values are read and shown with; undefined for the knob assignment. */
+  readonly rule: ReturnType<typeof targetRuleOf>;
+  captured?: unknown;
+  /** The value read, in the form a write takes; undefined where no write gives it. */
+  restoreValue?: unknown;
+  /** The value the unit is taken to hold, in the form a write takes: the last read, or the last accepted write's plan. */
+  current?: unknown;
+  test?: { readonly requested: unknown; readonly planned: unknown };
+  testRead?: unknown;
+  restoreRead?: unknown;
+  /** The keys of the addresses its writes change, for the notifications its reads wait for. */
+  keys?: readonly string[];
+  /** Whether a test write was sent, so a write back is owed. */
+  written: boolean;
+  /** Whether the last write back owed was accepted and read. */
+  restored: boolean;
+  /** The notification count once its last write back was read: a later notification of its address changed it again. */
+  settledAt?: number;
+  /** Whether a read after one of its writes found no notification of that write by the deadline. */
+  unsettled: boolean;
+  verdict: Verdict | null;
+}
+
+/** The arguments of one `self-test` command: its items are fixed, so nothing narrows them. */
+interface SelfTestRequest {
+  readonly arguments: ReadonlyMap<string, string | true>;
+}
+
+/** The settle timing, for tests; `SETTLE_DEADLINE_MS` and `SETTLE_WINDOW_MS` otherwise. */
+interface Timing {
+  readonly deadlineMs: number;
+  readonly windowMs: number;
+}
+
+/** What a phase sent, or in a dry run would send: setting reads and setting writes, a composite one counted once. */
+interface Traffic {
+  reads: number;
+  writes: number;
+}
+
+const PHASE_NAMES = ["capture", "silence", "side_effects", "test", "restore", "unsilence"] as const;
+type PhaseName = (typeof PHASE_NAMES)[number];
+
+const FX: FxParameterRule = FX_RETURN_RULES["bus.fx.parameter"];
+const KNOB: KnobAssignmentRule = KNOB_RULES["knob.assignment"];
+const insertRule = (setting: "channel.insert-fx.parameter" | "bus.insert-fx.parameter"): InsertParameterRule => INSERT_FX_PARAMETER_RULES[setting];
+
+const keyOf = (at: ParameterAddress) => `${at.paramId}:${at.x}:${at.y}`;
+
+/** A failure that is the item's own and leaves the run going; undefined for one that stops it. */
+function ownFailureOf(context: OperationContext, error: unknown): OperationFailure | undefined {
+  const failure = operationFailureOf(error);
+  return failure !== undefined && OWN_CAUSES.has(failure.code) && context.stopping === undefined ? failure : undefined;
+}
+
+/** The addresses a write of the item sends to, as urx-device names them; none where it refuses the target. */
+function addressesOf(model: Model, item: Item): readonly ParameterAddress[] {
+  try {
+    return writeAddressesOf(model, item.setting, item.target);
+  } catch (error) {
+    if (operationFailureOf(error) === undefined) throw error;
+    return [];
+  }
+}
+
+/** A number in the form a write takes: decimal text, so a plan rounds its exact value. */
+const asDecimal = (value: unknown): unknown => (typeof value === "number" && Number.isFinite(value) ? (decimalValue(String(value)) ?? value) : value);
+
+/** A value read, in the form a write takes: a knob's three strings, a name read as text, a number as decimal text; undefined for a preset name. */
+function writeValueOf(item: Item, read: unknown): unknown {
+  if (item.setting === "knob.assignment") {
+    const components = read as Readonly<Record<string, { readonly value?: unknown } | string | undefined>>;
+    const of = (name: string) => {
+      const component = components[name];
+      return typeof component === "object" && component !== null ? component.value : component;
+    };
+    return { function: of("function"), parameter1: of("parameter1"), parameter2: of("parameter2") };
+  }
+  if (item.rule?.kind === "name" && typeof read === "object" && read !== null) {
+    const name = read as { readonly kind?: string; readonly text?: string };
+    return name.kind === "text" ? name.text : undefined;
+  }
+  return asDecimal(read);
+}
+
+const isTriple = (value: unknown): value is Triple => typeof value === "object" && value !== null && "function" in value;
+
+/** Whether two values in the form a write takes are the same: numbers by their decimal text, a knob's strings one by one. */
+function same(a: unknown, b: unknown): boolean {
+  if (a === undefined || b === undefined) return false;
+  if (isTriple(a) || isTriple(b)) return isTriple(a) && isTriple(b) && a.function === b.function && a.parameter1 === b.parameter1 && a.parameter2 === b.parameter2;
+  return sameValue(asDecimal(a), asDecimal(b));
+}
+
+/** A number of a public unit, written without binary noise. */
+const asValue = (value: number) => decimalValue(decimalText(value));
+const numberOf = (value: unknown): number | undefined => (isDecimalValue(value) ? Number(value.decimal) : typeof value === "number" ? value : undefined);
+
+/** `values` from the one after `own`, wrapping, without `own`; all of them where `own` is not among them. */
+function rotation<T>(values: readonly T[], own: unknown): T[] {
+  const at = values.indexOf(own as T);
+  return at < 0 ? [...values] : [...values.slice(at + 1), ...values.slice(0, at)];
+}
+
+/** The nearest of `stops` above `number`, then the nearest below it; the first stop where there is no number. */
+function neighbours(stops: readonly number[], number: number | undefined): unknown[] {
+  if (number === undefined) return stops.slice(0, 1).map(asValue);
+  const above = stops.find((stop) => stop > number + 1e-9);
+  const below = [...stops].reverse().find((stop) => stop < number - 1e-9);
+  return [above, below].filter((stop) => stop !== undefined).map((stop) => asValue(stop as number));
+}
+
+/** `number` one `step` up, then down, within `min` … `max`; `min` where there is no number. */
+function steps(number: number | undefined, step: number, min: number, max: number): unknown[] {
+  if (number === undefined) return [asValue(min)];
+  return [number + step, number - step].filter((value) => value >= min - 1e-9 && value <= max + 1e-9).map(asValue);
+}
+
+/**
+ * The values a plain item's test write may take (ST-8), in the order tried:
+ * the first one its planner takes to another value than the one read is its
+ * test value. A switch's other state; the next choice, token, selection or
+ * numeric-set member, wrapping; the next grid step or stop up, then down,
+ * a REV-X Reverb Time's among the stops of the Room Size read (`context`); a
+ * fixed test name; the next listed knob triple.
+ */
+function candidates(model: Model, item: Item, context?: number): unknown[] {
+  const own = item.restoreValue;
+  if (item.setting === "knob.assignment") {
+    const triple = own as Triple;
+    const at = KNOB.triples.findIndex(([name, first, second]) => name === triple.function && first === triple.parameter1 && second === triple.parameter2);
+    return rotation(KNOB.triples, KNOB.triples[at]).map(([name, first, second]) => ({ function: name, parameter1: first, parameter2: second }));
+  }
+  const rule = item.rule;
+  if (rule === undefined) return [];
+  const number = numberOf(own);
+  switch (rule.kind) {
+    case "switch":
+      return typeof own === "boolean" ? [!own] : [true, false];
+    case "flag":
+      return [];
+    case "choice":
+      return rotation(rule.choices, own);
+    case "selector":
+      return rotation([...(rule.none === undefined ? [] : [rule.none.value]), ...rule.choices.filter((choice) => choice.models === undefined || choice.models.includes(model)).map((choice) => choice.token)], own);
+    case "port-choice": {
+      const present = (rule.byModel[model] ?? []).map((each) => each.token);
+      return rotation((rule.writes ?? [rule.none.value, ...present]).filter((token) => token === rule.none.value || present.includes(token)), own);
+    }
+    case "stereo-selection":
+      return rotation(
+        STEREO_CHANNELS[model].flatMap((channel) => [`channel-${channel}-left`, `channel-${channel}-right`]),
+        own,
+      );
+    case "name":
+      return TEST_NAMES.map((name) => [...name].slice(0, rule.maxCodePoints).join("")).filter((name) => name !== own);
+    case "numeric-set":
+      return rotation(rule.values, number).map(asValue);
+    case "text-index":
+      return steps(number, 1, rule.min, rule.max);
+    case "grid":
+      return steps(number, rule.step ?? 1 / rule.scale, rule.min, rule.max);
+    case "stops":
+      return neighbours(
+        rule.stops.map((stop) => stop / rule.scale),
+        number,
+      );
+    case "context-stops": {
+      // The stops at the Room Size the run read, or at every Room Size where it read none; the write plans them at the one it reads.
+      const tables = rule.contexts[item.target.effect as string] ?? [];
+      const table = context === undefined ? undefined : tables[context];
+      return neighbours(
+        [...new Set(table ?? tables.flat())].sort((a, b) => a - b).map((stop) => stop / rule.scale),
+        number,
+      );
+    }
+  }
+}
+
+/** The Room Size the run read for a REV-X Reverb Time item (F06-F): the value of its effect's context slot at its bus, where it read one. */
+function contextOf(item: Item, items: readonly Item[]): number | undefined {
+  const rule = item.rule;
+  if (rule?.kind !== "context-stops" || item.setting !== "bus.fx.parameter") return undefined;
+  const parameter = Object.entries(FX.effects[item.target.effect as string]?.parameters ?? {}).find(([, field]) => field?.slot === rule.contextSlot)?.[0];
+  const sibling = items.find((other) => other.setting === item.setting && other.target.bus === item.target.bus && other.target.effect === item.target.effect && other.target.parameter === parameter);
+  return numberOf(sibling?.restoreValue);
+}
+
+/** The value a silence item is written to: its rule's -inf where it has one, its lowest value otherwise. */
+function silenceValue(item: Item): unknown {
+  const rule = item.rule;
+  if (rule?.kind === "grid") return rule.sentinel?.value ?? asValue(rule.min);
+  if (rule?.kind === "stops") return rule.sentinel?.value ?? asValue((rule.stops[0] as number) / rule.scale);
+  return undefined;
+}
+
+/** The text a `--value` takes for a value: on or off, a token or a name as it is, a number's decimal text. */
+function valueArgument(value: unknown): string {
+  if (value === true) return "on";
+  if (value === false) return "off";
+  if (isDecimalValue(value)) return value.decimal;
+  return String(value);
+}
+
+/** The `set` line that writes `value` at a target, in the command-file syntax (ST-6): the set command's arguments in its own order. */
+function setLine(binding: SettingBinding, target: Target, value: unknown): string {
+  const given: Record<string, string | number> = { ...target };
+  if (binding.target === "knob") Object.assign(given, value as Triple);
+  else if (binding.selection === true) {
+    const match = /^channel-([0-9]+)-(left|right)$/.exec(String(value));
+    if (match !== null) Object.assign(given, { channel: match[1], side: match[2] });
+  } else given["value"] = valueArgument(value);
+  const set = COMMANDS.find((command) => command.path.join(" ") === [...binding.path, "set"].join(" "));
+  const args = (set?.arguments ?? []).filter((spec) => given[spec.name] !== undefined).map((spec) => `--${spec.name}=${argumentText(String(given[spec.name]))}`);
+  return [...binding.path, "set", ...args].join(" ");
+}
+
+/**
+ * The keys of the addresses a write from `from` to `to` changes: a knob's
+ * components that take another string, or every address of the item.
+ */
+function changedKeys(item: Item, from: unknown, to: unknown): readonly string[] {
+  const keys = item.keys ?? [];
+  if (!isTriple(from) || !isTriple(to)) return keys;
+  return keys.filter((_, index) => {
+    const name = KNOB.components[index]?.name as keyof Triple;
+    return from[name] !== to[name];
+  });
+}
+
+/** The class of a setting: never written, written to its lowest value first, round-tripped on its own first, or tested with the rest. */
+const classOf = (setting: SettingId): Class =>
+  !isWritable(setting) || EXCLUDED_SETTINGS.has(setting) ? "excluded" : SILENCE_SETTINGS.has(setting) ? "silence" : SIDE_EFFECT_SETTINGS.has(setting) ? "side_effect" : "plain";
+
+/** A setting read's value or its failure of its own; null once the run has stopped. */
+type ReadOutcome = { readonly value: unknown } | { readonly failure: OperationFailure } | null;
+
+/** One self-test, from its arguments to its result. */
+class SelfTestCommand {
+  readonly command = "self-test";
+  readonly dryRun: boolean;
+  device: VerifiedDevice | null = null;
+  readonly #timing: Timing;
+  #model: Model = "URX22";
+  #items: Item[] = [];
+  #ran = false;
+  /** Whether an unrestorable capture refused the run before any write. */
+  #refused = false;
+  readonly #traffic = Object.fromEntries(PHASE_NAMES.map((name) => [name, { reads: 0, writes: 0 }])) as Record<PhaseName, Traffic>;
+  #subscribed = 0;
+  /** The notification count once the run's subscriptions were active: a later notification of an address is a change. */
+  #baseline = 0;
+  /** Whether the last write back was read, so nothing the run wrote is left changed. */
+  #finished = false;
+  /** Per address key, the count of notifications when its latest arrived. */
+  readonly #seen = new Map<string, number>();
+  #notified = 0;
+  #wake: (() => void) | null = null;
+
+  constructor(request: SelfTestRequest, timing: Timing = { deadlineMs: SETTLE_DEADLINE_MS, windowMs: SETTLE_WINDOW_MS }) {
+    this.#timing = timing;
+    this.dryRun = request.arguments.has("dry-run");
+  }
+
+  #item(binding: SettingBinding, target: Target, cls: Class): Item {
+    const setting = binding.setting;
+    return { binding, setting, target, cls, rule: setting === "knob.assignment" ? undefined : targetRuleOf(setting, target), written: false, restored: false, unsettled: false, verdict: cls === "excluded" ? "excluded" : null };
+  }
+
+  /** Every target of every bound setting the catalog enumerates on the model, the excluded ones with their verdict. */
+  #enumerate(): Item[] {
+    return SETTING_BINDINGS.flatMap((binding) =>
+      (targetsOf(settingDefinitions[binding.setting].rule, this.#model) as Target[]).map((target) => this.#item(binding, target, classOf(binding.setting))),
+    );
+  }
+
+  #count(phase: PhaseName, kind: keyof Traffic, count = 1): void {
+    this.#traffic[phase][kind] += count;
+  }
+
+  /** Waits for `work`, a release or an activation; a failure of it is a stop. False when it failed or a second Ctrl+C abandoned it. */
+  async #settled(run: CommandRun, work: Promise<void>): Promise<boolean> {
+    const failed = await run.interruption.race(work.then(() => null, (error: unknown) => error));
+    if (failed === ABANDONED) return false;
+    if (failed !== null) run.stopWith(failed);
+    return failed === null;
+  }
+
+  /** One setting read: its value, or a failure of its own that does not stop the run; null once the run has stopped. */
+  async #read(run: CommandRun, context: OperationContext, phase: PhaseName, setting: SettingId, target: Target): Promise<ReadOutcome> {
+    if (run.first() !== null) return null;
+    this.#count(phase, "reads");
+    const read = await run.interruption.race(
+      readSetting(context, setting as never, target as never).then(
+        (reading) => ({ value: (reading as { value: unknown }).value }),
+        (error: unknown) => ({ error }),
+      ),
+    );
+    if (read === ABANDONED) return null;
+    if ("value" in read) return read;
+    const failure = ownFailureOf(context, read.error);
+    if (failure === undefined) {
+      run.stopWith(read.error);
+      return null;
+    }
+    return { failure };
+  }
+
+  /**
+   * The effect-parameter items of the effects the unit holds (F18-X-A): each
+   * Insert-FX engine's parameters at the first holder holding it, in K36
+   * order, and each FX bus's effect's parameters, from the selectors the run
+   * read.
+   */
+  async #effectItems(run: CommandRun, context: OperationContext, items: readonly Item[]): Promise<Item[] | null> {
+    const found: Item[] = [];
+    const add = (setting: SettingId, target: Target) => {
+      const binding = SETTING_BINDINGS.find((each) => each.setting === setting) as SettingBinding;
+      found.push(this.#item(binding, target, SIDE_EFFECT_PARAMETERS.has(target.parameter as string) ? "side_effect" : "plain"));
+    };
+    const selected = async (setting: SettingId, target: Target): Promise<string | undefined | null> => {
+      const own = items.find((item) => item.setting === setting && Object.entries(target).every(([key, value]) => item.target[key] === value));
+      if (own !== undefined) return typeof own.captured === "string" ? own.captured : undefined;
+      const read = await this.#read(run, context, "capture", setting, target);
+      if (read === null) return null;
+      return "value" in read && typeof read.value === "string" ? read.value : undefined;
+    };
+    for (const [setting, type] of [
+      ["channel.insert-fx.parameter", "channel.insert-fx.type"],
+      ["bus.insert-fx.parameter", "bus.insert-fx.type"],
+    ] as const) {
+      const effects = insertRule(setting).effects;
+      const engines = new Set<number>();
+      // The holders the model has, in K36 order.
+      for (const holder of targetsOf(settingDefinitions[type].rule, this.#model) as Target[]) {
+        const effect = await selected(type, holder);
+        if (effect === null) return null;
+        const entry = effect === undefined ? undefined : effects[effect];
+        if (effect === undefined || entry === undefined || engines.has(entry.engine)) continue;
+        engines.add(entry.engine);
+        for (const { parameter, band } of insertParameterOrder(setting, effect)) add(setting, { ...holder, effect, parameter, ...(band === undefined ? {} : { band }) });
+      }
+    }
+    for (const bus of FX.knownBuses) {
+      if (FX.buses[bus] === undefined) continue;
+      const effect = await selected("bus.fx.type", { bus });
+      if (effect === null) return null;
+      const entry = effect === undefined ? undefined : FX.effects[effect];
+      if (effect === undefined || entry === undefined) continue;
+      for (const parameter of fxParameterOrder(effect)) add("bus.fx.parameter", { bus, effect, parameter });
+    }
+    return found;
+  }
+
+  /** Reads each item once; a failed prerequisite makes it `not_applicable`, another failure of its own `unread`. */
+  async #capture(run: CommandRun, context: OperationContext, items: readonly Item[]): Promise<boolean> {
+    for (const item of items) {
+      if (item.verdict !== null) continue;
+      const read = await this.#read(run, context, "capture", item.setting, item.target);
+      if (read === null) return false;
+      if ("failure" in read) {
+        item.verdict = read.failure.code === "precondition_failed" ? "not_applicable" : read.failure.code === "unsupported_operation" ? "excluded" : "unread";
+        continue;
+      }
+      item.captured = read.value;
+      item.restoreValue = writeValueOf(item, read.value);
+      item.current = item.restoreValue;
+    }
+    return true;
+  }
+
+  /**
+   * What a write of `value` plans, by the setting's own planner: its static
+   * checks first, so a value they refuse costs no device read, then its dry
+   * run, which reads what the plan needs of the device. The planned value, or
+   * the code of the refusal.
+   */
+  async #plan(context: OperationContext, item: Item, value: unknown): Promise<{ readonly planned: unknown } | { readonly code: string }> {
+    if (value === undefined) return { code: "invalid_input" };
+    try {
+      validateSetting(this.#model, item.setting as never, item.target as never, value as never);
+      return { planned: (await dryRunSetting(context, item.setting as never, item.target as never, value as never)).planned };
+    } catch (error) {
+      const failure = ownFailureOf(context, error);
+      if (failure === undefined) throw error;
+      return { code: failure.code };
+    }
+  }
+
+  /**
+   * The checks before any write. A setting the unit drives by what another
+   * setting reads (F18-O, F18-D-A, F18-X-A) is `not_applicable` and never
+   * written. The write back of the value read is planned next: a target whose write a prerequisite refuses, such as a
+   * GEQ gain of a bus whose EQ Type is not the GEQ, is `not_applicable`; a
+   * target the model writes no value to is `excluded`; and a value read that
+   * its own write does not plan to exactly is `unrestorable` (ST-2). Each
+   * other item gets its test value: a silence item its lowest value; a
+   * side-effect item the first value whose effects fall only on what the run
+   * read, `unrestorable_effect` where it has none; any other item the first
+   * candidate its planner takes to another value, `excluded` where none does.
+   */
+  async #check(context: OperationContext, items: readonly Item[]): Promise<void> {
+    // A setting the unit drives by what another setting read (F18-O, F18-D-A, F18-X-A, F18-N-A), as settings apply leaves it.
+    const read = new Map(items.filter((item) => item.restoreValue !== undefined).map((item) => [`${item.setting} ${JSON.stringify(item.target)}`, item.restoreValue]));
+    const drives = deviceDriven((setting, target) => read.get(`${setting} ${JSON.stringify(target)}`));
+    const driven = (item: Item) => drives(item.setting, item.target);
+    for (const item of items) {
+      if (item.verdict !== null) continue;
+      if (driven(item)) {
+        item.verdict = "not_applicable";
+        continue;
+      }
+      const back = await this.#plan(context, item, item.restoreValue);
+      if ("planned" in back) {
+        if (!same(back.planned, item.restoreValue)) item.verdict = "unrestorable";
+      } else if (back.code === "precondition_failed") item.verdict = "not_applicable";
+      else if (back.code === "unsupported_operation" && !(await this.#writable(context, item))) item.verdict = "excluded";
+      else item.verdict = "unrestorable";
+    }
+    for (const item of items) {
+      if (item.verdict !== null) continue;
+      if (item.cls === "silence") {
+        const value = silenceValue(item);
+        const planned = await this.#plan(context, item, value);
+        if ("planned" in planned) item.test = { requested: value, planned: planned.planned };
+        else item.verdict = "excluded";
+        continue;
+      }
+      for (const value of item.cls === "side_effect" ? this.#effectCandidates(item, items) : candidates(this.#model, item, contextOf(item, items))) {
+        const planned = await this.#plan(context, item, value);
+        if ("planned" in planned && !same(planned.planned, item.restoreValue)) {
+          item.test = { requested: value, planned: planned.planned };
+          break;
+        }
+      }
+      if (item.test === undefined) item.verdict = item.cls === "side_effect" ? "unrestorable_effect" : "excluded";
+    }
+  }
+
+  /** Whether the model writes any value at the item's target: one of its candidates passes the static checks. */
+  async #writable(context: OperationContext, item: Item): Promise<boolean> {
+    for (const value of item.cls === "silence" ? [silenceValue(item)] : candidates(this.#model, item)) {
+      const planned = await this.#plan(context, item, value);
+      if ("planned" in planned || planned.code !== "unsupported_operation") return true;
+    }
+    return false;
+  }
+
+  /**
+   * A side-effect item's test values (ST-2): an Insert-FX selector's `none`,
+   * or, for a holder that holds none, a type another holder of its domain
+   * held when read, whose engine's parameters the run read; any other
+   * side-effect setting's next values.
+   */
+  #effectCandidates(item: Item, items: readonly Item[]): unknown[] {
+    if (item.setting === "channel.insert-fx.type" || item.setting === "bus.insert-fx.type") {
+      if (item.restoreValue !== "none") return ["none"];
+      const held = items.filter((other) => other.setting === item.setting && other !== item && typeof other.restoreValue === "string" && other.restoreValue !== "none");
+      return [...new Set(held.map((other) => other.restoreValue as string))];
+    }
+    return candidates(this.#model, item);
+  }
+
+  #deliver(notification: TransportNotification): void {
+    if (notification.kind !== "numeric" && notification.kind !== "text") return;
+    this.#notified += 1;
+    this.#seen.set(keyOf(notification.address), this.#notified);
+    this.#wake?.();
+  }
+
+  /** Subscribes `addresses`, every address the run writes, before its first write: one subscription per K11-A acquisition. */
+  async #subscribe(run: CommandRun, context: OperationContext, addresses: readonly ParameterAddress[], subscriptions: TransportSubscription[]): Promise<boolean> {
+    for (let start = 0; start < addresses.length; start += SUBSCRIPTION_ENTRIES) {
+      if (run.first() !== null) return false;
+      const subscription = context.transport.prepareSubscription(addresses.slice(start, start + SUBSCRIPTION_ENTRIES), context.transport.createOperation(), (notification) => this.#deliver(notification));
+      subscriptions.push(subscription);
+      if (!(await this.#settled(run, subscription.activate()))) return false;
+    }
+    return true;
+  }
+
+  /**
+   * One phase's writes, then its reads: each item's test value (`test`), or
+   * the value read (`back`), is written in turn; a test write owes a write
+   * back once sent. The reads wait until every write that changed a value
+   * has its own notification, or the deadline, and for the no-change window
+   * where a write changed nothing; then each item written is read once and
+   * compared with what its write planned when it was sent, so a value whose
+   * steps depend on another setting (a REV-X Reverb Time on its Room Size)
+   * is compared with its plan then. A rejected write is the item's own
+   * finding, and a write a prerequisite refuses makes it `not_applicable`;
+   * any other failure stops the run, as a lock or Ctrl+C does.
+   */
+  async #phase(run: CommandRun, context: OperationContext, phase: PhaseName, batch: readonly Item[], kind: "test" | "back"): Promise<boolean> {
+    const testing = kind === "test";
+    const marks = new Map<Item, number>();
+    // Each write that changed a value, with the addresses it changed: a knob's components that took another string.
+    const owed = new Map<Item, readonly string[]>();
+    const sent: Item[] = [];
+    for (const item of batch) {
+      // After a lock or a Ctrl+C the next write is refused, and its refusal is the run's stop.
+      if (run.first() !== null) return false;
+      marks.set(item, this.#notified);
+      this.#count(phase, "writes");
+      const value = testing ? item.test?.requested : item.restoreValue;
+      const write = await run.interruption.race(
+        writeSetting(context, item.setting as never, item.target as never, value as never).then(
+          (result) => ({ planned: (result as { planned: unknown }).planned }),
+          (error: unknown) => ({ error }),
+        ),
+      );
+      if (write === ABANDONED) return false;
+      if ("planned" in write) {
+        if (testing) item.written = true;
+        if (!same(write.planned, item.current)) owed.set(item, changedKeys(item, item.current, write.planned));
+        item.current = write.planned;
+        sent.push(item);
+        continue;
+      }
+      const failure = ownFailureOf(context, write.error);
+      const progress = operationFailureOf(write.error)?.progress as Partial<WriteProgress<unknown>> | null | undefined;
+      const outcome = progress?.outcome ?? "not_sent";
+      // A write the unit may have taken, or of which it took a component, owes a write back; one it refused does not.
+      if (testing && (outcome === "uncertain" || progress?.steps?.some((step) => step.outcome === "accepted") === true)) item.written = true;
+      if (failure !== undefined && outcome === "rejected") {
+        item.verdict ??= "rejected";
+        continue;
+      }
+      if (failure?.code === "precondition_failed" && outcome === "not_sent") {
+        item.verdict ??= "not_applicable";
+        continue;
+      }
+      if (outcome === "uncertain") item.verdict = "uncertain";
+      run.stopWith(write.error);
+      return false;
+    }
+    // A change with no address to hear from is never settled: it waits out the deadline and is reported.
+    const arrived = (item: Item, keys: readonly string[]) => keys.length > 0 && keys.every((key) => (this.#seen.get(key) ?? 0) > (marks.get(item) ?? 0));
+    const start = Date.now();
+    const deadline = start + this.#timing.deadlineMs;
+    const window = sent.length > owed.size ? start + this.#timing.windowMs : start;
+    for (;;) {
+      if (run.first() !== null || run.interruption.stopped !== null || context.stopping !== undefined) break;
+      for (const [item, keys] of owed) if (arrived(item, keys)) owed.delete(item);
+      const now = Date.now();
+      if ((owed.size === 0 && now >= window) || now >= deadline) break;
+      const until = Math.min(owed.size > 0 ? deadline : window, now + SETTLE_TICK_MS);
+      const waited = await run.interruption.race(
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, Math.max(0, until - now));
+          this.#wake = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+        }),
+      );
+      this.#wake = null;
+      if (waited === ABANDONED) return false;
+    }
+    for (const item of owed.keys()) item.unsettled = true;
+    for (const item of sent) {
+      const read = await this.#read(run, context, phase, item.setting, item.target);
+      if (read === null) return false;
+      if ("failure" in read) {
+        item.verdict ??= "unread";
+        continue;
+      }
+      const planned = item.current;
+      item.current = writeValueOf(item, read.value);
+      if (testing) {
+        item.testRead = read.value;
+        item.test = { requested: item.test?.requested, planned };
+        if (!same(item.current, planned)) item.verdict ??= "mismatch";
+      } else {
+        item.restoreRead = read.value;
+        item.restored = true;
+        item.settledAt = this.#notified;
+        if (!same(item.current, planned) || !same(planned, item.restoreValue)) item.verdict ??= "restore_mismatch";
+      }
+    }
+    return true;
+  }
+
+  /** Runs the self-test on `transport`'s connection under one Console Lock guard (F20-L-A), a Ctrl+C reaching every operation. */
+  async execute(run: CommandRun, transport: AddonTransport): Promise<void> {
+    this.#model = (this.device as VerifiedDevice).model as Model;
+    const context = new OperationContext(transport, this.#model);
+    const since = run.mark();
+    const unsubscribe = run.interruption.onInterrupt((cause) => {
+      context.cancel(cause);
+      transport.cancelAll(cause);
+      this.#wake?.();
+    });
+    const subscriptions: TransportSubscription[] = [];
+    try {
+      const guard = await run.interruption.race(ConsoleLockGuard.open(context));
+      if (guard === ABANDONED) return;
+      try {
+        // The guard's registration and its one fresh lock read come before the run's first setting read.
+        const detach = run.first() === null ? await run.interruption.race(guard.begin(context)) : null;
+        if (detach !== null && detach !== ABANDONED) {
+          try {
+            await this.#run(run, context, subscriptions);
+          } finally {
+            detach();
+          }
+        }
+      } catch (error) {
+        run.stopWith(error, since);
+      }
+      // A release that fails is reported beside the run's outcome; it changes no item.
+      for (const subscription of subscriptions) await this.#settled(run, subscription.release());
+      await this.#settled(run, guard.release());
+    } catch (error) {
+      // The guard's opening, which releases itself before it reports a failure of its own.
+      run.stopWith(error, since);
+    } finally {
+      unsubscribe();
+      context.finish();
+    }
+  }
+
+  async #run(run: CommandRun, context: OperationContext, subscriptions: TransportSubscription[]): Promise<void> {
+    this.#ran = true;
+    const items = this.#enumerate();
+    this.#items = items;
+    // A recorder source is tested only while the recorder is stopped (ST-3): one more read.
+    if (items.some((item) => item.setting === "recorder.source" && item.verdict === null)) {
+      const state = await this.#read(run, context, "capture", "recorder.state", {});
+      if (state === null) return;
+      if (!("value" in state) || state.value !== "stopped") for (const item of items) if (item.setting === "recorder.source") item.verdict = "not_applicable";
+    }
+    if (!(await this.#capture(run, context, items))) return;
+    const effects = await this.#effectItems(run, context, items);
+    if (effects === null) return;
+    if (!(await this.#capture(run, context, effects))) return;
+    const ordered = k36Order([...items, ...effects]);
+    this.#items = ordered;
+    await this.#check(context, ordered);
+    // A value read that its own write cannot give back refuses the run before any write (ST-2).
+    if (ordered.some((item) => item.verdict === "unrestorable")) {
+      this.#refused = true;
+      run.stop({ code: "precondition_failed", message: "A value read could not be written back as it was read, so nothing was written; the result lists those items as unrestorable." });
+      return;
+    }
+    const testing = ordered.filter((item) => item.test !== undefined);
+    const silence = testing.filter((item) => item.cls === "silence");
+    const sideEffects = testing.filter((item) => item.cls === "side_effect");
+    const plain = testing.filter((item) => item.cls === "plain");
+    const addresses = new Map<string, ParameterAddress>();
+    for (const item of testing) {
+      const own = addressesOf(this.#model, item);
+      item.keys = own.map(keyOf);
+      for (const at of own) addresses.set(keyOf(at), at);
+    }
+    this.#subscribed = addresses.size;
+    if (this.dryRun) {
+      const would = (phase: PhaseName, count: number) => {
+        this.#count(phase, "writes", count);
+        this.#count(phase, "reads", count);
+      };
+      would("silence", silence.length);
+      would("side_effects", 2 * sideEffects.length);
+      would("test", plain.length);
+      would("restore", sideEffects.length + plain.length);
+      would("unsilence", silence.length);
+      return;
+    }
+    if (!(await this.#subscribe(run, context, [...addresses.values()], subscriptions))) return;
+    this.#baseline = this.#notified;
+    // Silence first; then each side-effect item's own round trip; then every other test write.
+    if (!(await this.#phase(run, context, "silence", silence, "test"))) return;
+    for (const item of sideEffects) {
+      if (!(await this.#phase(run, context, "side_effects", [item], "test"))) return;
+      // A test write the unit refused changed nothing to write back.
+      if (item.written && !(await this.#phase(run, context, "side_effects", [item], "back"))) return;
+    }
+    // A later side-effect write or a test write may change a side-effect item natively: only the final write back restores it.
+    for (const item of sideEffects) item.restored = false;
+    if (!(await this.#phase(run, context, "test", plain, "test"))) return;
+    // Every written item back in K36 order, a side-effect item again for what other writes changed; silence last.
+    if (!(await this.#phase(run, context, "restore", ordered.filter((item) => item.cls !== "silence" && item.written), "back"))) return;
+    this.#finished = await this.#phase(run, context, "unsilence", silence.filter((item) => item.written), "back");
+  }
+
+  /**
+   * Whether a stop left the item other than it was read: written and not
+   * written back, or, before the last write back, changed after its own
+   * last write back, or after the first write where it was not written, as
+   * a side-effect write changes other settings natively (ST-2).
+   */
+  #unrestored(item: Item): boolean {
+    if (item.written && !item.restored) return true;
+    if (this.#finished || item.restoreValue === undefined || item.keys === undefined) return false;
+    const since = item.settledAt ?? this.#baseline;
+    return item.keys.some((key) => (this.#seen.get(key) ?? 0) > since);
+  }
+
+  /** The items a stop left other than they were read: K36 order, the silence items last (ST-6). */
+  #left(): Item[] {
+    const left = this.#items.filter((item) => this.#unrestored(item));
+    return [...left.filter((item) => item.cls !== "silence"), ...left.filter((item) => item.cls === "silence")];
+  }
+
+  /**
+   * Each verdict once the run has ended: an item a stop left other than it
+   * was read is `not_restored`, unless the unit's acceptance of one of its
+   * writes is unknown (`uncertain`); a written item whose write was never
+   * notified by the deadline is `unsettled`, whatever its reads gave; a
+   * written item written back is otherwise `round_tripped`.
+   */
+  #settle(): void {
+    for (const item of this.#items) {
+      if (item.verdict === "uncertain") continue;
+      if (this.#unrestored(item)) item.verdict = "not_restored";
+      else if (item.written && item.unsettled && (item.verdict === null || item.verdict === "mismatch" || item.verdict === "restore_mismatch")) item.verdict = "unsettled";
+      else if (item.written && item.verdict === null) item.verdict = "round_tripped";
+    }
+  }
+
+  /** A value in the result's JSON (O6, O10); null where there is none. */
+  #json(item: Item, value: unknown): unknown {
+    if (value === undefined) return null;
+    if (item.setting === "knob.assignment") return writeValueOf(item, value);
+    return isSupported(item.rule) ? valueJson(item.rule, value) : null;
+  }
+
+  #text(item: Item, value: unknown): string {
+    if (item.setting === "knob.assignment") {
+      const triple = writeValueOf(item, value) as Triple;
+      return [triple.function, triple.parameter1, triple.parameter2].map((text) => quoted(String(text))).join(" / ");
+    }
+    return isSupported(item.rule) ? valueText(item.rule, value) : "a value this CLI does not show";
+  }
+
+  outcome(error: ResultError | null): Outcome {
+    this.#settle();
+    const device = this.device;
+    const items = this.#items;
+    const counts: Record<string, number> = {};
+    for (const item of items) counts[item.verdict ?? "untested"] = (counts[item.verdict ?? "untested"] ?? 0) + 1;
+    const left = this.#left();
+    const data = {
+      mode: this.dryRun ? "dry_run" : "execute",
+      device: device === null ? null : { id: device.id, model: device.model },
+      items: items.map((item) => ({
+        setting: item.setting,
+        target: item.target,
+        class: item.cls,
+        captured: this.#json(item, item.captured),
+        planned: item.test === undefined ? null : this.#json(item, item.test.planned),
+        test_read: this.#json(item, item.testRead),
+        restore_read: this.#json(item, item.restoreRead),
+        verdict: item.verdict,
+      })),
+      counts,
+      phases: PHASE_NAMES.map((name) => ({ phase: name, ...this.#traffic[name] })),
+      subscribed_addresses: this.#subscribed,
+      refused: this.#refused,
+      restored: left.length === 0,
+      restore_lines: left.map((item) => setLine(item.binding, item.target, item.restoreValue)),
+    };
+    return { data, human: device === null || !this.#ran ? null : this.#human(device, counts, data.restore_lines, error) };
+  }
+
+  *#human(device: VerifiedDevice, counts: Readonly<Record<string, number>>, restoreLines: readonly string[], error: ResultError | null): Generator<string> {
+    const items = this.#items;
+    const count = (verdict: string) => counts[verdict] ?? 0;
+    const label = (item: Item) => settingLabel(item.setting, item.target);
+    yield `self-test: ${items.length} items on the ${device.model}${this.dryRun ? "; nothing is written (dry run)" : ""}\n`;
+    yield `capture: ${this.#traffic.capture.reads} reads; ${count("excluded")} excluded, ${count("not_applicable")} not applicable, ${count("unread")} unread\n`;
+    yield this.#refused
+      ? `check: ${count("unrestorable")} values read cannot be written back as read; nothing ${this.dryRun ? "would be" : "was"} written\n`
+      : `check: ${items.filter((item) => item.test !== undefined).length} items to write, ${count("unrestorable_effect")} with side effects not to write\n`;
+    if (!this.#refused) {
+      for (const name of PHASE_NAMES.slice(1)) yield `${name.replace("_", " ")}: ${this.dryRun ? "would send " : ""}${this.#traffic[name].writes} writes, ${this.#traffic[name].reads} reads\n`;
+    }
+    for (const item of items) {
+      if (this.dryRun && item.test !== undefined) {
+        yield `${label(item)}: would write ${this.#text(item, item.test.planned)}, read ${this.#text(item, item.captured)}\n`;
+        continue;
+      }
+      if (item.verdict === "round_tripped" || item.verdict === null) continue;
+      const parts: string[] = [item.verdict];
+      if (item.captured !== undefined) parts.push(`read ${this.#text(item, item.captured)}`);
+      if (item.test !== undefined && item.written) parts.push(`wrote ${this.#text(item, item.test.planned)}`);
+      if (item.testRead !== undefined) parts.push(`read back ${this.#text(item, item.testRead)}`);
+      if (item.restoreRead !== undefined) parts.push(`after the write back ${this.#text(item, item.restoreRead)}`);
+      yield `${label(item)}: ${parts.join(", ")}\n`;
+    }
+    if (restoreLines.length > 0) {
+      yield "self-test: these lines write back what was not restored; save them to a file and run it with `urx run <file>` once the unit is unlocked or connected again:\n";
+      for (const line of restoreLines) yield `${line}\n`;
+    }
+    if (!this.dryRun && !this.#refused) {
+      const verdicts = Object.entries(counts).map(([verdict, number]) => `${number} ${verdict}`).join(", ");
+      yield `self-test: ${verdicts}; ${restoreLines.length === 0 ? "every written item was written back" : "some written items were not written back"}${error === null ? "" : "; the run stopped"}\n`;
+    }
+  }
+
+  /**
+   * The exit code (F22-T-A, E1): 130 for an interruption and 5 for a write
+   * whose acceptance is unknown keep their precedence; 6 for an item not
+   * written back; 1 for a refusal before any write, a finding, or a written
+   * item that did not round-trip; 0 when every written item round-tripped
+   * and was written back; otherwise the stop's own code.
+   */
+  exit(error: ResultError | null): number {
+    this.#settle();
+    const items = this.#items;
+    if (error?.code === "interrupted") return EXIT.interrupted;
+    if (items.some((item) => item.verdict === "uncertain")) return EXIT.uncertain;
+    if (this.#left().length > 0) return EXIT.partial;
+    if (this.#refused) return EXIT.failure;
+    if (error !== null) return baseExitCode(error.code);
+    const finding = items.some((item) => FINDINGS.has(item.verdict as string) || (item.written && item.verdict !== "round_tripped"));
+    return finding ? EXIT.failure : EXIT.success;
+  }
+}
+
+/** Runs one `self-test` and returns its exit code: on its own connection, or the console's (`within`). */
+export async function runSelfTest(io: SettingIo & { readonly selfTestTiming?: Timing }, request: SelfTestRequest, json: boolean, within: ConsoleCommand = {}): Promise<number> {
+  const { held } = within;
+  const run = within.run ?? new CommandRun(io.diagnostics, io.interruption);
+  const test = new SelfTestCommand(request, io.selfTestTiming);
+  const deviceId = request.arguments.get("device");
+  await onConnection(run, { ...io, ...(held === undefined ? {} : { held }) }, typeof deviceId === "string" ? deviceId : undefined, async (connected) => {
+    test.device = connected.device;
+    if (run.first() !== null) return;
+    const { connection, notifications } = connected.opened;
+    await run.note("execution", "started");
+    const executing = run.mark();
+    await test.execute(run, new AddonTransport(connection, notifications));
+    await run.ended("execution", executing);
+  });
+  return run.finish(
+    io.stdout,
+    json,
+    test.command,
+    (error) => test.outcome(error),
+    (error) => test.exit(error),
+    () => test.exit(null),
+  );
+}

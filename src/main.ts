@@ -30,6 +30,8 @@ export interface DeviceIo {
   readonly watchIntervalMs?: number;
   /** A meter watch's row interval and reception deadline, for tests; 100 ms and 3 seconds when absent (M7, M8). */
   readonly meterTiming?: { readonly intervalMs: number; readonly deadlineMs: number };
+  /** A self-test's notification deadline and no-change window, for tests; 5 seconds and 600 ms when absent (F22-T-A). */
+  readonly selfTestTiming?: { readonly deadlineMs: number; readonly windowMs: number };
   /** The console's terminal, for tests; the process's standard input and standard error when absent (U5). */
   readonly terminal?: ConsoleTerminal;
 }
@@ -85,11 +87,11 @@ export async function main(args: readonly string[], io: Io): Promise<number> {
         };
         const addon = device.addon ?? (() => openAddon(expectedIdentity(io.build)));
         return await runConsole(
-          { stdout: io.stdout, stderr: io.stderr, build: io.build, runtime: io.runtime, terminal, addon, interrupts: device.interrupts, now: device.now, listPort: device.listPort, watchIntervalMs: device.watchIntervalMs, meterTiming: device.meterTiming },
+          { stdout: io.stdout, stderr: io.stderr, build: io.build, runtime: io.runtime, terminal, addon, interrupts: device.interrupts, now: device.now, listPort: device.listPort, watchIntervalMs: device.watchIntervalMs, meterTiming: device.meterTiming, selfTestTiming: device.selfTestTiming },
           parsed.arguments,
         );
       }
-      if (path === "device list" || path === "run" || path === "settings apply" || setting !== undefined || meter !== undefined) {
+      if (path === "device list" || path === "run" || path === "settings apply" || path === "self-test" || setting !== undefined || meter !== undefined) {
         const device = io.device ?? { interrupts: processInterrupts(), now: () => performance.now() };
         // From here until the result is written, Ctrl+C belongs to the command.
         const interruption = new CommandInterruption(device.interrupts);
@@ -108,6 +110,11 @@ export async function main(args: readonly string[], io: Io): Promise<number> {
           const shared = { stdout: io.stdout, diagnostics, addon, interruption, listPort: device.listPort };
           if (path === "run") return await runFile({ ...shared, watchIntervalMs: device.watchIntervalMs }, { file: parsed.positional as string, arguments: parsed.arguments }, json);
           if (path === "settings apply") return await runApply(shared, { file: parsed.positional as string, arguments: parsed.arguments }, json);
+          if (path === "self-test") {
+            const selfTest = await interruption.race(import("./self-test.js"));
+            if (selfTest === ABANDONED) return EXIT.interrupted;
+            return await selfTest.runSelfTest({ ...shared, selfTestTiming: device.selfTestTiming }, { arguments: parsed.arguments }, json);
+          }
           if (meter !== undefined) return await runMeter({ ...shared, meterTiming: device.meterTiming }, { kind: meter, arguments: parsed.arguments }, json);
           if (setting === undefined) return await runDeviceList(shared, json);
           return await runSetting({ ...shared, watchIntervalMs: device.watchIntervalMs }, { binding: setting.binding, verb: setting.verb, arguments: parsed.arguments }, json);

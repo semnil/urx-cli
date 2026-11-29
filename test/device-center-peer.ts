@@ -1,9 +1,10 @@
 // A controlled local peer for the addon's integration tests (K30): a Device
 // Center list port and one port per unit, answering the transport's requests
 // and registrations with newline-delimited JSON, and pushing the
-// notifications a test asks for. It supplies protocol replies and deliberate
-// faults, not a model of a unit: it keeps no registrations and pushes
-// whatever it is told to.
+// notifications a test asks for, or, where it asks, one for each value an
+// accepted write changes. It supplies protocol replies and deliberate faults,
+// not a model of a unit: it keeps no registrations, pushes whatever it is
+// told to, and changes values only as a test's clamp or side effect says.
 
 import { createServer, type Server, type Socket } from "node:net";
 
@@ -20,6 +21,8 @@ export interface PeerUnit {
   readonly laterId?: string;
   /** Parameter values by `paramId:x:y`; a write replaces the value it accepts. */
   readonly parameters?: Record<string, number | string>;
+  /** The value a parameter `parameters` does not name holds, in place of no answer: a unit whose every parameter has a value. */
+  readonly defaultValue?: number | string;
   /** The response code every write is answered with; 200 when omitted. */
   readonly writeResponse?: number;
   /** Response codes for writes by parameter path, such as `/vd/parameters/771:0:6`, in place of `writeResponse`. */
@@ -52,6 +55,27 @@ export interface PeerUnit {
   readonly holdWrites?: readonly string[];
   /** Holds the device record's answer (`/vd/device`) until `answerHeld`: an opening that waits on its identity check. */
   readonly holdDevice?: boolean;
+  /**
+   * After the reply to an accepted write that changes a stored value, push a
+   * notification of each value it changed to every connection of the unit,
+   * as a unit does.
+   */
+  readonly notifyWrites?: boolean;
+  /**
+   * The value an accepted write of `value` to `path`, such as
+   * `/vd/parameters/592:0:0`, stores in place of the value written: a clamp;
+   * null keeps the value stored, a write the unit ignores; undefined stores
+   * the value written.
+   */
+  readonly storeWrite?: (path: string, value: number | string) => number | string | null | undefined;
+  /** Called with the parameter (`paramId:x:y`) of each GET before it is answered. */
+  readonly onRead?: (key: string) => void;
+  /** Paths whose accepted writes `notifyWrites` does not notify: a notification that never arrives. */
+  readonly unnotified?: readonly string[];
+  /** Other parameters, by `paramId:x:y`, an accepted write to a path also sets: a native side effect. */
+  readonly writeEffects?: Readonly<Record<string, Readonly<Record<string, number | string>>>>;
+  /** Called after each accepted write with the parameter written (`paramId:x:y`), the value it stored, and every value the unit holds. */
+  readonly onWrite?: (key: string, value: number | string | undefined, parameters: ReadonlyMap<string, number | string>) => void;
 }
 
 export interface PeerOptions {
@@ -84,6 +108,9 @@ export interface Peer {
 }
 
 const line = (message: unknown) => `${JSON.stringify(message)}\n`;
+
+/** A notification of `uri`, with `current_value` when `value` is given. */
+const notifyFrame = (uri: string, value?: number | string) => line({ vdp: { method: "notify", uri, data: value === undefined ? {} : { current_value: value } } });
 
 /** `<method> <uri>` of a request under `envelope`, or `unreadable`. */
 function describe(message: unknown, envelope: "vdp" | "vddp"): string {
@@ -154,14 +181,14 @@ export async function startPeer(units: readonly PeerUnit[], options: PeerOptions
     return port;
   };
   try {
-    for (const unit of units) ports.push(await opened(unitServer(unit, requests, held, sockets, unitSockets.get(unit.id) as Set<Socket>)));
+    for (const unit of units) ports.push(await opened(unitServer(unit, requests, held, unitSockets.get(unit.id) as Set<Socket>, sockets)));
     const listPort = await opened(listServer(units, ports, requests, sockets, options));
     return {
       listPort,
       requests,
       openSockets: () => sockets.size,
       notify: (id, uri, value) => {
-        const frame = line({ vdp: { method: "notify", uri, data: value === undefined ? {} : { current_value: value } } });
+        const frame = notifyFrame(uri, value);
         for (const socket of unitSockets.get(id) ?? []) socket.write(frame);
       },
       answerHeld: () => {
@@ -179,7 +206,7 @@ const PARAMETERS = "/vd/parameters/";
 const METERS = "/vd/meters/";
 const REGISTRATIONS = ["regist", "unregist"];
 
-function unitServer(unit: PeerUnit, requests: string[], held: (() => void)[], ...trackers: Set<Socket>[]): Server {
+function unitServer(unit: PeerUnit, requests: string[], held: (() => void)[], own: Set<Socket>, ...trackers: Set<Socket>[]): Server {
   let synchronizations = 0;
   const parameters = new Map(Object.entries(unit.parameters ?? {}));
   // GETs answered so far by path, for `readSequences`.
@@ -200,20 +227,36 @@ function unitServer(unit: PeerUnit, requests: string[], held: (() => void)[], ..
       if (path.startsWith(METERS)) return;
       const key = path.slice(PARAMETERS.length);
       if (vdp.method === "get") {
+        unit.onRead?.(key);
         const sequence = unit.readSequences?.[path];
         const step = sequence === undefined ? undefined : sequence[Math.min((reads.get(path) ?? 0), sequence.length - 1)];
         reads.set(path, (reads.get(path) ?? 0) + 1);
         const code = typeof step === "object" ? step.code : step === undefined ? unit.readResponses?.[path] : undefined;
-        if (code === undefined && step === undefined && !parameters.has(key)) return;
-        const data = code !== undefined ? { response_code: code } : { current_value: step ?? parameters.get(key) };
+        if (code === undefined && step === undefined && !parameters.has(key) && unit.defaultValue === undefined) return;
+        const data = code !== undefined ? { response_code: code } : { current_value: step ?? parameters.get(key) ?? unit.defaultValue };
         const answer = () => socket.write(line({ vdp: { method: "get", uri: vdp.uri, data } }));
         if (unit.holdReads?.includes(path) === true) held.push(answer);
         else answer();
       } else if (vdp.method === "post") {
         const code = unit.writeResponses?.[path] ?? unit.writeResponse ?? 200;
         const answer = () => {
-          if (code === 200) parameters.set(key, vdp.data?.current_value as number | string);
+          const changed: [string, number | string][] = [];
+          if (code === 200) {
+            const written = vdp.data?.current_value as number | string;
+            const clamped = unit.storeWrite?.(path, written);
+            const stored = clamped === undefined ? written : clamped;
+            for (const [each, value] of [...(stored === null || stored === undefined ? [] : [[key, stored] as const]), ...Object.entries(unit.writeEffects?.[path] ?? {})]) {
+              if ((parameters.get(each) ?? unit.defaultValue) !== value) changed.push([each, value]);
+              parameters.set(each, value);
+            }
+          }
           socket.write(line({ vdp: { method: "post", uri: vdp.uri, data: { response_code: code } } }));
+          if (code === 200) unit.onWrite?.(key, parameters.get(key), parameters);
+          if (unit.notifyWrites !== true || unit.unnotified?.includes(path) === true) return;
+          for (const [each, value] of changed) {
+            const frame = notifyFrame(`${PARAMETERS}${each}`, value);
+            for (const connection of own) connection.write(frame);
+          }
         };
         if (unit.holdWrites?.includes(path) === true) held.push(answer);
         else answer();
@@ -236,7 +279,7 @@ function unitServer(unit: PeerUnit, requests: string[], held: (() => void)[], ..
       if (unit.holdDevice === true) held.push(answer);
       else answer();
     }
-  }, ...trackers);
+  }, own, ...trackers);
 }
 
 function listServer(units: readonly PeerUnit[], ports: readonly number[], requests: string[], sockets: Set<Socket>, options: PeerOptions): Server {

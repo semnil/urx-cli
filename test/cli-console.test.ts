@@ -14,6 +14,7 @@ import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { failure } from "../src/messages.js";
 import { startPeer, type Peer, type PeerUnit } from "./device-center-peer.js";
+import { fullUnit } from "./self-test-fixture.js";
 import { chunkBytes, currentOf, deviceValuesOf, fileBytes } from "./urxf-fixture.js";
 
 const dist = new URL("../dist/", import.meta.url);
@@ -499,6 +500,23 @@ describe("device commands on the session's connection", () => {
       rmSync(folder, { recursive: true, force: true });
     }
   }, 60_000);
+
+  it("run a self-test on the session's connection and return to the prompt; refuse its dry run, which is the shell's (F22-T-A)", { timeout: 30_000 }, async () => {
+    const at = await unit({ defaultValue: 0, notifyWrites: true, parameters: { ...fullUnit("URX44"), "139:0:0": -600, "140:0:0": 1 } });
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    console_.type("self-test --json\r");
+    await console_.prompts(2);
+    const tested = JSON.parse(console_.stdout().trim().split("\n").at(-1) as string);
+    expect(tested).toMatchObject({ command: "self-test", error: null, data: { mode: "execute", refused: false, restored: true } });
+    expect((tested.data.items as { verdict: string }[]).some((item) => item.verdict === "round_tripped")).toBe(true);
+    expect((tested.data.items as { verdict: string }[]).every((item) => ["round_tripped", "excluded", "not_applicable", "unread"].includes(item.verdict))).toBe(true);
+    console_.type("self-test --dry-run\r");
+    await console_.prompts(3);
+    expect(console_.stderr()).toContain("urx: invalid_input: Unknown argument for `self-test`. See `self-test --help`.\n");
+    console_.type("exit\r");
+    expect(await console_.exit).toBe(0);
+  });
 
   it("end the session at a response deadline (N1)", async () => {
     const at = await unit({ silent: ["/vd/parameters/139:0:0"] });

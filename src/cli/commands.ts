@@ -367,6 +367,23 @@ export const COMMANDS: readonly CommandSpec[] = Object.freeze([
   }),
   ...SETTING_BINDINGS.flatMap(settingCommands),
   ...meterCommands(),
+  command({
+    path: ["self-test"],
+    summary: "Write each setting of the connected device to another value and back, and report what was read",
+    modes: ["one-shot", "console"],
+    arguments: [
+      SETTING_DEVICE,
+      SETTING_JSON,
+      VERBOSE_FLAG,
+      { ...ONE_SHOT_DRY_RUN, description: "Read every setting and show the value each would be written to, without writing any" },
+    ],
+    notes: [
+      "Every writable setting at every target the model has is read once, written to another valid value, read back, written back to the value first read and read again. Output levels, bus masters and input gains are first written to their lowest value and are written back last. +48V, the oscillator, the sample rate, Follow USB and Auto Power OFF are never written, nor is a setting the device sets itself while another says so, as `settings apply` leaves it (the manual compressor values under 1-knob, for example).",
+      "A setting whose write changes other settings (a stereo link, a processing mode, an effect type, a 1-knob control) is written and written back on its own before the others. A value first read that its own write cannot give back, such as a preset name, stops the run before any write.",
+      "Ctrl+C, a Console Lock or a lost connection stops the run at once, and nothing is written back. The result then lists one `set` line for each setting not written back; saved to a file, they run with `urx run <file>`.",
+      "A setting that reads back what was written shows that its address keeps a value; it does not show what the setting does on the device.",
+    ],
+  }),
 ]);
 
 /** Whether an argument is accepted in a mode: the command's modes, narrowed by the argument's own. */

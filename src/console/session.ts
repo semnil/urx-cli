@@ -31,7 +31,7 @@ import { EditorOutput } from "./editor-output.js";
 import { ConsoleInput, type TerminalSource } from "./input.js";
 
 /** What every command the console runs is given: its streams, its diagnostics, the addon and its interruption. */
-type Shared = SettingIo & { readonly meterTiming?: ConsoleIo["meterTiming"] };
+type Shared = SettingIo & { readonly meterTiming?: ConsoleIo["meterTiming"]; readonly selfTestTiming?: ConsoleIo["selfTestTiming"] };
 
 /** The prompts (U6): the connection's device is shown when it connects, not at every prompt. */
 export const PROMPT = "urx> ";
@@ -66,6 +66,8 @@ export interface ConsoleIo {
   readonly listPort?: number;
   readonly watchIntervalMs?: number;
   readonly meterTiming?: { readonly intervalMs: number; readonly deadlineMs: number };
+  /** A self-test's notification deadline and no-change window, for tests. */
+  readonly selfTestTiming?: { readonly deadlineMs: number; readonly windowMs: number };
 }
 
 /**
@@ -415,7 +417,7 @@ class Session {
     const run = new CommandRun(diagnostics, interruption);
     const json = args.has("json");
     const addon = () => (this.#addon ?? io.addon());
-    const shared = { stdout: io.stdout, diagnostics, addon, interruption, listPort: io.listPort, watchIntervalMs: io.watchIntervalMs, meterTiming: io.meterTiming };
+    const shared = { stdout: io.stdout, diagnostics, addon, interruption, listPort: io.listPort, watchIntervalMs: io.watchIntervalMs, meterTiming: io.meterTiming, selfTestTiming: io.selfTestTiming };
     let exit: number;
     try {
       exit = await this.#dispatch(path, args, positional, json, run, shared);
@@ -466,6 +468,10 @@ class Session {
     if (path === "settings apply") {
       const { runApply } = await import("../apply.js");
       return runApply(shared, { file: positional as string, arguments: args }, json, within);
+    }
+    if (path === "self-test") {
+      const { runSelfTest } = await import("../self-test.js");
+      return runSelfTest(shared, { arguments: args }, json, within);
     }
     if (path === "meter level watch" || path === "meter reduction watch") {
       const { runMeter } = await import("../meter.js");
