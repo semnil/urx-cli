@@ -1,5 +1,8 @@
 # urx-cli
 
+[![CI](https://github.com/semnil/urx-cli/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/semnil/urx-cli/actions/workflows/ci.yml)
+[![Test coverage](https://codecov.io/gh/semnil/urx-cli/branch/main/graph/badge.svg)](https://codecov.io/gh/semnil/urx-cli)
+
 [日本語](README.ja.md)
 
 The `urx` command: operate a connected YAMAHA URX22, URX44 or URX44V and inspect its current state from a terminal or a script. Device definitions and the Device Center transport come from [urx-device](https://github.com/semnil/urx-device), pinned as a Git submodule at `vendor/urx-device`.
