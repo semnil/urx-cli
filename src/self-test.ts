@@ -96,9 +96,6 @@ export const SIDE_EFFECT_SETTINGS: ReadonlySet<SettingId> = new Set<SettingId>([
  */
 export const SIDE_EFFECT_PARAMETERS: ReadonlySet<string> = new Set(["one-knob-on", "one-knob-level", "sync", "midi-enable", "scale"]);
 
-/** How many times an item's restore line is moved after a side-effect line that changes it. */
-const RESTORE_FOLLOWS = 2;
-
 /** How many times the controls of one item are read again before its write while their notifications keep coming. */
 const MANUAL_ROUNDS = 4;
 
@@ -137,7 +134,8 @@ type Verdict =
   | "unrestorable"
   | "unrestorable_effect"
   | "excluded"
-  | "not_restored";
+  | "not_restored"
+  | "unconfirmed";
 
 type Class = "excluded" | "silence" | "side_effect" | "plain";
 
@@ -170,8 +168,10 @@ interface Item {
   keys?: readonly string[];
   /** Whether a test write was sent, so a write back is owed. */
   written: boolean;
-  /** The value the run last saw it hold, from a read or an accepted write, with the event count when that read or write was sent. */
+  /** The value the run last read it hold, with the event count when that read was sent (the capture's at 0). */
   observation?: { readonly at: number; readonly value: unknown };
+  /** The last write the unit accepted, with the event count when it was sent: until a later read or notification confirms it, what the item holds is not known. */
+  write?: { readonly at: number; readonly value: unknown };
   /** The notification count when its last read after the subscriptions was sent: a later notification of its address changed it. */
   readAt?: number;
   /** Whether its last read after a write or a notification failed, so the value the unit holds is not known. */
@@ -713,8 +713,7 @@ class SelfTestCommand {
   /** Whether every level and gain the run floors holds its lowest value by the newest the run saw of it: a read, or a later notification. */
   #floored(): boolean {
     return this.#silence.every((item) => {
-      if (item.observation === undefined) return false;
-      const latest = this.#latest(item, item.observation);
+      const latest = this.#latest(item);
       return latest.known && same(latest.value, item.test?.planned);
     });
   }
@@ -726,28 +725,36 @@ class SelfTestCommand {
   }
 
   /**
-   * The value the item holds as the run last saw it (ST-19): its latest
-   * read or accepted write, or a later notification of its address read
-   * with the setting's own decoder, a knob assignment's component by
-   * component; unknown where a later notification cannot be read so.
+   * The value the item holds as the run last saw it (ST-19, ST-22): its
+   * latest read, or a later notification of its address read with the
+   * setting's own decoder, a knob assignment's component by component. An
+   * accepted write that changes the value is not known to hold until a read
+   * or a notification of each address it changes comes after it, and a
+   * later notification that cannot be read so leaves the value unknown.
    */
-  #latest(item: Item, observation: { readonly at: number; readonly value: unknown }): { readonly known: boolean; readonly value?: unknown } {
+  #latest(item: Item): { readonly known: boolean; readonly value?: unknown } {
+    const observation = item.observation;
+    if (observation === undefined) return { known: false };
+    const write = item.write !== undefined && item.write.at > observation.at && !same(item.write.value, observation.value) ? item.write : undefined;
+    const base = write ?? observation;
     const newer = (item.keys ?? [])
       .flatMap((key, index) => {
         const heard = this.#heard.get(key);
-        return heard !== undefined && heard.at > observation.at ? [{ index, ...heard }] : [];
+        return heard !== undefined && heard.at > base.at ? [{ key, index, ...heard }] : [];
       })
       .sort((a, b) => a.at - b.at);
-    if (newer.length === 0) return { known: true, value: observation.value };
-    if (item.setting === "knob.assignment" && isTriple(observation.value)) {
-      const triple: Record<string, unknown> = { ...observation.value };
+    if (item.setting === "knob.assignment" && isTriple(base.value)) {
+      const triple: Record<string, unknown> = { ...base.value };
       for (const heard of newer) {
         const name = KNOB.components[heard.index]?.name;
         if (name === undefined) return { known: false };
         triple[name] = heard.raw;
       }
-      return { known: true, value: triple };
+      // Each component the write changes is confirmed by a notification of it after the write.
+      const confirmed = write === undefined || changedKeys(item, observation.value, write.value).every((key) => newer.some((heard) => heard.key === key));
+      return confirmed ? { known: true, value: triple } : { known: false };
     }
+    if (newer.length === 0) return write === undefined ? { known: true, value: observation.value } : { known: false };
     if (item.keys?.length !== 1) return { known: false };
     const decoded = this.#decode(item, (newer.at(-1) as { readonly raw: string }).raw);
     return decoded === undefined ? { known: false } : { known: true, value: writeValueOf(item, decoded) };
@@ -852,7 +859,7 @@ class SelfTestCommand {
         if (testing) item.written = true;
         if (!same(write.planned, item.current)) pending.owed.set(item, changedKeys(item, item.current, write.planned));
         item.current = write.planned;
-        item.observation = { at: sentAt, value: write.planned };
+        item.write = { at: sentAt, value: write.planned };
         pending.sent.push(item);
         continue;
       }
@@ -1088,16 +1095,21 @@ class SelfTestCommand {
   }
 
   /**
-   * Whether the run left the item other than it was read (ST-13, ST-19):
-   * the value it holds as the run last saw it, from a read, an accepted
-   * write or a later notification, is not the value first read, or is not
-   * known, as after a write whose acceptance is unknown.
+   * Whether the run left the item as it was read (ST-13, ST-19, ST-22): the
+   * value it holds as the run last saw it is the value first read (`kept`),
+   * another (`changed`), or not known (`unknown`), as after a write whose
+   * acceptance is unknown or an accepted write not yet confirmed.
    */
+  #state(item: Item): "kept" | "changed" | "unknown" {
+    if (item.verdict === "uncertain") return "unknown";
+    if (item.restoreValue === undefined || item.observation === undefined) return "kept";
+    const latest = this.#latest(item);
+    return !latest.known ? "unknown" : same(latest.value, item.restoreValue) ? "kept" : "changed";
+  }
+
+  /** Whether the run left the item other than it was read, or does not know that it did not. */
   #unrestored(item: Item): boolean {
-    if (item.verdict === "uncertain") return true;
-    if (item.restoreValue === undefined || item.observation === undefined) return false;
-    const latest = this.#latest(item, item.observation);
-    return !latest.known || !same(latest.value, item.restoreValue);
+    return this.#state(item) !== "kept";
   }
 
   /** The items the run left other than they were read: K36 order, the silence items last (ST-6). */
@@ -1106,27 +1118,51 @@ class SelfTestCommand {
   }
 
   /**
-   * The items the restore lines write back, in the order they run: each
-   * item left other than it was read, in K36 order, and after the line of
-   * a side-effect item, each item its own round trip was seen to change,
-   * which its line changes again, with the items those change in turn
-   * (ST-20). An item is written by its last line only, and the silence
-   * items last.
+   * The items the restore lines write back, in the order they run (ST-20):
+   * each item left other than it was read and, after the line of a
+   * side-effect item, each item its own round trip was seen to change,
+   * which its line changes again, with what those change in turn. A line
+   * runs after every line that changes its item, in K36 order otherwise, a
+   * cycle taken at its first item in K36 order; the silence items last. A
+   * line is left out where the unit would drive its setting once the lines
+   * before it have run, or where a control it depends on is not known.
    */
   #restoring(): Item[] {
-    const lines = this.#left();
-    const appended = new Map<Item, number>();
-    for (let index = 0; index < lines.length; index += 1) {
-      const cause = lines[index] as Item;
-      if (cause.cls !== "side_effect") continue;
-      for (const affected of cause.affects ?? this.#notifiedSince(cause)) {
-        // Two side-effect items seen to change each other are followed once more, not without end.
-        if (!this.#restorable(affected) || lines.lastIndexOf(affected) > index || (appended.get(affected) ?? 0) >= RESTORE_FOLLOWS) continue;
-        appended.set(affected, (appended.get(affected) ?? 0) + 1);
-        lines.push(affected);
-      }
+    const effects = (item: Item) => (item.cls === "side_effect" ? (item.affects ?? this.#notifiedSince(item)) : []).filter((affected) => affected !== item && this.#lineable(affected));
+    const lines = new Set(this.#left());
+    for (const item of lines) for (const affected of effects(item)) lines.add(affected);
+    const rank = new Map(this.#items.map((item, index) => [item, index]));
+    const incoming = new Map([...lines].map((item) => [item, 0]));
+    for (const cause of lines) for (const affected of effects(cause)) if (lines.has(affected)) incoming.set(affected, (incoming.get(affected) ?? 0) + 1);
+    const ordered: Item[] = [];
+    const remaining = new Set(lines);
+    while (remaining.size > 0) {
+      const ready = [...remaining].filter((item) => incoming.get(item) === 0);
+      const next = (ready.length > 0 ? ready : [...remaining]).reduce((a, b) => ((rank.get(a) ?? 0) <= (rank.get(b) ?? 0) ? a : b));
+      remaining.delete(next);
+      ordered.push(next);
+      for (const affected of effects(next)) if (remaining.has(affected)) incoming.set(affected, (incoming.get(affected) ?? 1) - 1);
     }
-    return this.#lastly(lines.filter((item, index) => lines.lastIndexOf(item) === index));
+    const written = new Set<Item>();
+    return this.#lastly(ordered).filter((item) => {
+      let unknown = false;
+      const driven = deviceDriven((setting, target) => {
+        const control = this.#byKey.get(`${setting} ${JSON.stringify(target)}`);
+        if (control === undefined) return undefined;
+        if (written.has(control)) return control.restoreValue;
+        const latest = this.#latest(control);
+        if (!latest.known || control.unknown === true) unknown = true;
+        return latest.value;
+      })(item.setting, item.target);
+      if (driven || unknown) return false;
+      written.add(item);
+      return true;
+    });
+  }
+
+  /** Whether a restore line can write the item: a value read that its write gives back, of a setting the run writes. */
+  #lineable(item: Item): boolean {
+    return item.restoreValue !== undefined && item.cls !== "excluded" && item.verdict !== "excluded" && item.verdict !== "unrestorable";
   }
 
   /** `items` with the silence items moved last. */
@@ -1144,8 +1180,10 @@ class SelfTestCommand {
   #settle(): void {
     for (const item of this.#items) {
       if (item.verdict === "uncertain") continue;
-      // A write back read as another value keeps that finding; any other item left changed is not restored.
-      if (this.#unrestored(item)) item.verdict = item.verdict === "restore_mismatch" ? "restore_mismatch" : "not_restored";
+      // A write back read as another value keeps that finding; any other item left changed is not restored, and one whose
+      // value is not known since its last accepted write is unconfirmed.
+      const state = this.#state(item);
+      if (state !== "kept") item.verdict = item.verdict === "restore_mismatch" ? "restore_mismatch" : state === "unknown" ? "unconfirmed" : "not_restored";
       else if (item.written && item.unsettled && (item.verdict === null || item.verdict === "mismatch" || item.verdict === "restore_mismatch")) item.verdict = "unsettled";
       else if (item.written && item.verdict === null) item.verdict = "round_tripped";
     }
