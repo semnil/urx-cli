@@ -6,7 +6,11 @@
 // character, which the editor would take as a key; otherwise it is refused
 // whole and the edit buffer is left as it was. While a command runs, input is
 // discarded and nothing is carried into the next prompt, except Ctrl+C,
-// which goes to the command.
+// which goes to the command. Once a line ending reaches the editor, the rest
+// of the input waits until the session has taken that line: it is then read
+// as the session's state says, so however the terminal splits what is typed,
+// one line at a time reaches the editor. A paste that began while a command
+// ran is discarded to its end.
 
 import { PassThrough } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
@@ -66,6 +70,10 @@ export class ConsoleInput {
   #paste: string | null = null;
   /** Whether the paste under way passed the line bound: its text is no longer kept. */
   #pasteTooLong = false;
+  /** Whether the paste under way began while a command ran: it is discarded to its end. */
+  #pasteBusy = false;
+  /** Input after a line ending the editor was given, held until the session takes that line (`setBusy`); null when none waits. */
+  #gated: string | null = null;
   #ended = false;
   readonly #onData = (chunk: Buffer | string) => this.#feed(typeof chunk === "string" ? chunk : this.#decoder.write(chunk));
   readonly #onEnd = () => this.#end("input_closed");
@@ -97,10 +105,17 @@ export class ConsoleInput {
     return this.#discarded;
   }
 
-  /** Starts discarding input, for a command's run, or takes it again at the prompt. */
+  /**
+   * Starts discarding input, for a command's run, or takes it again at the
+   * prompt; input held behind a line the editor was given is then read as
+   * this says.
+   */
   setBusy(busy: boolean): void {
     this.#busy = busy;
     this.#discarded = false;
+    const gated = this.#gated;
+    this.#gated = null;
+    if (gated !== null) this.#feed(gated);
   }
 
   /** Stops reading the terminal. */
@@ -120,6 +135,10 @@ export class ConsoleInput {
   }
 
   #feed(text: string): void {
+    if (this.#gated !== null) {
+      this.#gated += text;
+      return;
+    }
     clearTimeout(this.#holdTimer);
     let data = this.#held + text;
     this.#held = "";
@@ -138,15 +157,24 @@ export class ConsoleInput {
         continue;
       }
       const start = data.indexOf(PASTE_START);
+      const typed = start < 0 ? data.slice(0, data.length - partialSuffix(data, PASTE_START)) : data.slice(0, start);
+      const ending = this.#busy ? null : /\r\n|\r|\n/.exec(typed);
+      if (ending !== null && ending !== undefined) {
+        // A line goes to the editor, and the rest waits for the session to take it, which it can do as the editor
+        // reads the line: the rest is set aside first.
+        const used = ending.index + ending[0].length;
+        this.#gated = data.slice(used);
+        this.editor.write(typed.slice(0, used));
+        return;
+      }
+      this.#typed(typed);
       if (start < 0) {
-        const keep = partialSuffix(data, PASTE_START);
-        this.#typed(data.slice(0, data.length - keep));
-        this.#held = data.slice(data.length - keep);
+        this.#held = data.slice(typed.length);
         break;
       }
-      this.#typed(data.slice(0, start));
       this.#paste = "";
       this.#pasteTooLong = false;
+      this.#pasteBusy = this.#busy;
       data = data.slice(start + PASTE_START.length);
     }
     // A tail held outside a paste is a key of its own (Escape) once nothing completes the boundary.
@@ -160,6 +188,7 @@ export class ConsoleInput {
     }
   }
 
+  /** Passes typed `text` on: to the editor at the prompt, where it holds no line ending, and dropped while busy. */
   #typed(text: string): void {
     if (text === "") return;
     if (!this.#busy) {
@@ -187,10 +216,12 @@ export class ConsoleInput {
 
   #endPaste(): void {
     const tooLong = this.#pasteTooLong;
+    const began = this.#pasteBusy;
     let text = this.#paste ?? "";
     this.#paste = null;
     this.#pasteTooLong = false;
-    if (this.#busy) {
+    this.#pasteBusy = false;
+    if (this.#busy || began) {
       this.#discarded = true;
       return;
     }

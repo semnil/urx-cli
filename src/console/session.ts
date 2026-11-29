@@ -23,10 +23,11 @@ import { escapeForDisplay } from "../escape.js";
 import { CommandInterruption, type InterruptHandler, type Interrupts, type StopCause } from "../interrupts.js";
 import { addonFailure, failure, failureLine } from "../messages.js";
 import type { AddonCheck } from "../native/addon.js";
-import { writeWithDeadline, type OutputStream } from "../output.js";
+import { writeWithDeadline, type OutputFailure, type OutputStream } from "../output.js";
 import { baseExitCode, EXIT, jsonLine, type CauseCode, type ResultError } from "../result.js";
 import type { SettingIo } from "../setting.js";
 import { complete } from "./complete.js";
+import { EditorOutput } from "./editor-output.js";
 import { ConsoleInput, type TerminalSource } from "./input.js";
 
 /** What every command the console runs is given: its streams, its diagnostics, the addon and its interruption. */
@@ -84,24 +85,56 @@ const SESSION_ENDING: ReadonlySet<CauseCode> = new Set<CauseCode>([
   "output_timeout",
 ]);
 
-/** Ctrl+C at the keyboard while a command runs, counted for that command (I1, I3). */
+/**
+ * Ctrl+C at the keyboard while a command runs, counted for that command (I1,
+ * I3). One pressed after a line was taken and before its command listens is
+ * that command's; one no command took is dropped when the prompt takes the
+ * keyboard again.
+ */
 class KeyInterrupts implements Interrupts {
   readonly #handlers = new Set<InterruptHandler>();
   #count = 0;
+  #pending = 0;
 
   subscribe(handler: InterruptHandler): () => void {
     if (this.#handlers.size === 0) this.#count = 0;
     this.#handlers.add(handler);
+    const pending = this.#pending;
+    this.#pending = 0;
+    for (let press = 0; press < pending; press += 1) {
+      this.#count += 1;
+      handler(this.#count);
+    }
     return () => {
       this.#handlers.delete(handler);
     };
   }
 
   press(): void {
-    if (this.#handlers.size === 0) return;
+    if (this.#handlers.size === 0) {
+      this.#pending += 1;
+      return;
+    }
     this.#count += 1;
     for (const handler of [...this.#handlers]) handler(this.#count);
   }
+
+  /** Drops the presses no command took. */
+  clear(): void {
+    this.#pending = 0;
+  }
+}
+
+/** Ctrl+C from either source, counted together: the terminal's signal or the key read in raw mode. */
+function eitherInterrupts(first: Interrupts, second: Interrupts): Interrupts {
+  return {
+    subscribe: (handler) => {
+      let count = 0;
+      const each = () => handler((count += 1));
+      const off = [first.subscribe(each), second.subscribe(each)];
+      return () => off.forEach((unsubscribe) => unsubscribe());
+    },
+  };
 }
 
 const NOT_CONNECTED: ResultError = { code: "not_connected", message: "There is no connection; connect with `device use --id <device-id>`." };
@@ -117,16 +150,18 @@ export async function runConsole(io: ConsoleIo, args: ReadonlyMap<string, string
   const verbose = args.has("verbose");
   const keys = new KeyInterrupts();
   let session: Session | null = null;
-  // Input is read from the start, so what is typed during startup is discarded, not run later (U9).
+  // Input is read from the start, key by key, so what is typed during startup is discarded, not run later (U9): a
+  // terminal reading lines would hold a line typed but not ended until the prompt took it.
   const input = new ConsoleInput(terminal.input, {
     interrupt: () => keys.press(),
     pasteRefused: () => session?.pasteRefused(),
     ended: (cause) => (session === null ? startup.stop(cause) : session.inputEnded(cause)),
   });
   input.setBusy(true);
+  input.editor.setRawMode(true);
 
-  // U4: one verified connection, or no prompt. Ctrl+C is the terminal's own until the prompt takes the keyboard.
-  const startup = new CommandInterruption(io.interrupts);
+  // U4: one verified connection, or no prompt. Ctrl+C, the key or the terminal's signal, stops the startup.
+  const startup = new CommandInterruption(eitherInterrupts(io.interrupts, keys));
   const diagnostics = new Diagnostics({ stderr: io.stderr, verbose, build: io.build, runtime: io.runtime, now: io.now, interruption: startup }, "console");
   const run = new CommandRun(diagnostics, startup);
   let connected: Connected | null = null;
@@ -140,6 +175,7 @@ export async function runConsole(io: ConsoleIo, args: ReadonlyMap<string, string
   }
   if (connected === null || run.first() !== null) {
     if (connected !== null) await disconnect(run, connected);
+    input.editor.setRawMode(false);
     input.close();
     const exit = await run.finish(io.stdout, false, "console", () => ({ data: null, human: null }));
     startup.dispose();
@@ -159,6 +195,8 @@ class Session {
   readonly #addon: Extract<AddonCheck, { ok: true }> | null;
   readonly #keys: KeyInterrupts;
   readonly #input: ConsoleInput;
+  /** Standard error as the editor and the session write it at the prompt; its failure ends the session (U5). */
+  readonly #output: EditorOutput;
   readonly #editor: Interface;
   #connected: Connected | null = null;
   /** Removes the listener of the held connection's own end. */
@@ -168,6 +206,8 @@ class Session {
   /** The running command's interruption: Ctrl+C, and the input's end, reach it (I1, I4). */
   #current: CommandInterruption | null = null;
   #ended: StopCause | null = null;
+  /** Set once the session is to end: no line is taken and no prompt shown after it. */
+  #closing = false;
   #ending = false;
   #finished!: (code: number) => void;
   readonly #done = new Promise<number>((resolve) => (this.#finished = resolve));
@@ -178,11 +218,12 @@ class Session {
     this.#addon = addon;
     this.#keys = keys;
     this.#input = input;
+    this.#output = new EditorOutput(io.terminal.editorOutput, (failure) => void this.#endWith(failure));
     this.#hold(connected);
     // The editor navigates the session's history and adds nothing to it itself: the session keeps it by U7's rules (U2).
     this.#editor = createInterface({
       input: input.editor,
-      output: io.terminal.editorOutput,
+      output: this.#output as unknown as NodeJS.WritableStream,
       terminal: true,
       historySize: 0,
       history: this.#history,
@@ -197,25 +238,33 @@ class Session {
   }
 
   run(): Promise<number> {
-    this.#io.terminal.editorOutput.write(PASTE_MODE_ON);
+    this.#output.write(PASTE_MODE_ON);
     void this.#prompt();
     return this.#done;
   }
 
   /** A refused paste (U8): one input-error line, then the prompt again with the line as it was. */
   pasteRefused(): void {
-    if (this.#ending) return;
-    const output = this.#io.terminal.editorOutput;
+    if (this.#ending || this.#closing) return;
+    const output = this.#output;
     output.write("\r\x1b[K");
     output.write(failureLine({ code: "invalid_input", message: "The paste holds a line break or a control character; nothing was inserted." }));
     this.#editor.prompt(true);
   }
 
-  /** The input ended (I4): at the prompt a normal end; while a command runs, it stops and the session ends after it. */
+  /**
+   * The input ended (I4): at the prompt its end is a normal end and its
+   * failure ends the session with that cause; while a command runs, it stops
+   * and the session ends after it, as it does when it comes between a
+   * command and the next prompt.
+   */
   inputEnded(cause: StopCause): void {
     this.#ended = cause;
     if (this.#current !== null) this.#current.stop(cause);
-    else if (!this.#input.busy) this.#editor.close();
+    else if (!this.#input.busy && !this.#closing) {
+      if (cause === "input_closed") this.#editor.close();
+      else void this.#endWith(cause);
+    }
   }
 
   /**
@@ -233,31 +282,55 @@ class Session {
     });
   }
 
-  /** The held connection ended of itself: its cause on standard error, over the prompt, then the session ends with that cause's code (N1). */
+  /** The held connection ended of itself: the session ends with that cause (N1). */
   async #lost(): Promise<void> {
     const cause = this.#connected?.opened.ended.cause ?? null;
-    if (this.#ending || cause === null) return;
-    this.#io.terminal.editorOutput.write("\r\x1b[K");
+    if (cause !== null) await this.#endWith(cause);
+  }
+
+  /**
+   * Ends the session with `cause` (N1, U5, I4): no line is taken from now
+   * on, its line goes on standard error over the prompt, and the session ends
+   * with that cause's code.
+   */
+  async #endWith(cause: CauseCode | OutputFailure): Promise<void> {
+    if (this.#ending || this.#closing) return;
+    this.#closing = true;
+    this.#input.setBusy(true);
+    this.#output.write("\r\x1b[K");
     const failed = await writeWithDeadline(this.#io.stderr, failureLine(failure(cause)));
     await this.#end(failed === null ? baseExitCode(cause) : EXIT.failure);
   }
 
-  /** Back to the prompt: one notice if input was discarded meanwhile (U9), then the prompt for the connection's state (U6). */
-  async #prompt(): Promise<void> {
-    if (this.#ending) return;
-    // A connection that ended of itself while a command ran ends the session before the prompt.
+  /** What ended the session since a command started, a connection's own end or the input's: it ends now, and true is returned. */
+  async #stopping(): Promise<boolean> {
     if (this.#connected?.opened.ended.cause != null) {
       await this.#lost();
-      return;
+      return true;
     }
+    if (this.#ended !== null) {
+      await this.#end(baseExitCode(this.#ended));
+      return true;
+    }
+    return this.#ending || this.#closing;
+  }
+
+  /** Back to the prompt: one notice if input was discarded meanwhile (U9), then the prompt for the connection's state (U6). */
+  async #prompt(): Promise<void> {
+    // A connection that ended of itself, or an input that ended, while a command ran ends the session before the
+    // prompt, and so does one that ends while the notice below is written.
+    if (await this.#stopping()) return;
     if (this.#input.discarded) {
       const failed = await writeWithDeadline(this.#io.stderr, "urx: Input received while the command ran was discarded.\n");
       if (failed !== null) {
         await this.#end(EXIT.failure);
         return;
       }
+      if (await this.#stopping()) return;
     }
-    // Input is taken again only once the prompt is shown: nothing typed before it is carried into it.
+    // Input is taken again only once the prompt is shown: nothing typed before it is carried into it, a Ctrl+C no
+    // command took included.
+    this.#keys.clear();
     this.#input.setBusy(false);
     this.#editor.setPrompt(this.#connected === null ? DISCONNECTED_PROMPT : PROMPT);
     this.#editor.prompt();
@@ -270,11 +343,6 @@ class Session {
     const ending = await this.#line(line);
     if (ending !== null) {
       await this.#end(ending);
-      return;
-    }
-    // The input ended while the command ran, though nothing was left to stop.
-    if (this.#ended !== null) {
-      await this.#end(baseExitCode(this.#ended));
       return;
     }
     await this.#prompt();
@@ -438,7 +506,8 @@ class Session {
     const io = this.#io;
     this.#editor.close();
     this.#input.close();
-    io.terminal.editorOutput.write(PASTE_MODE_OFF);
+    this.#output.write(PASTE_MODE_OFF);
+    this.#output.dispose();
     let exit = code;
     const connected = this.#connected;
     this.#hold(null);

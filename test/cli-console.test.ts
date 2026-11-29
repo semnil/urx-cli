@@ -38,10 +38,30 @@ async function session(listPort: number, args: string[] = [], options: { readonl
   const { main } = (await import(new URL("main.js", dist).href)) as typeof import("../src/main.js");
   const { BUILD_INFO } = (await import(new URL("build-info.js", dist).href)) as typeof import("../src/build-info.js");
   const out = { stdout: [] as string[], stderr: [] as string[], editor: [] as string[] };
-  const stream = (name: "stdout" | "stderr") => ({ write: (chunk: string, done: (error?: Error | null) => void) => (out[name].push(chunk), done(null), true) });
-  const input = Object.assign(new PassThrough(), { setRawMode: () => {} });
+  // A stream's writes can be held, then completed in order when released.
+  const held = { stdout: null as (() => void)[] | null, stderr: null as (() => void)[] | null };
+  const stream = (name: "stdout" | "stderr") => ({
+    write: (chunk: string, done: (error?: Error | null) => void) => {
+      const complete = () => (out[name].push(chunk), done(null));
+      if (held[name] === null) complete();
+      else held[name].push(complete);
+      return true;
+    },
+  });
+  // The terminal's raw mode as set, with the number of requests the peer had seen by then.
+  const raw: { readonly mode: boolean; readonly requests: number }[] = [];
+  const input = Object.assign(new PassThrough(), { setRawMode: (mode: boolean) => raw.push({ mode, requests: peer?.requests.length ?? 0 }) });
   const editor = Object.assign(new PassThrough(), { columns: 200, isTTY: true });
   editor.on("data", (chunk: Buffer) => out.editor.push(chunk.toString("utf8")));
+  // Once failing, every write to the terminal's standard error fails as a lost terminal's does.
+  let editorFails = false;
+  const write = editor.write.bind(editor) as (...args: unknown[]) => boolean;
+  editor.write = ((chunk: unknown, encoding?: unknown, callback?: unknown) => {
+    const done = (typeof encoding === "function" ? encoding : callback) as ((error?: Error | null) => void) | undefined;
+    if (!editorFails) return write(chunk, encoding, callback);
+    done?.(Object.assign(new Error("EIO"), { code: "EIO" }));
+    return false;
+  }) as typeof editor.write;
   const signals = new Set<(count: number) => void>();
   let signalled = 0;
   const exit = main(["console", ...args], {
@@ -69,6 +89,22 @@ async function session(listPort: number, args: string[] = [], options: { readonl
     },
     type: (keys: string) => input.write(keys),
     end: () => input.end(),
+    /** The terminal input failing as a lost terminal's does. */
+    fail: () => input.emit("error", Object.assign(new Error("EIO"), { code: "EIO" })),
+    /** Holds the stream's later writes until `release`; how many are held. */
+    hold: (name: "stdout" | "stderr") => {
+      held[name] ??= [];
+    },
+    holding: (name: "stdout" | "stderr") => held[name]?.length ?? 0,
+    release: (name: "stdout" | "stderr") => {
+      const waiting = held[name] ?? [];
+      held[name] = null;
+      for (const complete of waiting) complete();
+    },
+    failEditor: () => {
+      editorFails = true;
+    },
+    raw: () => raw,
     stdout: () => text("stdout"),
     stderr: () => text("stderr"),
     editor: () => text("editor"),
@@ -198,6 +234,135 @@ describe("commands at the prompt (I1, I2, I4, U9)", () => {
     console_.end();
     expect(await console_.exit).toBe(1);
     expect(console_.stderr()).toContain("urx: input_closed:");
+    await expect.poll(() => at.openSockets()).toBe(0);
+  });
+});
+
+describe("input, endings and output around the prompt (U5, U8, U9, I1, I4, N1)", () => {
+  const PASTE_START = "\x1b[200~";
+  const PASTE_END = "\x1b[201~";
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 100));
+
+  it("run one line of what arrives at once and discard the rest, while its command runs", async () => {
+    const at = await unit({ holdReads: ["/vd/parameters/139:0:0"] });
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    console_.type("channel fader get --channel 1\rchannel on get --channel 1\r");
+    await expect.poll(() => at.requests.includes(get("139:0:0"))).toBe(true);
+    await settle();
+    // The second line did not start while the first ran.
+    expect(at.requests.filter((request) => request.includes("140:"))).toEqual([]);
+    at.answerHeld();
+    await console_.prompts(2);
+    expect(console_.stderr()).toContain("urx: Input received while the command ran was discarded.\n");
+    console_.type("exit\r");
+    expect(await console_.exit).toBe(0);
+    expect(at.requests.filter((request) => request.includes("140:"))).toEqual([]);
+  });
+
+  it("give a Ctrl+C that arrives with a line to that line's command", async () => {
+    const at = await unit();
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    console_.type("channel fader get --channel 1\r\x03");
+    // The Ctrl+C reaches the command before it sends anything, and the session goes on.
+    await console_.prompts(2);
+    expect(console_.stderr()).toContain("urx: interrupted:");
+    expect(at.requests.filter((request) => request.includes("139:0:0"))).toEqual([]);
+    console_.type("exit\r");
+    expect(await console_.exit).toBe(0);
+  });
+
+  it("discard a paste that began while a command ran, though it ends at the prompt", async () => {
+    const at = await unit({ holdReads: ["/vd/parameters/139:0:0"] });
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    console_.type("channel fader get --channel 1\r");
+    await expect.poll(() => at.requests.includes(get("139:0:0"))).toBe(true);
+    console_.type(`${PASTE_START}channel on get --channel 1`);
+    await settle();
+    at.answerHeld();
+    await console_.prompts(2);
+    console_.type(`${PASTE_END}\r`);
+    await console_.prompts(3);
+    console_.type("exit\r");
+    expect(await console_.exit).toBe(0);
+    expect(at.requests.filter((request) => request.includes("140:"))).toEqual([]);
+  });
+
+  it("read the terminal key by key from the start, and stop the startup at a Ctrl+C key", async () => {
+    const at = await unit({ holdDevice: true });
+    const console_ = await session(at.listPort);
+    await expect.poll(() => at.requests.includes("<id-a> get /vd/device")).toBe(true);
+    // Raw mode before the first request: a line typed meanwhile is not held by the terminal for the prompt.
+    expect(console_.raw()[0]).toEqual({ mode: true, requests: 0 });
+    console_.type("\x03");
+    expect(await console_.exit).toBe(130);
+    expect(console_.editor()).not.toContain("urx> ");
+    expect(console_.raw().at(-1)?.mode).toBe(false);
+  });
+
+  it("end the session with the input's failure at the prompt, and its end normally", async () => {
+    const at = await unit();
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    console_.fail();
+    expect(await console_.exit).toBe(1);
+    expect(console_.stderr()).toContain("urx: input_error:");
+    await expect.poll(() => at.openSockets()).toBe(0);
+  });
+
+  it.each(["end", "fail", "lost"] as const)("end the session when the input or the connection ends while the discard notice is written (%s)", async (ending) => {
+    const at = await unit({ holdReads: ["/vd/parameters/139:0:0"] });
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    console_.type("channel fader get --channel 1\r");
+    await expect.poll(() => at.requests.includes(get("139:0:0"))).toBe(true);
+    console_.type("x");
+    console_.hold("stderr");
+    at.answerHeld();
+    await expect.poll(() => console_.holding("stderr")).toBeGreaterThan(0);
+    if (ending === "end") console_.end();
+    else if (ending === "fail") console_.fail();
+    else {
+      await at.close();
+      peer = undefined;
+    }
+    await settle();
+    console_.release("stderr");
+    expect(await console_.exit).toBe(ending === "lost" ? 3 : 1);
+    // No prompt after the first.
+    expect((console_.editor().match(/urx(\(disconnected\))?> /g) ?? []).length).toBe(1);
+    if (at !== undefined && ending !== "lost") await expect.poll(() => at.openSockets()).toBe(0);
+  });
+
+  it("take no line once the connection is lost at the prompt, while its loss is reported", async () => {
+    const at = await unit();
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    console_.hold("stderr");
+    await at.close();
+    peer = undefined;
+    await expect.poll(() => console_.holding("stderr")).toBeGreaterThan(0);
+    console_.type("device current\rexit\r");
+    await settle();
+    console_.release("stderr");
+    expect(await console_.exit).toBe(3);
+    expect(console_.stdout()).toBe("");
+    expect(console_.stderr()).toContain("urx: connection_lost:");
+  }, 20_000);
+
+  it.each(["a refused paste", "a typed key"] as const)("end the session when the terminal can no longer be written, and run nothing typed after (%s)", async (writer) => {
+    const at = await unit();
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    console_.failEditor();
+    // The session writes a refused paste's line; the editor echoes a typed key itself.
+    console_.type(writer === "a refused paste" ? `${PASTE_START}a\nb${PASTE_END}` : "c");
+    console_.type("hannel fader get --channel 1\r");
+    expect(await console_.exit).toBe(1);
+    expect(console_.stderr()).toContain("urx: output_error:");
+    expect(at.requests.filter((request) => request.includes("139:0:0"))).toEqual([]);
     await expect.poll(() => at.openSockets()).toBe(0);
   });
 });
