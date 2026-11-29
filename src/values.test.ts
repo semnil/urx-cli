@@ -309,6 +309,8 @@ describe("the sends and buses (F05-S, F05-B)", () => {
   it("give the MIX type a get and a set command, and take --bus and the send's pair only on their settings", () => {
     expect(settingCommandOf(["bus", "type", "set"])?.verb).toBe("set");
     expect(settingCommandOf(["bus", "type", "get"])?.verb).toBe("get");
+    // A MIX type change resets the bus's sends on the device: the set's help says so.
+    expect(renderHelp(["bus", "type", "set"], "one-shot")).toContain("vari or fixed. A change can reset the sends to the bus on the device\n");
     expect(parse(["send", "on", "get", "--source", "channel-1", "--destination", "mix-1"], "one-shot").kind).toBe("command");
     expect(parse(["send", "on", "get", "--source", "channel-1"], "one-shot").kind).toBe("error");
     expect(parse(["bus", "on", "get", "--bus", "stereo", "--side", "left"], "one-shot").kind).toBe("error");
@@ -383,8 +385,11 @@ describe("the output EQ, delay, MONITOR, PHONES and CUE settings (F07, F08)", ()
     expect(renderHelp(["cue", "mode", "set"], "one-shot")).toContain("Usage: urx cue mode set --value mix|last [--device <device-id>]");
     expect(parse(["cue", "mode", "get"], "one-shot").kind).toBe("command");
     expect(parse(["bus", "geq", "on", "get", "--bus", "stereo"], "one-shot").kind).toBe("error");
-    // An EQ type writes on every bus (F03-G).
+    // An EQ type writes on every bus (F03-G), and its set says what a change does on the device.
     expect(settingCommandOf(["bus", "eq", "type", "set"])?.verb).toBe("set");
+    expect(renderHelp(["bus", "eq", "type", "set"], "one-shot")).toContain(
+      "Selecting another type can turn the bus's EQ off and reset its PEQ 1-knob level on the device, and selecting flex12-geq on a MIX bus can turn its GEQ link off; a rate above flex12-geq's limit reverts the bus to PEQ and clears its GEQ values\n",
+    );
   });
 
   it("say on a GEQ write, and only there, that the bus's EQ type is read first and must be flex12-geq (F07-G-A)", () => {
