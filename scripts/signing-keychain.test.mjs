@@ -70,10 +70,21 @@ describe.skipIf(process.platform === "win32")("the signing keychain", () => {
     expect(readFileSync(githubEnv, "utf8")).toBe(`URX_SIGNING_KEYCHAIN=${keychain}\n`);
   });
 
-  it("takes the identity by its hash as well as by its name", () => {
-    const { result, githubEnv, keychain } = run({ identity: HASH });
-    expect(result.status).toBe(0);
-    expect(readFileSync(githubEnv, "utf8")).toBe(`URX_SIGNING_KEYCHAIN=${keychain}\n`);
+  it("takes the identity by its name exactly, or by its certificate's hash in either case, as codesign does", () => {
+    const mixed = `${HASH.slice(0, 20).toLowerCase()}${HASH.slice(20)}`;
+    for (const [identity, status] of [
+      [IDENTITY, 0],
+      [HASH, 0],
+      [HASH.toLowerCase(), 0],
+      [mixed, 0],
+      ["F".repeat(40), 1],
+      [IDENTITY.toLowerCase(), 1],
+      [HASH.slice(1), 1],
+    ]) {
+      const { result, githubEnv, keychain } = run({ identity });
+      expect(result.status, identity).toBe(status);
+      expect(readFileSync(githubEnv, "utf8"), identity).toBe(status === 0 ? `URX_SIGNING_KEYCHAIN=${keychain}\n` : "");
+    }
   });
 
   it("stops, naming nothing to the steps after it, when the certificate holds another identity", () => {

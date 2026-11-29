@@ -42,7 +42,14 @@ done < <(security list-keychains -d user)
 security list-keychains -d user -s "${searched[@]}"
 
 identities=$(security find-identity -v -p codesigning "${keychain}")
-if ! grep -Fq -e "\"${MACOS_SIGNING_IDENTITY}\"" -e ") ${MACOS_SIGNING_IDENTITY} \"" <<< "${identities}"; then
+# A certificate's SHA-1 hash, in either case, is matched with the hash the list
+# shows in capitals, as codesign takes it in either case; a name, exactly.
+if [[ "${MACOS_SIGNING_IDENTITY}" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+  wanted=") $(tr '[:lower:]' '[:upper:]' <<< "${MACOS_SIGNING_IDENTITY}") \""
+else
+  wanted="\"${MACOS_SIGNING_IDENTITY}\""
+fi
+if ! grep -Fq -e "${wanted}" <<< "${identities}"; then
   echo "signing-keychain: the certificate holds no valid code-signing identity named by MACOS_SIGNING_IDENTITY" >&2
   exit 1
 fi
