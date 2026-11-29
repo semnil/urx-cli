@@ -56,6 +56,13 @@ jobs:
         timeout-minutes: 15
       # The release output works on its own, away from the checkout.
       - run: node scripts/check-release-output.mjs dist-release
+      # The macOS signing steps release.yml runs with a Developer ID identity,
+      # here signing ad hoc: the launcher, the addon and the removal tool, and
+      # the release output's record of them.
+      - run: node scripts/sign-macos.mjs programs dist-release
+        if: runner.os == 'macOS'
+        env:
+          URX_SIGNING_IDENTITY: "-"
       # The official Node archive build-inputs.json records for this platform;
       # build:bundle refuses it unless its SHA-256 is the recorded one.
       - name: Download the Node archive
@@ -101,11 +108,21 @@ jobs:
       - run: node scripts/build-macos-installer.mjs
         if: runner.os == 'macOS'
         timeout-minutes: 15
+      # urx-install signed ad hoc, and its record with it.
+      - run: node scripts/sign-macos.mjs installer dist-installer
+        if: runner.os == 'macOS'
+        env:
+          URX_SIGNING_IDENTITY: "-"
       # The macOS distribution files: the read-only disk image of the installer
       # tree and the recovery ZIP of the removal tool, each read back.
       - run: node scripts/build-macos-distribution.mjs
         if: runner.os == 'macOS'
         timeout-minutes: 10
+      # The disk image signed ad hoc, which notarizes nothing.
+      - run: node scripts/sign-macos.mjs image dist-macos
+        if: runner.os == 'macOS'
+        env:
+          URX_SIGNING_IDENTITY: "-"
       # The runner is a throwaway machine with sudo needing no password, so the
       # check installs from the mounted disk image, repairs, and removes urx-cli
       # system-wide with the installed and the recovery removal tools.
