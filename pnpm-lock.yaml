@@ -18,6 +18,9 @@ importers:
       '@types/node':
         specifier: 26.6.10
         version: 26.6.10
+      js-yaml:
+        specifier: 5.5.0
+        version: 5.5.0
       typescript:
         specifier: 7.0.2
         version: 7.0.2
