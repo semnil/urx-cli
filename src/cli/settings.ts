@@ -511,7 +511,7 @@ export function sideOptional(setting: SettingId): boolean {
 interface SendRoute {
   readonly from: "mono" | "stereo" | "fx";
   readonly to: "mix" | "fx";
-  readonly write: boolean | readonly Model[] | Readonly<Record<string, readonly (readonly [number, number])[]>>;
+  readonly write: boolean | readonly Model[];
 }
 
 /** A send setting's shared rule: the tokens it reads, and its routes. */
@@ -555,7 +555,7 @@ export function sendDestinationHelp(setting: SettingId, verb: SettingVerb): stri
   };
   for (const route of routes) {
     if (route.write === true) add(MODELS, `${FROM[route.from]} to ${TO[route.to]}`);
-    else if (Array.isArray(route.write)) add(route.write as readonly Model[], `${FROM[route.from]} to ${TO[route.to]}`);
+    else if (route.write !== false) add(route.write, `${FROM[route.from]} to ${TO[route.to]}`);
   }
   const written = [...(everywhere.length === 0 ? [] : [`${all(everywhere)} on every model`]), ...[...some].map(([models, phrases]) => `${all(phrases)} on ${models}`)];
   const writes = written.length === 0 ? "A write is defined for no send" : `A write is defined for ${written.join("; ")}`;
