@@ -26,7 +26,7 @@ import {
   type WriteProgress,
   type WriteResult,
 } from "@urx/device-control/operations";
-import { sideOptional, type SettingBinding, type SettingCommandVerb, type SettingVerb } from "./cli/settings.js";
+import { SETTING_BINDINGS, sideOptional, type SettingBinding, type SettingCommandVerb, type SettingVerb } from "./cli/settings.js";
 import { CommandRun, type Outcome } from "./command-run.js";
 import { onConnection, type ConsoleCommand, type VerifiedDevice } from "./connect.js";
 import type { Diagnostics } from "./diagnostics.js";
@@ -36,7 +36,7 @@ import type { AddonCheck } from "./native/addon.js";
 import { AddonTransport } from "./native/transport.js";
 import type { OutputFailure, OutputStream } from "./output.js";
 import { baseExitCode, EXIT, jsonLine, type CauseCode, type ResultError } from "./result.js";
-import { addressRuleOf, bandsOf, effectCandidateRules, effectValueRuleOf, fxRuleOfSetting, insertRuleOfSetting, isSupported, parseValue, quoted, sameValue, valueJson, valueRuleOf, valueText } from "./values.js";
+import { bandsOf, effectCandidateRules, effectValueRuleOf, fxRuleOfSetting, insertRuleOfSetting, isSupported, parseValue, quoted, sameValue, targetRuleOf, valueJson, valueRuleOf, valueText } from "./values.js";
 import { Pause, WATCH_INTERVAL_MS, WatchOutput } from "./watch.js";
 
 export interface SettingIo {
@@ -244,6 +244,15 @@ export function targetText(target: Target): string {
   return `channel ${target.channel}${target.side === undefined ? "" : ` ${target.side}`}${target.band === undefined ? "" : ` band ${target.band}`}`;
 }
 
+/** A setting's command path for a person: the bound command's path, or the result-only identity (F18-R-A). */
+const LABELS: ReadonlyMap<string, string> = new Map(SETTING_BINDINGS.map((binding) => [binding.setting, binding.path.join(" ")]));
+
+/** How a person reads a setting at a target in a list: `channel fader (channel 1)`, or the path alone for a device-wide setting. */
+export function settingLabel(setting: string, target: object): string {
+  const name = LABELS.get(setting) ?? setting;
+  return Object.keys(target).length === 0 ? name : `${name} (${targetText(target as Target)})`;
+}
+
 /** The explanation of a condition a dry run leaves unverified. */
 const UNVERIFIED = "This condition depends on a write that has not been sent.";
 
@@ -356,8 +365,7 @@ export class SettingCommand {
     this.#parameter = parameter;
     // A bus or output with a rule of its own (a routing source, an FX bus's menu) reads its value with that rule.
     const keyText = request.arguments.get(binding.target.startsWith("output") ? "output" : "bus");
-    const keyed = band === undefined && typeof keyText === "string" ? addressRuleOf(binding.setting, keyText) : undefined;
-    const rule = fx ? effectValueRuleOf(binding.setting, effect, parameter) : (keyed ?? valueRuleOf(binding.setting, band));
+    const rule = targetRuleOf(binding.setting, fx ? { effect, parameter } : { ...(band === undefined ? {} : { band }), ...(typeof keyText === "string" ? { bus: keyText } : {}) });
     this.#rule = rule;
     // A device-wide setting has no target to name: its command path names it.
     this.where = target === null ? command : Object.keys(target).length === 0 ? binding.path.join(" ") : targetText(target);
