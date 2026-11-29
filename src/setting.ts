@@ -15,12 +15,12 @@ import {
   settingHandlers,
   validateSetting,
   writeSetting,
+  type AffectedConditions,
   type CompositeReadProgress,
   type CompositeStep,
   type OperationFailure,
   type PendingEffects,
   type Reading,
-  type UnverifiedCondition,
   type VerifiedPlan,
   type WritePlan,
   type WriteProgress,
@@ -245,7 +245,7 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
  */
 export interface SharedRun {
   guard(): Promise<ConsoleLockGuard | null>;
-  readonly affected?: ReadonlySet<UnverifiedCondition>;
+  readonly affected?: AffectedConditions;
   /** A dry run's earlier unsent writes, for a settings application to read and add its own steps to (O13). */
   readonly pending?: PendingEffects;
 }
@@ -750,16 +750,14 @@ function lacksEverywhere(binding: SettingBinding, target: Target): boolean {
   return false;
 }
 
-/** A write gate of the shared rule: every model, none, some models, or a send's measured instances by model. */
-type WriteGate = boolean | readonly string[] | Readonly<Record<string, readonly (readonly [number, number])[]>>;
+/** A write gate of the shared rule: every model, none, or some models. */
+type WriteGate = boolean | readonly string[];
 
-/** Whether `gate` defines a write on `model`, for a send's instance `y` to destination `number` where it lists instances. */
-function writesOn(gate: WriteGate | null | undefined, model: Model, y?: number, number?: number): boolean {
+/** Whether `gate` defines a write on `model`. */
+function writesOn(gate: WriteGate | null | undefined, model: Model): boolean {
   if (gate === true) return true;
   if (gate === false || gate === null || gate === undefined) return false;
-  if (Array.isArray(gate)) return gate.includes(model);
-  const pairs = (gate as Readonly<Record<string, readonly (readonly [number, number])[]>>)[model] ?? [];
-  return pairs.some(([each, at]) => each === y && at === number);
+  return gate.includes(model);
 }
 
 /**
@@ -794,14 +792,12 @@ function writesNowhere(binding: SettingBinding, target: Target): boolean {
   }
   if (binding.target === "send" && "destination" in target) {
     const to = target.destination.startsWith("fx-") ? "fx" : "mix";
-    const number = Number(target.destination.slice(-1));
     return MODELS.every((model) => {
-      // The source's kind and index on this model: a channel by its list, an FX return by its number.
+      // The source's kind on this model: a channel by its list, an FX return by its number.
       const channel = target.source.startsWith("channel-") ? channelIndex(model, Number(target.source.slice("channel-".length))) : undefined;
       const from = target.source.startsWith("fx-") ? "fx" : channel?.kind;
-      const y = target.source.startsWith("fx-") ? Number(target.source.slice("fx-".length)) - 1 : channel?.index;
       const route = (rule.routes ?? []).find((each) => each.from === from && each.to === to);
-      return route === undefined || !writesOn(route.write, model, y, number);
+      return route === undefined || !writesOn(route.write, model);
     });
   }
   return false;

@@ -543,17 +543,6 @@ export function sendDestinationHelp(setting: SettingId, verb: SettingVerb): stri
   for (const route of routes) {
     if (route.write === true) add(MODELS, `${FROM[route.from]} to ${TO[route.to]}`);
     else if (Array.isArray(route.write)) add(route.write as readonly Model[], `${FROM[route.from]} to ${TO[route.to]}`);
-    else if (typeof route.write === "object") {
-      for (const model of MODELS) {
-        const pairs = (route.write as Readonly<Record<string, readonly (readonly [number, number])[]>>)[model] ?? [];
-        // The source's index on the model: a mono or stereo channel's place in its list, or an FX return's number less one.
-        const source = (y: number) =>
-          route.from === "fx" ? `fx-${y + 1}` : `channel-${(route.from === "mono" ? MONO_CHANNELS : STEREO_CHANNELS)[model][y] as number}`;
-        const bySource = new Map<string, string[]>();
-        for (const [y, number] of pairs) bySource.set(source(y), [...(bySource.get(source(y)) ?? []), `${route.to}-${number}`]);
-        for (const [from, destinations] of bySource) add([model], `${from} to ${all(destinations)}`);
-      }
-    }
   }
   const written = [...(everywhere.length === 0 ? [] : [`${all(everywhere)} on every model`]), ...[...some].map(([models, phrases]) => `${all(phrases)} on ${models}`)];
   const writes = written.length === 0 ? "A write is defined for no send" : `A write is defined for ${written.join("; ")}`;

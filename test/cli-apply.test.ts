@@ -165,7 +165,8 @@ describe("the file read once and checked before any device is involved (F18-F-A,
     expect(bytes.length).toBe(8 * 1024 * 1024);
     const at = await unit("URX22", deviceValuesOf(params));
     const run = await urx(["settings", "apply", file(bytes), "--json", "--dry-run"], at.listPort);
-    expect(run.stderr).toBe(FIRMWARE);
+    // System 1.5.0.1 is validated on URX22 (D15): nothing on stderr.
+    expect(run.stderr).toBe("");
     expect(run.exit).toBe(0);
   }, 60_000);
 });
@@ -461,7 +462,8 @@ describe("an apply line in a command file (F18-U-B, T2)", () => {
     file(fileBytes(chunkBytes("CURRENT", params)), "setup.urxf");
     const commands = file("channel fader get --channel 1\nsettings apply setup.urxf\nchannel fader get --channel 1\n", "commands.urx");
     const run = await urx(["run", commands, "--json"], at.listPort);
-    expect(run.stderr).toBe(FIRMWARE);
+    // System 1.5.0.1 is validated on URX22 (D15): nothing on stderr.
+    expect(run.stderr).toBe("");
     expect(run.exit).toBe(0);
     const lines = records(run.stdout);
     expect(lines.map((line) => [line.type, line.command, line.data.line ?? null])).toEqual([

@@ -287,9 +287,9 @@ describe("the sends and buses (F05-S, F05-B)", () => {
     expect(renderHelp(["send", "pan", "get"], "one-shot")).toContain(
       "This setting has the sends from a mono channel to mix-1 or mix-2, a stereo channel to mix-1 or mix-2 and fx-1 or fx-2 to mix-1 or mix-2; another send is refused as unsupported\n",
     );
-    // A write list from each route's gate: every model, or the measured sends of one model.
+    // A write list from each route's gate: every route of a send level writes on every model (F03-G).
     expect(renderHelp(["send", "level", "set"], "one-shot")).toContain(
-      "A write is defined for a mono channel to fx-1 or fx-2 and a stereo channel to fx-1 or fx-2 on every model; channel-1 to mix-1 and mix-2, channel-2 to mix-1, channel-3 to mix-1 and mix-2, fx-1 to mix-1 and mix-2 and fx-2 to mix-1 on URX22; a write to another send, or on another model, is refused as unsupported\n",
+      "A write is defined for a mono channel to mix-1 or mix-2, a stereo channel to mix-1 or mix-2, a mono channel to fx-1 or fx-2, a stereo channel to fx-1 or fx-2 and fx-1 or fx-2 to mix-1 or mix-2 on every model; a write to another send, or on another model, is refused as unsupported\n",
     );
     expect(renderHelp(["send", "tap", "set"], "one-shot")).toContain(
       "A write is defined for a mono channel to mix-1 or mix-2, a stereo channel to mix-1 or mix-2 and fx-1 or fx-2 to mix-1 or mix-2 on every model;",
@@ -301,13 +301,13 @@ describe("the sends and buses (F05-S, F05-B)", () => {
       "--bus <bus>           The bus, one this setting has: stereo, mix-1, mix-2, fx-1, fx-2, monitor-1 or monitor-2; another bus is refused as unsupported\n",
     );
     expect(renderHelp(["bus", "name", "set"], "one-shot")).toContain(
-      "The bus, one this setting has: stereo, mix-1, mix-2, fx-1, fx-2 or stream; another bus is refused as unsupported. A write is defined for stereo, fx-1 and fx-2 on every model; stream on URX22; a write to another bus, or on another model, is refused as unsupported\n",
+      "The bus, one this setting has: stereo, mix-1, mix-2, fx-1, fx-2 or stream; another bus is refused as unsupported. A write is defined for stereo, fx-1, fx-2 and stream on every model; a write to another bus, or on another model, is refused as unsupported\n",
     );
     expect(renderHelp(["bus", "pan-link", "get"], "one-shot")).toContain("one this setting has: mix-1 or mix-2;");
   });
 
-  it("give the MIX type a get command only, and take --bus and the send's pair only on their settings", () => {
-    expect(settingCommandOf(["bus", "type", "set"])).toBeUndefined();
+  it("give the MIX type a get and a set command, and take --bus and the send's pair only on their settings", () => {
+    expect(settingCommandOf(["bus", "type", "set"])?.verb).toBe("set");
     expect(settingCommandOf(["bus", "type", "get"])?.verb).toBe("get");
     expect(parse(["send", "on", "get", "--source", "channel-1", "--destination", "mix-1"], "one-shot").kind).toBe("command");
     expect(parse(["send", "on", "get", "--source", "channel-1"], "one-shot").kind).toBe("error");
@@ -375,7 +375,7 @@ describe("the FX return parameters (F06-F, F06-V)", () => {
 describe("the output EQ, delay, MONITOR, PHONES and CUE settings (F07, F08)", () => {
   it("write the --bus help from each band's write gate, the --output help, and no target for a device-wide setting", () => {
     expect(renderHelp(["bus", "peq", "band", "gain", "set"], "one-shot")).toContain(
-      "The bus, one this setting has: stereo, mix-1 or mix-2; another bus is refused as unsupported. A write is defined for stereo on every model; mix-1 and mix-2 on URX22 (at one band or more);",
+      "The bus, one this setting has: stereo, mix-1 or mix-2; another bus is refused as unsupported. A write is defined for stereo, mix-1 and mix-2 on every model (at one band or more);",
     );
     expect(renderHelp(["output", "level", "set"], "one-shot")).toContain(
       "--output <output>     The output, one this setting has: phones-1 and phones-2 on every model; another output is refused as unsupported. A write is defined for phones-1 and phones-2 on every model;",
@@ -383,7 +383,8 @@ describe("the output EQ, delay, MONITOR, PHONES and CUE settings (F07, F08)", ()
     expect(renderHelp(["cue", "mode", "set"], "one-shot")).toContain("Usage: urx cue mode set --value mix|last [--device <device-id>]");
     expect(parse(["cue", "mode", "get"], "one-shot").kind).toBe("command");
     expect(parse(["bus", "geq", "on", "get", "--bus", "stereo"], "one-shot").kind).toBe("error");
-    expect(settingCommandOf(["bus", "eq", "type", "set"])).toBeUndefined();
+    // An EQ type writes on every bus (F03-G).
+    expect(settingCommandOf(["bus", "eq", "type", "set"])?.verb).toBe("set");
   });
 
   it("say on a GEQ write, and only there, that the bus's EQ type is read first and must be flex12-geq (F07-G-A)", () => {
@@ -423,6 +424,17 @@ describe("the oscillator, device, integration, panel, scene and recorder setting
     const flag = valueRuleOf("integration.active") as Parameters<typeof parseValue>[0];
     expect(valueText(flag, true)).toBe("on");
     expect(parseValue(flag, "on")).toBeUndefined();
+  });
+
+  it("take a fixed stereo channel and side as its token, and name each model's channels (F13-L)", () => {
+    const selection = valueRuleOf("panel.stereo-selection") as Parameters<typeof parseValue>[0];
+    // The token as given: urx-device maps it on the model, or refuses it.
+    expect([parseValue(selection, "channel-3-right"), parseValue(selection, "")]).toEqual(["channel-3-right", ""]);
+    expect([valueJson(selection, "unmapped"), valueText(selection, "channel-5-left")]).toEqual(["unmapped", "channel-5-left"]);
+    expect(settingValueHelp("panel.stereo-selection")).toEqual({
+      value: "channel-N-left or channel-N-right, where N is a fixed stereo channel by its first number: 3, 5, 7, 9 on URX22; 5, 7, 9, 11 on URX44; 5, 7, 9, 11 on URX44V; a read can also be unmapped",
+      placeholder: "channel-<n>-left|right",
+    });
   });
 
   it("say what a write reads first, and the models a setting is on, from the shared rule (F11-C-A, F11-U-A)", () => {

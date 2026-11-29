@@ -601,10 +601,14 @@ describe("the sends and buses (F05-S, F05-B)", () => {
     const at = await unit({ parameters: { "158:0:0": -32768, "151:0:0": 1 } });
     expect((await urx(["send", "level", "get", "--source", "channel-1", "--destination", "mix-2"], at.listPort)).stdout).toMatch(/^send channel-1 to mix-2: -inf dB \(observed/);
     expect((await urx(["send", "tap", "get", "--source", "channel-1", "--destination", "mix-1"], at.listPort)).stdout).toMatch(/^send channel-1 to mix-1: pre \(observed/);
+    // A send's write to a MIX is one write at its representative on every model (F03-G).
+    expect((await urx(["send", "level", "set", "--source", "channel-1", "--destination", "mix-2", "--value", "0"], at.listPort)).stdout).toBe(
+      "send channel-1 to mix-2: 0 dB accepted\n",
+    );
+    expect(at.requests.slice(-4)).toEqual(guarded(value("158:0:0")));
     const before = at.requests.length;
-    // On URX44 a send's write to a MIX is not established; a send from a channel to FX has no pan, and its tap has no write.
+    // A send from a channel to FX has no pan, and its tap has no write.
     for (const args of [
-      ["send", "level", "set", "--source", "channel-1", "--destination", "mix-2", "--value", "0"],
       ["send", "pan", "get", "--source", "channel-1", "--destination", "fx-1"],
       ["send", "tap", "set", "--source", "channel-1", "--destination", "fx-1", "--value", "post"],
       // A bus that is no send's source or destination.
@@ -653,19 +657,20 @@ describe("the sends and buses (F05-S, F05-B)", () => {
     expect(at.requests.slice(-4)).toEqual(guarded(value("723:0:1")));
   });
 
-  it("read a MIX type, which has no set, and write a bus name only where its write is defined (F05-B-A)", async () => {
+  it("read and write a MIX type, and write a bus name only where its write is defined (F05-B-A)", async () => {
     const at = await unit({ parameters: { "587:0:2": 1, "333:0:0": "FX1" } });
     expect((await urx(["bus", "type", "get", "--bus", "mix-2"], at.listPort)).stdout).toMatch(/^bus mix-2: fixed \(observed/);
-    expect((await urx(["bus", "type", "set", "--bus", "mix-2", "--value", "vari", "--json"], at.listPort)).exit).toBe(2);
+    // One write at the representative: the partner follows (F03-G).
+    expect((await urx(["bus", "type", "set", "--bus", "mix-2", "--value", "vari"], at.listPort)).stdout).toBe("bus mix-2: vari accepted\n");
+    expect(at.requests.slice(-4)).toEqual(guarded(value("587:0:2")));
     const name = await urx(["bus", "name", "set", "--bus", "fx-1", "--value", "Reverb", "--json"], at.listPort);
     expect(JSON.parse(name.stdout).data).toMatchObject({ target: { bus: "fx-1" }, planned: "Reverb", outcome: "accepted" });
     expect(at.requests.slice(-4)).toEqual(guarded(value("333:0:0")));
     expect((await urx(["bus", "name", "get", "--bus", "fx-1"], at.listPort)).stdout).toMatch(/^bus fx-1: "Reverb" \(observed/);
     const before = at.requests.length;
     for (const args of [
-      // MIX 1/2 names have no write (K36 phase 10), STREAM's is defined on URX22 only, and STEREO has no Pan Link or type.
+      // MIX 1/2 names have no write (K36 phase 10), and STEREO has no Pan Link or type.
       ["bus", "name", "set", "--bus", "mix-1", "--value", "Mon"],
-      ["bus", "color", "set", "--bus", "stream", "--value", "red"],
       ["bus", "pan-link", "get", "--bus", "stereo"],
       ["bus", "type", "get", "--bus", "fx-1"],
     ]) {
@@ -707,14 +712,16 @@ describe("the Insert-FX and FX return types (F06-I, F06-F)", () => {
       ["channel", "insert-fx", "type", "get", "--channel", "5"],
       ["bus", "insert-fx", "type", "set", "--bus", "stereo", "--value", "clean"],
       ["bus", "insert-fx", "type", "get", "--bus", "fx-1"],
-      // A MIX bus's selection and on have no write on URX44 (F03-G).
-      ["bus", "insert-fx", "type", "set", "--bus", "mix-1", "--value", "compander-h"],
-      ["bus", "insert-fx", "on", "set", "--bus", "mix-2", "--value", "on"],
     ]) {
       const result = await urx([...args, "--json"], at.listPort);
       expect(JSON.parse(result.stdout).error.code, args.join(" ")).toBe("unsupported_operation");
     }
     expect(parameterRequests(at.requests)).toEqual([]);
+    // A MIX bus's selection and on are one write at the representative on every model (F03-G).
+    expect((await urx(["bus", "insert-fx", "type", "set", "--bus", "mix-1", "--value", "compander-h"], at.listPort)).stdout).toBe("bus mix-1: compander-h accepted\n");
+    expect(at.requests.slice(-4)).toEqual(guarded(value("671:0:0")));
+    expect((await urx(["bus", "insert-fx", "on", "set", "--bus", "mix-2", "--value", "on"], at.listPort)).stdout).toBe("bus mix-2: on accepted\n");
+    expect(at.requests.slice(-4)).toEqual(guarded(value("670:0:2")));
     const before = at.requests.length;
     for (const text of ["reverb", "Clean", "", "1793"]) {
       const result = await urx(["channel", "insert-fx", "type", "set", "--channel", "1", "--value", text, "--json"], at.listPort);
@@ -824,13 +831,10 @@ describe("the FX return parameters (F06-F, F06-V)", () => {
       ["send", "pan", "set", "--source", "channel-1", "--destination", "fx-1", "--value", "abc"],
       ["send", "on", "set", "--source", "mix-1", "--destination", "fx-1", "--value", "maybe"],
       ["bus", "pan-link", "set", "--bus", "stereo", "--value", "maybe"],
-      // A target every model reads but none writes (F03-G): a send tap to FX, a MIX color, FX 2's send to MIX 2.
+      // A target every model reads but none writes (F03-G): a send tap to FX, a MIX color.
       ["send", "tap", "set", "--source", "channel-1", "--destination", "fx-1", "--value", "maybe"],
       ["send", "tap", "set", "--source", "channel-1", "--destination", "fx-1", "--value", "maybe", "--dry-run"],
       ["bus", "color", "set", "--bus", "mix-1", "--value", "maybe"],
-      ["send", "on", "set", "--source", "fx-2", "--destination", "mix-2", "--value", "maybe"],
-      // URX22's CH 3/4 is written to MIX 1 only; on URX44 and URX44V, CH 3 is mono and its send to a MIX is not written.
-      ["send", "on", "set", "--source", "channel-3", "--destination", "mix-2", "--value", "maybe"],
     ]) {
       const result = JSON.parse((await urx([...args, "--json"], at.listPort)).stdout);
       expect(result.error.code, args.join(" ")).toBe("unsupported_operation");
@@ -849,6 +853,9 @@ describe("the FX return parameters (F06-F, F06-V)", () => {
       ["send", "tap", "set", "--source", "channel-1", "--destination", "mix-1", "--value", "maybe"],
       ["bus", "color", "set", "--bus", "fx-1", "--value", "maybe"],
       ["source", "gain", "set", "--source", "aux", "--value", "abc"],
+      // Sends to a MIX, which every model writes (F03-G).
+      ["send", "on", "set", "--source", "fx-2", "--destination", "mix-2", "--value", "maybe"],
+      ["send", "on", "set", "--source", "channel-3", "--destination", "mix-2", "--value", "maybe"],
     ]) {
       expect(JSON.parse((await urx([...args, "--json"], at.listPort)).stdout).error.code, args.join(" ")).toBe("invalid_input");
     }
@@ -905,20 +912,24 @@ describe("the output EQ, delay, MONITOR, PHONES and CUE settings (F07, F08)", ()
     for (const args of [
       ["bus", "peq", "band", "type", "get", "--bus", "stereo", "--band", "low-mid"],
       ["bus", "peq", "band", "type", "set", "--bus", "stereo", "--band", "high-mid", "--value", "peaking"],
-      // A MIX PEQ write is defined on URX22 only (F03-G), and FX has no output PEQ.
-      ["bus", "peq", "band", "gain", "set", "--bus", "mix-1", "--band", "low", "--value", "1"],
+      // FX has no output PEQ.
       ["bus", "peq", "band", "gain", "get", "--bus", "fx-1", "--band", "low"],
     ]) {
       const result = await urx([...args, "--json"], at.listPort);
       expect(JSON.parse(result.stdout).error.code, args.join(" ")).toBe("unsupported_operation");
     }
     expect(parameterRequests(at.requests.slice(before))).toEqual([]);
+    // A MIX PEQ write is one write at the representative on every model (F03-G).
+    expect((await urx(["bus", "peq", "band", "gain", "set", "--bus", "mix-1", "--band", "low", "--value", "1"], at.listPort)).stdout).toBe("bus mix-1 band low: 1 dB accepted\n");
+    expect(at.requests.slice(-4)).toEqual(guarded(value("600:0:0")));
   });
 
-  it("read an EQ type, which has no set, and write the STREAMING delay time and a MONITOR's mono (F07-G-A, F07-D-A, F08-M-A)", async () => {
+  it("read and write an EQ type, and write the STREAMING delay time and a MONITOR's mono (F07-G-A, F07-D-A, F08-M-A)", async () => {
     const at = await unit({ parameters: { "497:0:0": 2, "708:0:0": 341, "722:0:1": 0 } });
     expect((await urx(["bus", "eq", "type", "get", "--bus", "stereo"], at.listPort)).stdout).toMatch(/^bus stereo: flex12-geq \(observed/);
-    expect((await urx(["bus", "eq", "type", "set", "--bus", "stereo", "--value", "peq", "--json"], at.listPort)).exit).toBe(2);
+    // STEREO's EQ type has one instance: one write.
+    expect((await urx(["bus", "eq", "type", "set", "--bus", "stereo", "--value", "peq"], at.listPort)).stdout).toBe("bus stereo: peq accepted\n");
+    expect(at.requests.slice(-4)).toEqual(guarded(value("497:0:0")));
     expect((await urx(["bus", "delay", "time", "get", "--bus", "stream"], at.listPort)).stdout).toMatch(/^bus stream: 3.41 ms \(observed/);
     expect((await urx(["bus", "delay", "time", "set", "--bus", "stream", "--value", "12.345"], at.listPort)).stdout).toBe("bus stream: 12.34 ms accepted (requested 12.345 ms)\n");
     expect(at.requests.slice(-4)).toEqual(guarded(value("708:0:0")));
