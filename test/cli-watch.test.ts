@@ -143,6 +143,26 @@ describe("a setting watch (M1, M3, M4, O15)", () => {
     expect(at.requests.filter((line) => line.includes("/vd/parameters/") && line !== `<id-a> get ${FADER}`)).toEqual([]);
   });
 
+  it("watch the panel's fixed-stereo selection from a channel to unmapped and back, an unmapped value as one (F13-L-A)", async () => {
+    const PANEL = "/vd/parameters/762:0:0";
+    // URX44: 258 is CH 7/8 left; 0 and 768 are both unmapped, one value to a watch.
+    const at = await unit({ readSequences: { [PANEL]: [258, 0, 768, 258] } });
+    const interrupt = interrupts();
+    const pending = urx(["panel", "stereo-selection", "watch", "--json"], at.listPort, { interrupts: interrupt });
+    await until(() => expect(reads(at, PANEL)).toBeGreaterThanOrEqual(5));
+    interrupt.send();
+    const result = await pending;
+    expect(result.exit).toBe(130);
+    const lines = records(result.stdout);
+    expect(lines.map((line) => line.type)).toEqual(["observation", "observation", "observation", "result"]);
+    expect(lines.slice(0, 3).map((line) => [line.data.target, line.data.reading.value])).toEqual([
+      [{}, "channel-7-left"],
+      [{}, "unmapped"],
+      [{}, "channel-7-left"],
+    ]);
+    expect(at.requests.filter((line) => line.includes("/vd/parameters/") && line !== `<id-a> get ${PANEL}`)).toEqual([]);
+  });
+
   it("keep only the latest value while a row is being written, counting each one replaced, and freeze a row's count when its output starts", async () => {
     const at = await unit({ readSequences: { [FADER]: [-100, -200, -200, -300, -400, -500, -600, -700] }, holdReads: [FADER] });
     const interrupt = interrupts();

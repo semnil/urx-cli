@@ -52,6 +52,11 @@ export interface SettingBinding {
   readonly identifier?: boolean;
   /** What a write can do beyond its value (F11-C-A, F16-R-A), for the help and a dry run's preview. */
   readonly effects?: string;
+  /**
+   * A panel selection (F13-L-A): `set` takes the selected channel and side as
+   * `--channel` and `--side`, not `--value`, and `value` says what a read gives.
+   */
+  readonly selection?: boolean;
 }
 
 const binding = (spec: SettingBinding): SettingBinding => {
@@ -158,6 +163,9 @@ const EQ_TYPE_EFFECTS = [
   "Selecting another type can turn the bus's EQ off and reset its PEQ 1-knob level on the device, and selecting flex12-geq on a MIX bus can turn its GEQ link off",
   ...(GEQ_KHZ === null ? [] : ["; a rate above flex12-geq's limit reverts the bus to PEQ and clears its GEQ values"]),
 ].join("");
+
+/** What a panel selection write does (F13-L-A): it selects, and its acceptance shows nothing of the LCD's page. */
+const SELECTION_EFFECTS = "A write changes the LCD's selection only, no audio setting and no other command's target; an accepted write does not show which page the LCD shows";
 
 /** Every bound setting, in the order help lists them (F02-B, F03-G, F03-H to F03-K, F03-R, F04, F05, F06, then F07 and F08). */
 export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
@@ -350,6 +358,16 @@ export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
   ruled(["integration", "active"], "integration.active", "device", "Whether software integration is active"),
   ruled(["integration", "post-fader-source"], "integration.post-fader-source", "bus", "The MIX bus an FX bus's Post Fader Send takes"),
   ruled(["panel", "sends-target"], "panel.sends-target", "device", "The target of the panel's SEND display, not an audio route"),
+  // The LCD's selected fixed stereo channel and side (F13-L-A): written from --channel and --side.
+  binding({
+    path: ["panel", "stereo-selection"],
+    setting: "panel.stereo-selection",
+    target: "device",
+    summary: "The panel LCD's selection of a fixed stereo channel and side, not an audio route",
+    ...settingValueHelp("panel.stereo-selection"),
+    effects: SELECTION_EFFECTS,
+    selection: true,
+  }),
   // Scene and recorder observations (F14-R-A, F16-R-A): reads, and the recorder's source assignments.
   ruled(["scene", "current"], "scene.current", "device", "The current scene"),
   ruled(["scene", "cursor"], "scene.cursor", "device", "The scene the panel's cursor is on"),
@@ -398,6 +416,15 @@ function byModel(list: (model: Model) => readonly (number | string)[]): string {
     else group.models.push(model);
   }
   return groups.map(({ items, models }) => `${items} on ${all(models)}`).join("; ");
+}
+
+/**
+ * The help text of a panel selection's `--channel` (F13-L-A), from the
+ * shared stereo channel lists: each model's fixed stereo channels by their
+ * first number, and how another channel is refused.
+ */
+export function stereoSelectionHelp(): string {
+  return `The fixed stereo channel to select, by its first number: ${byModel((model) => STEREO_CHANNELS[model])}. A mono channel is refused as unsupported; a stereo channel's second number, or a channel the model lacks, as invalid`;
 }
 
 /**

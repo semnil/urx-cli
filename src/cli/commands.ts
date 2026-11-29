@@ -19,6 +19,7 @@ import {
   sendDestinationHelp,
   sendSourceHelp,
   SETTING_BINDINGS,
+  stereoSelectionHelp,
   sideOptional,
   sourceHelp,
   trackHelp,
@@ -166,10 +167,17 @@ function targetArguments(setting: SettingBinding, verb: SettingVerb): ArgumentSp
 }
 
 /**
- * The value arguments of a setting's set: `--value`, or a knob assignment's
- * three strings (F12-K-A), each required, an empty one given as "".
+ * The value arguments of a setting's set: `--value`, a knob assignment's
+ * three strings (F12-K-A), each required, an empty one given as "", or a
+ * panel selection's channel and side (F13-L-A).
  */
 function valueArguments(setting: SettingBinding): ArgumentSpec[] {
+  if (setting.selection === true) {
+    return [
+      { name: "channel", kind: "value", placeholder: "<n>", description: stereoSelectionHelp(), required: true },
+      { name: "side", kind: "value", placeholder: "left|right", description: "The side of that stereo channel to select", required: true },
+    ];
+  }
   if (setting.target !== "knob") return [{ name: "value", kind: "value", placeholder: setting.placeholder, description: setting.value, required: true }];
   return [
     { name: "function", kind: "value", placeholder: "<function>", description: `The function. ${setting.value}`, required: true },
@@ -186,12 +194,16 @@ function valueArguments(setting: SettingBinding): ArgumentSpec[] {
 function settingCommands(setting: SettingBinding): CommandSpec[] {
   const modes: Mode[] = ["one-shot", "console", "command-file"];
   const target = targetArguments(setting, "get");
-  const get = command({ path: [...setting.path, "get"], summary: `Read ${lowerFirst(setting.summary)}`, modes, arguments: [...target, SETTING_DEVICE, SETTING_JSON, VERBOSE_FLAG] });
+  // A panel selection's read is its token (F13-L-A), which no --value describes; its write's effects, likewise.
+  const read = setting.selection === true ? { notes: [`A read gives ${setting.value}.`] } : {};
+  const written = setting.selection === true && setting.effects !== undefined ? { notes: [`${setting.effects}.`] } : {};
+  const get = command({ path: [...setting.path, "get"], summary: `Read ${lowerFirst(setting.summary)}`, modes, arguments: [...target, SETTING_DEVICE, SETTING_JSON, VERBOSE_FLAG], ...read });
   const watch = command({
     path: [...setting.path, "watch"],
     summary: `Watch ${lowerFirst(setting.summary)}: its value, then each change, read again 1 second after each read, until Ctrl+C`,
     modes: ["one-shot", "console"],
     arguments: [...target, SETTING_DEVICE, WATCH_JSON, VERBOSE_FLAG],
+    ...read,
   });
   if (!isWritable(setting.setting)) return [get, watch];
   return [
@@ -201,6 +213,7 @@ function settingCommands(setting: SettingBinding): CommandSpec[] {
       path: [...setting.path, "set"],
       summary: `Write ${lowerFirst(setting.summary)}`,
       modes,
+      ...written,
       arguments: [
         ...targetArguments(setting, "set"),
         ...valueArguments(setting),

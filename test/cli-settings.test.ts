@@ -1173,6 +1173,66 @@ describe("the oscillator, device, integration, panel, scene and recorder setting
     }
     expect(parameterRequests(at.requests.slice(before))).toEqual([]);
   });
+
+  it("read the panel's fixed-stereo selection as its token or unmapped, and write it from --channel and --side (F13-L-A)", async () => {
+    const PANEL = "762:0:0";
+    // URX44's fixed stereo channels are 5, 7, 9 and 11: 258 is the second one's left side.
+    for (const [raw, shown] of [
+      [258, "channel-7-left"],
+      [263, "channel-11-right"],
+      [0, "unmapped"],
+      [264, "unmapped"],
+      [768, "unmapped"],
+      [65535, "unmapped"],
+    ] as const) {
+      const at = await unit({ parameters: { [PANEL]: raw } });
+      const get = JSON.parse((await urx(["panel", "stereo-selection", "get", "--json"], at.listPort)).stdout);
+      expect(get.data.target, `${raw}`).toEqual({});
+      expect(get.data.reading, `${raw}`).toEqual({ value: shown, observed_at: expect.any(String) });
+      expect((await urx(["panel", "stereo-selection", "get"], at.listPort)).stdout).toMatch(new RegExp(`^panel stereo-selection: ${shown} \\(observed`));
+      // One read, nothing else.
+      expect(parameterRequests(at.requests)).toEqual([`<id-a> get /vd/parameters/${PANEL}`, `<id-a> get /vd/parameters/${PANEL}`]);
+      await at.close();
+      peer = undefined;
+    }
+    for (const raw of [-1, 65536, 256.5]) {
+      const at = await unit({ parameters: { [PANEL]: raw } });
+      expect(JSON.parse((await urx(["panel", "stereo-selection", "get", "--json"], at.listPort)).stdout).error.code, `${raw}`).toBe("invalid_response");
+      await at.close();
+      peer = undefined;
+    }
+    const at = await unit({ parameters: { [PANEL]: 0 } });
+    // A write names the channel and side it selects (O10), and sends one write, even of the value already selected.
+    const set = JSON.parse((await urx(["panel", "stereo-selection", "set", "--channel", "5", "--side", "right", "--json"], at.listPort)).stdout);
+    expect(set.data).toMatchObject({ target: { channel: 5, side: "right" }, requested: "channel-5-right", planned: "channel-5-right", outcome: "accepted" });
+    expect(at.requests.slice(-4)).toEqual(guarded(value(PANEL)));
+    expect((await urx(["panel", "stereo-selection", "set", "--channel", "05", "--side", "right"], at.listPort)).stdout).toBe("panel stereo-selection: channel-5-right accepted\n");
+    expect(at.requests.slice(-4)).toEqual(guarded(value(PANEL)));
+    // CH 5/6 is URX44's first fixed stereo channel: written there, it reads back as itself.
+    expect((await urx(["panel", "stereo-selection", "get"], at.listPort)).stdout).toMatch(/^panel stereo-selection: channel-5-right \(observed/);
+    // A dry run takes the guard and sends no write.
+    const before = at.requests.length;
+    const dry = JSON.parse((await urx(["panel", "stereo-selection", "set", "--channel", "11", "--side", "left", "--json", "--dry-run"], at.listPort)).stdout);
+    expect(dry.data).toMatchObject({ mode: "dry_run", target: { channel: 11, side: "left" }, requested: "channel-11-left", planned: "channel-11-left", outcome: "not_sent" });
+    expect(parameterRequests(at.requests.slice(before)).filter((line) => line.endsWith("?operation=value"))).toEqual([]);
+    const refused = at.requests.length;
+    for (const [args, code] of [
+      // A mono channel, a stereo channel's second number, a channel URX44 lacks, and an invalid side or channel.
+      [["--channel", "1", "--side", "left"], "unsupported_operation"],
+      [["--channel", "6", "--side", "left"], "invalid_input"],
+      [["--channel", "13", "--side", "left"], "invalid_input"],
+      [["--channel", "5", "--side", "both"], "invalid_input"],
+      [["--channel", "5/6", "--side", "left"], "invalid_input"],
+    ] as const) {
+      const result = JSON.parse((await urx(["panel", "stereo-selection", "set", ...args, "--json"], at.listPort)).stdout);
+      expect(result.error.code, args.join(" ")).toBe(code);
+    }
+    expect(parameterRequests(at.requests.slice(refused))).toEqual([]);
+    // Both selectors are required, and the selection takes no --value.
+    for (const args of [["--channel", "5"], ["--side", "left"], ["--channel", "5", "--side", "left", "--value", "channel-5-left"]]) {
+      expect((await urx(["panel", "stereo-selection", "set", ...args], at.listPort)).exit, args.join(" ")).toBe(2);
+    }
+  });
 });
 
 describe("the knob assignment (F12-K)", () => {

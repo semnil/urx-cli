@@ -182,11 +182,12 @@ describe("modes", () => {
       "channel-side": ["--channel", "1"],
       "channel-band": ["--channel", "1", "--band", "low"],
     };
-    for (const { path, setting, target } of SETTING_BINDINGS) {
+    for (const { path, setting, target, selection } of SETTING_BINDINGS) {
       const named = targets[target] as string[];
       sample[[...path, "get"].join(" ")] = [...path, "get", ...named];
       sample[[...path, "watch"].join(" ")] = [...path, "watch", ...named];
-      const values = target === "knob" ? ["--function", "No Assign", "--parameter1=", "--parameter2="] : ["--value", "1"];
+      // A knob assignment takes its three strings; a panel selection, its channel and side (F13-L-A).
+      const values = target === "knob" ? ["--function", "No Assign", "--parameter1=", "--parameter2="] : selection === true ? ["--channel", "5", "--side", "left"] : ["--value", "1"];
       if (isWritable(setting)) sample[[...path, "set"].join(" ")] = [...path, "set", ...named, ...values];
     }
     expect(Object.keys(sample).sort()).toEqual(COMMANDS.map((command) => command.path.join(" ")).sort());
