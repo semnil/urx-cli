@@ -158,6 +158,7 @@ export class ApplyCommand {
     const device = this.device as VerifiedDevice;
     if (plan === null || run.first() !== null) return;
     const context = new OperationContext(transport, device.model);
+    const since = run.mark();
     // A Ctrl+C reaches every operation on the connection, the lock guard's registration included (U5), while this
     // application runs; a command file's later Ctrl+C is its later line's.
     const unsubscribe = run.interruption.onInterrupt(() => {
@@ -178,7 +179,8 @@ export class ApplyCommand {
       const released = await run.interruption.race(guard.release().then(() => null, (error: unknown) => error));
       if (released !== ABANDONED && released !== null) run.stopWith(released);
     } catch (error) {
-      run.stopWith(error);
+      // The guard's opening, which releases itself before it reports a failure of its own.
+      run.stopWith(error, since);
     } finally {
       unsubscribe();
       context.finish();
@@ -193,11 +195,11 @@ export class ApplyCommand {
     // The cancellation a Ctrl+C asked for is that Ctrl+C, already the stop.
     const asked = (code: string) => code === "interrupted" && run.interruption.interrupted;
     // The import's own stop, a cause found after it, then the rate observation's failed release, each once (E3):
-    // the release is told apart from the stop by where it failed, not by its code. A stop the Ctrl+C did not cause
-    // came before that Ctrl+C reached the import, though the import returned after it, releasing its rate
-    // observation: it stays the first.
-    if (applied.stop !== null && !asked(applied.stop)) run.stopBefore(failure(applied.stop as CauseCode), since);
-    if (applied.later !== null && !asked(applied.later.code)) run.stop(laterFailure(applied.later));
+    // the release is told apart from the stop by where it failed, not by its code. The import returns once it has
+    // released its rate observation, after a Ctrl+C that came meanwhile: what it met before that Ctrl+C
+    // (`beforeCancel`) goes before the stops found since it started, the rest after them.
+    const found = [applied.stop === null ? null : failure(applied.stop as CauseCode), applied.later === null ? null : laterFailure(applied.later)];
+    run.stopInOrder(found, applied.beforeCancel, since, asked);
     if (applied.cleanup !== null) run.stop(failure(applied.cleanup as CauseCode));
   }
 

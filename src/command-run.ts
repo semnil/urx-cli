@@ -99,6 +99,22 @@ export class CommandRun {
   }
 
   /**
+   * An operation's causes as stops, in the order it met them (E3): the first
+   * `before` of `found` (an entry may be null) came before a Ctrl+C reached
+   * the operation, which reported them after, so they go before the stops
+   * found since `since`, a mark taken when it started; the rest after them.
+   * One `asked` names, the cancellation the run asked for, is the stop already.
+   */
+  stopInOrder(found: readonly (ResultError | null)[], before: number, since: number, asked: (code: string) => boolean): void {
+    let at = since;
+    for (const [index, stop] of found.entries()) {
+      if (stop === null || asked(stop.code)) continue;
+      if (index < before) this.#stops.stopBefore(stop, at++);
+      else this.#stops.stop(stop);
+    }
+  }
+
+  /**
    * A stage event in the diagnostics. Standard error that stops accepting
    * lines is an output failure: it stops the command (U5).
    */
@@ -129,17 +145,20 @@ export class CommandRun {
    * already the stop. A cause found after it, and the release a Console Lock
    * guard could not make after its registration failed (its `progress.cleanup`
    * code), are reported beside it once each (E3). A failed release's own
-   * cleanup is that release's failure, which is the stop already.
+   * cleanup is that release's failure, which is the stop already. Of the
+   * failure and its later cause, those the operation met before the Ctrl+C
+   * reached it, though it reported them after (`beforeCancel`), go before the
+   * stops found since `since`, a mark taken when the operation started.
    */
-  stopWith(error: unknown): void {
+  stopWith(error: unknown, since?: number): void {
     const operation = operationFailureOf(error);
     if (operation === undefined) {
       this.#stops.stop({ code: "internal_error", message: "An internal error occurred." });
       return;
     }
     const asked = (code: string) => code === "interrupted" && this.#interruption.interrupted;
-    if (!asked(operation.code)) this.#stops.stop(operationFailure(operation as OperationFailure));
-    if (operation.later !== undefined && !asked(operation.later.code)) this.#stops.stop(laterFailure(operation.later));
+    const found = [operationFailure(operation as OperationFailure), operation.later === undefined ? null : laterFailure(operation.later)];
+    this.stopInOrder(found, since === undefined ? 0 : (operation.beforeCancel ?? 0), since ?? 0, asked);
     const cleanup = (operation.progress as { readonly cleanup?: unknown } | null)?.cleanup;
     if (typeof cleanup === "string") this.#stops.stop(failure(cleanup as CauseCode));
   }

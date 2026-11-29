@@ -408,6 +408,36 @@ describe("each failure of an application once, the first stopping cause first (E
     expect(also(result.stderr)).toEqual(["interrupted"]);
     expect(writesOf(at.requests)).toEqual([]);
   }, 30_000);
+
+  it.each(["alone", "line"] as const)("keep a rate change and then the rate read's refusal before a Ctrl+C that came while the rate observation was released (%s)", async (how) => {
+    const params = currentOf("URX22");
+    const at = await unit("URX22", deviceValuesOf(params), { holdRegistrations: true, holdReads: [RATE], readResponses: { [RATE]: 404 } });
+    const interrupt = interrupts();
+    const pending = apply(how, at.listPort, { interrupts: interrupt });
+    const until = (request: string) =>
+      vi.waitFor(
+        () => {
+          if (at.requests.includes(request)) return;
+          at.answerHeld();
+          throw new Error(`waiting for ${request}`);
+        },
+        { timeout: 10_000, interval: 10 },
+      );
+    // The rate changes while its read waits, which stops the import; the read is then refused, and the rate's release
+    // waits on its held reply.
+    await until(`<id-a> get ${RATE}`);
+    at.notify("<id-a>", RATE, 96000);
+    at.answerHeld();
+    await vi.waitFor(() => expect(at.requests).toContain(`<id-a> post ${RATE}?operation=unregist`), { timeout: 10_000, interval: 10 });
+    interrupt.send();
+    const answering = setInterval(() => at.answerHeld(), 10);
+    const result = await pending;
+    clearInterval(answering);
+    expect(result.exit).toBe(130);
+    expect(records(result.stdout)[0]?.error?.code).toBe("precondition_failed");
+    expect(also(result.stderr)).toEqual(["device_rejected", "interrupted"]);
+    expect(writesOf(at.requests)).toEqual([]);
+  }, 30_000);
 });
 
 describe("the result in bounded writes (F18-Z-A)", () => {
