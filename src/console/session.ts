@@ -299,9 +299,12 @@ class Session {
     if (this.#ending || this.#closing) return;
     this.#closing = true;
     this.#input.setBusy(true);
+    // A command still running stops now, before the cause's line is written, however long that takes.
+    const output = cause === "output_error" || cause === "output_timeout" ? cause : undefined;
+    if (output !== undefined) this.#current?.stop(output);
     this.#output.write("\r\x1b[K");
     const failed = await writeWithDeadline(this.#io.stderr, failureLine(failure(cause)));
-    await this.#end(failed === null ? baseExitCode(cause) : EXIT.failure, cause === "output_error" || cause === "output_timeout" ? cause : undefined);
+    await this.#end(failed === null ? baseExitCode(cause) : EXIT.failure, output);
   }
 
   /** What ended the session since a command started, a connection's own end or the input's: it ends now, and true is returned. */

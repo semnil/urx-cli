@@ -9,9 +9,12 @@
 // which goes to the command. Once a line ending reaches the editor, the rest
 // of the input waits until the session has taken that line: it is then read
 // as the session's state says, so however the terminal splits what is typed,
-// one line at a time reaches the editor. A paste whose start boundary began
-// to arrive while a command ran is discarded to its end, and so is such a
-// boundary's start left alone. The LF of an Enter sent as CR LF is part of
+// one line at a time reaches the editor. A tail that may begin a paste start
+// boundary waits for the input that decides it, however long that takes: a
+// boundary, or keys (a lone Escape reaches the editor with the next key). A
+// paste whose start boundary began to arrive while a command ran is
+// discarded to its end, and so is such a boundary's start that the input
+// after it does not complete. The LF of an Enter sent as CR LF is part of
 // the line its CR ended, wherever the terminal splits the two.
 
 import { PassThrough } from "node:stream";
@@ -21,8 +24,6 @@ import { LINE_BYTES } from "../command-file.js";
 export const PASTE_START = "\x1b[200~";
 export const PASTE_END = "\x1b[201~";
 const INTERRUPT = "\x03";
-/** How long a tail that may begin a paste boundary is held before it is passed on as typed. */
-const HOLD_MS = 100;
 
 /** The terminal input: Node's stdin, or a test's stream. */
 export interface TerminalSource {
@@ -55,6 +56,18 @@ function partialSuffix(text: string, marker: string): number {
   return 0;
 }
 
+/**
+ * The first line ending of `text` the editor takes as one: an Enter right
+ * after Escape is Meta+Enter, which ends no line.
+ */
+function lineEnding(text: string): RegExpExecArray | null {
+  const pattern = /\r\n|\r|\n/g;
+  for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
+    if (text[match.index - 1] !== "\x1b") return match;
+  }
+  return null;
+}
+
 /** C0 controls and DEL; a Tab is text. */
 const CONTROL = /[\u0000-\u0008\u000a-\u001f\u007f]/;
 
@@ -65,13 +78,12 @@ export class ConsoleInput {
   readonly #decoder = new StringDecoder("utf8");
   #busy = false;
   #discarded = false;
-  /** A tail that may begin a paste boundary, held until the next input or a short wait. */
+  /** A tail that may begin a paste boundary, held until the input after it decides it. */
   #held = "";
   /** Whether the held tail began to arrive while a command ran. */
   #heldBusy = false;
   /** Whether the last thing the editor was given was a CR ending a line: an LF next is its CR LF's. */
   #afterReturn = false;
-  #holdTimer: ReturnType<typeof setTimeout> | undefined;
   /** The text of a paste under way; null outside one. */
   #paste: string | null = null;
   /** Whether the paste under way passed the line bound: its text is no longer kept. */
@@ -126,7 +138,6 @@ export class ConsoleInput {
 
   /** Stops reading the terminal. */
   close(): void {
-    clearTimeout(this.#holdTimer);
     this.#source.off("data", this.#onData);
     this.#source.off("end", this.#onEnd);
     this.#source.off("close", this.#onEnd);
@@ -145,11 +156,16 @@ export class ConsoleInput {
       this.#gated += text;
       return;
     }
-    clearTimeout(this.#holdTimer);
-    const heldLength = this.#held.length;
+    let heldLength = this.#held.length;
     const heldBusy = this.#heldBusy;
     let data = this.#held + text;
     this.#held = "";
+    // A boundary's start that began to arrive while a command ran, which this input does not complete, was that
+    // command's input: it is dropped at the prompt.
+    if (heldLength > 0 && heldBusy && !this.#busy && !data.startsWith(PASTE_START) && !PASTE_START.startsWith(data)) {
+      data = data.slice(heldLength);
+      heldLength = 0;
+    }
     if (this.#afterReturn && data !== "") {
       if (data.startsWith("\n")) data = data.slice(1);
       this.#afterReturn = false;
@@ -172,8 +188,8 @@ export class ConsoleInput {
       }
       const start = data.indexOf(PASTE_START);
       const typed = start < 0 ? data.slice(0, data.length - partialSuffix(data, PASTE_START)) : data.slice(0, start);
-      const ending = this.#busy ? null : /\r\n|\r|\n/.exec(typed);
-      if (ending !== null && ending !== undefined) {
+      const ending = this.#busy ? null : lineEnding(typed);
+      if (ending !== null) {
         // A line goes to the editor, and the rest waits for the session to take it, which it can do as the editor
         // reads the line: the rest is set aside first.
         const used = ending.index + ending[0].length;
@@ -192,17 +208,6 @@ export class ConsoleInput {
       this.#pasteTooLong = false;
       this.#pasteBusy = busyAt(start);
       data = data.slice(start + PASTE_START.length);
-    }
-    // A tail held outside a paste is a key of its own (Escape) once nothing completes the boundary.
-    if (this.#held !== "" && this.#paste === null) {
-      this.#holdTimer = setTimeout(() => {
-        const held = this.#held;
-        this.#held = "";
-        // A tail that began to arrive while a command ran is that command's input, dropped once the prompt is back.
-        if (this.#heldBusy && !this.#busy) return;
-        this.#typed(held);
-      }, HOLD_MS);
-      this.#holdTimer.unref?.();
     }
   }
 

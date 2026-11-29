@@ -40,10 +40,11 @@ async function session(listPort: number, args: string[] = [], options: { readonl
   const out = { stdout: [] as string[], stderr: [] as string[], editor: [] as string[] };
   // A stream's writes can be held, then completed in order when released.
   const held = { stdout: null as (() => void)[] | null, stderr: null as (() => void)[] | null };
+  const picked = { stdout: (_chunk: string) => true, stderr: (_chunk: string) => true };
   const stream = (name: "stdout" | "stderr") => ({
     write: (chunk: string, done: (error?: Error | null) => void) => {
       const complete = () => (out[name].push(chunk), done(null));
-      if (held[name] === null) complete();
+      if (held[name] === null || !picked[name](chunk)) complete();
       else held[name].push(complete);
       return true;
     },
@@ -91,9 +92,10 @@ async function session(listPort: number, args: string[] = [], options: { readonl
     end: () => input.end(),
     /** The terminal input failing as a lost terminal's does. */
     fail: () => input.emit("error", Object.assign(new Error("EIO"), { code: "EIO" })),
-    /** Holds the stream's later writes until `release`; how many are held. */
-    hold: (name: "stdout" | "stderr") => {
+    /** Holds the stream's later writes `picks` chooses, all by default, until `release`; how many are held. */
+    hold: (name: "stdout" | "stderr", picks: (chunk: string) => boolean = () => true) => {
       held[name] ??= [];
+      picked[name] = picks;
     },
     holding: (name: "stdout" | "stderr") => held[name]?.length ?? 0,
     release: (name: "stdout" | "stderr") => {
@@ -389,13 +391,20 @@ describe("input, endings and output around the prompt (U5, U8, U9, I1, I4, N1)",
     await console_.prompts(1);
     console_.type("device use --id <id-b>\r");
     await expect.poll(() => at.requests.includes("<id-b> get /vd/device")).toBe(true);
+    // The failure's line alone is held: the switch stops at the failure, not once its line is out.
+    console_.hold("stderr", (chunk) => chunk.includes("output_error"));
     console_.editorError();
+    await settle();
+    at.answerHeld();
+    // Long enough for a switch the failure did not stop to verify the connection and write its line.
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    console_.release("stderr");
     expect(await console_.exit).toBe(1);
     expect(console_.stderr()).not.toContain("Connected to URX44 <id-b>");
     await expect.poll(() => at.openSockets()).toBe(0);
   });
 
-  it.each([1, 2, 3, 4, 5])("discard a paste whose start began to arrive while a command ran, split after %i bytes", async (split) => {
+  it.each([1, 2, 3, 4, 5])("discard a paste whose start began to arrive while a command ran, split after %i bytes and 180 ms", async (split) => {
     const at = await unit({ holdReads: ["/vd/parameters/139:0:0"] });
     const console_ = await session(at.listPort);
     await console_.prompts(1);
@@ -405,11 +414,37 @@ describe("input, endings and output around the prompt (U5, U8, U9, I1, I4, N1)",
     await settle();
     at.answerHeld();
     await console_.prompts(2);
+    await new Promise((resolve) => setTimeout(resolve, 180));
     console_.type(`${PASTE_START.slice(split)}channel on get --channel 1${PASTE_END}\r`);
     await console_.prompts(3);
     console_.type("exit\r");
     expect(await console_.exit).toBe(0);
     expect(at.requests.filter((request) => request.includes("140:"))).toEqual([]);
+  });
+
+  it.each([1, 3, 5])("refuse a multiline paste at the prompt whose start came split after %i bytes and 180 ms", async (split) => {
+    const at = await unit();
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    console_.type(PASTE_START.slice(0, split));
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    console_.type(`${PASTE_START.slice(split)}# note\rchannel on get --channel 1\r${PASTE_END}`);
+    await expect.poll(() => console_.editor()).toContain("urx: invalid_input: The paste holds a line break");
+    console_.type("exit\r");
+    expect(await console_.exit).toBe(0);
+    expect(at.requests.filter((request) => request.includes("140:"))).toEqual([]);
+  });
+
+  it("go on after Escape and then Enter, which the editor takes as no line", async () => {
+    const at = await unit();
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    console_.type("\x1b");
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    console_.type("\r");
+    await settle();
+    console_.type("exit\r");
+    expect(await console_.exit).toBe(0);
   });
 
   it.each(["exit\r", "\x03"])("take the next line after an Enter whose LF came apart from its CR (%j)", async (next) => {

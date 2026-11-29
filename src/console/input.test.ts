@@ -71,14 +71,15 @@ describe("typed input and a paste at the prompt (U8)", () => {
     expect(events.refused).toBe(0);
   });
 
-  it("pass on an Escape that begins no boundary once nothing completes it", async () => {
+  it("pass on an Escape that begins no boundary once the key after it does not complete one", async () => {
     vi.useFakeTimers();
     const { source, edited } = keyboard();
     source.write("\x1b");
-    await vi.advanceTimersByTimeAsync(10);
+    await vi.advanceTimersByTimeAsync(1000);
     expect(edited()).toBe("");
-    await vi.advanceTimersByTimeAsync(200);
-    expect(edited()).toBe("\x1b");
+    source.write("[A");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(edited()).toBe("\x1b[A");
   });
 
   it("refuse a paste longer than a line without keeping it (C9)", async () => {
@@ -143,7 +144,7 @@ describe("input split by the terminal (U8, U9)", () => {
     expect(edited()).toBe("");
   });
 
-  it("drop a held start the prompt never completes, once it began while busy", async () => {
+  it("drop a held start the input after it does not complete, once it began while busy", async () => {
     vi.useFakeTimers();
     const { source, input, edited } = keyboard();
     input.setBusy(true);
@@ -152,6 +153,40 @@ describe("input split by the terminal (U8, U9)", () => {
     input.setBusy(false);
     await vi.advanceTimersByTimeAsync(200);
     expect(edited()).toBe("");
+    source.write("x");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(edited()).toBe("x");
+  });
+
+  it.each([1, 3, 5])("refuse a multiline paste whose start came split by more than the Escape wait, at the prompt and while busy (%i bytes)", async (split) => {
+    vi.useFakeTimers();
+    for (const busy of [false, true]) {
+      const { source, input, events, edited } = keyboard();
+      input.setBusy(busy);
+      source.write(PASTE_START.slice(0, split));
+      await vi.advanceTimersByTimeAsync(300);
+      if (busy) input.setBusy(false);
+      source.write(`${PASTE_START.slice(split)}# note\rdevice use --id a\r${PASTE_END}`);
+      await vi.advanceTimersByTimeAsync(0);
+      expect([edited(), events.refused], `busy: ${busy}`).toEqual(["", busy ? 0 : 1]);
+    }
+  });
+
+  it("give a lone Escape to the editor with the next key, and take an Enter right after it as no line", async () => {
+    vi.useFakeTimers();
+    const { source, edited } = keyboard();
+    source.write("\x1b");
+    await vi.advanceTimersByTimeAsync(300);
+    expect(edited()).toBe("");
+    source.write("b");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(edited()).toBe("\x1bb");
+    // Meta+Enter ends no line in the editor, so nothing waits on it: what follows goes on.
+    source.write("\x1b");
+    source.write("\r");
+    source.write("y");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(edited()).toBe("\x1bb\x1b\ry");
   });
 
   it("pass one line to the editor, the rest when the line is taken, and a split CR LF as one Enter", async () => {
