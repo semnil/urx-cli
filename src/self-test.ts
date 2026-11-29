@@ -30,13 +30,14 @@ import {
   OperationContext,
   operationFailureOf,
   readSetting,
-  settingHandlers,
+  storedValueDecoder,
   targetsOf,
   validateSetting,
   writeAddressesOf,
   writeSetting,
   type OperationFailure,
   type ParameterAddress,
+  type StoredValue,
   type TransportNotification,
   type TransportSubscription,
   type WriteProgress,
@@ -361,12 +362,6 @@ const classOf = (setting: SettingId): Class =>
 
 /** A setting read's value or its failure of its own; null once the run has stopped. */
 type ReadOutcome = { readonly value: unknown } | { readonly failure: OperationFailure } | null;
-
-/** A stored value as a notification of its address carries it. */
-interface StoredValue {
-  readonly kind: "numeric" | "text";
-  readonly value: string;
-}
 
 /** One self-test, from its arguments to its result. */
 class SelfTestCommand {
@@ -718,14 +713,18 @@ class SelfTestCommand {
 
   /**
    * A stored value of the item's address read as the setting's own read
-   * reads it, by its locate, of the kind that read takes; undefined where it
-   * does not decode, as for a setting without a locate.
+   * reads it (urx-device's `storedValueDecoder`), an effect parameter as the
+   * effect its target names and a REV-X time by its Room Size as the run
+   * last saw it; undefined where it does not decode.
    */
   #decode(item: Item, stored: StoredValue): unknown {
-    const locate = (settingHandlers[item.setting] as { locate?: (model: string, target: unknown) => { text: boolean; decode: (raw: string) => unknown } }).locate;
+    const held = (setting: string, target: object) => {
+      const other = this.#byKey.get(`${setting} ${JSON.stringify(target)}`);
+      const latest = other === undefined || other === item ? undefined : this.#latest(other);
+      return latest?.known === true ? latest.value : undefined;
+    };
     try {
-      const own = locate?.(this.#model, item.target);
-      return own !== undefined && stored.kind === (own.text ? "text" : "numeric") ? own.decode(stored.value) : undefined;
+      return storedValueDecoder(this.#model, item.setting, item.target, held)?.(stored);
     } catch {
       return undefined;
     }

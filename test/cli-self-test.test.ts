@@ -654,6 +654,61 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     expect((record.data.restore_lines as string[]).some((line) => line.startsWith("channel pan set "))).toBe(false);
   });
 
+  for (const [label, key, setting, target] of [
+    ["an FX-return REV-X time, decoded by its Room Size", "681:0:7", "bus.fx.parameter", { bus: "fx-1", effect: "rev-x-hall", parameter: "reverb-time" }],
+    ["an Insert-FX parameter", "697:0:9", "channel.insert-fx.parameter", { channel: 1, effect: "clean", parameter: "bass" }],
+  ] as const) {
+    it(`decodes a notification of ${label} after its final read`, async () => {
+      const values = fullUnit("URX22");
+      const captured = values[key] as number;
+      expect(captured).toBeDefined();
+      for (const back of [true, false]) {
+        // After the item's final read, the unit moves it one step and notifies it, then, or not, moves it back and notifies that.
+        let reads = 0;
+        const { peer } = await unit("URX22", values, {
+          onRead: (read, parameters) => {
+            if (read !== key || ++reads !== 4) return;
+            queueMicrotask(() => {
+              const held = parameters as Map<string, number | string>;
+              held.set(key, captured + 1);
+              peer?.notify("<id-a>", `/vd/parameters/${key}`, captured + 1);
+              if (!back) return;
+              held.set(key, captured);
+              peer?.notify("<id-a>", `/vd/parameters/${key}`, captured);
+            });
+          },
+        });
+        const run = await urx(["self-test", "--json"], peer.listPort);
+        const record = result(run.stdout);
+        expect(reads, `${label} ${back}`).toBe(4);
+        expect(itemOf(record, setting, target)?.verdict, `${label} ${back}`).toBe(back ? "round_tripped" : "not_restored");
+        expect(run.exit, `${label} ${back}`).toBe(back ? 0 : 6);
+        await peer.close();
+      }
+    });
+  }
+
+  it("tells a name's text from a preset index of the same digits in a notification after its final read", async () => {
+    const name = keyOf("URX22", "channel.name", { channel: 1 }) as string;
+    for (const [notified, verdict] of [
+      ["3", "round_tripped"],
+      [3, "not_restored"],
+    ] as const) {
+      // The name reads the text "3"; after its final read, the unit notifies the text "3", or the preset index 3.
+      let reads = 0;
+      const { peer } = await unit("URX22", { ...fullUnit("URX22"), [name]: "3" }, {
+        onRead: (read) => {
+          if (read !== name || ++reads !== 4) return;
+          queueMicrotask(() => peer?.notify("<id-a>", `/vd/parameters/${name}`, notified));
+        },
+      });
+      const run = await urx(["self-test", "--json"], peer.listPort);
+      expect(reads).toBe(4);
+      expect(itemOf(result(run.stdout), "channel.name", { channel: 1 })?.verdict, `${typeof notified}`).toBe(verdict);
+      await peer.close();
+    }
+  });
+
   it("finds at the end a setting the unit changed without a notification, and lists it", async () => {
     const pan = keyOf("URX22", "channel.pan", { channel: 1 }) as string;
     const values = { ...fullUnit("URX22"), "725:0:0": 50, [pan]: 10 };
