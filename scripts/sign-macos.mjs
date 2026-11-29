@@ -9,23 +9,31 @@
 //                              `maintenance/urx-uninstall`, the only Mach-O
 //                              files a macOS release output holds, and records
 //                              them in its release-files.json
-//   installer <dist-installer> checks that every program in the bundle is
-//                              signed (ours with the identity, `runtime/node`
-//                              with Node's own Developer ID signature), signs
-//                              `urx-install` and records it in installer.json
-//   image <dist-macos>         checks the programs on the disk image and that
-//                              the recovery ZIP holds the image's removal tool,
-//                              signs the image, and with a Developer ID
-//                              identity notarizes it, requires the ticket to
-//                              hold every program on it, staples the ticket and
-//                              has Gatekeeper assess it
+//   installer <dist-installer> checks that the tree is a macOS bundle of the
+//                              checkout's commit and that every program in it
+//                              is signed (ours with the identity, `runtime/node`
+//                              by the Node signer build-inputs.json records),
+//                              signs `urx-install` and records it in
+//                              installer.json
+//   image <dist-macos> <dist-installer>
+//                              checks that the disk image holds exactly the
+//                              installer tree the installer step signed, record
+//                              aside, file for file and mode for mode, and the
+//                              recovery ZIP exactly its removal tool and
+//                              notices, signs the image, and with a Developer
+//                              ID identity notarizes it, requires the ticket
+//                              to hold every program on it, staples the ticket
+//                              and has Gatekeeper assess it
 //
 // Programs are signed with the hardened runtime and a secure timestamp, and
-// each with an identifier of its own under com.semnil.urx-cli. Nothing is
+// each with an identifier of its own under com.semnil.urx-cli. A signature is
+// this release's when its certificate is the identity's, by name or by the
+// certificate's SHA-1 hash, whichever the identity is given as. Nothing is
 // built here and nothing runs but codesign, xcrun, hdiutil, ditto and spctl,
-// so the release workflow's signing jobs, which hold the signing material, run
-// no build code. A step that stops after it has signed something leaves the
-// output not as its record says, which the next build refuses: build it again.
+// and git to read the checkout's commit, so the release workflow's signing
+// jobs, which hold the signing material, run no build code. A step that stops
+// after it has signed something leaves the output not as its record says,
+// which the next build refuses: build it again.
 //
 // Environment:
 //   URX_SIGNING_IDENTITY    the identity to sign with: a Developer ID
@@ -38,16 +46,18 @@
 //                           the Apple ID, its app-specific password and the
 //                           team that notarize the image (image step)
 //
-// Usage: node scripts/sign-macos.mjs programs|installer|image <folder>
+// Usage: node scripts/sign-macos.mjs programs <dist-release> | installer <dist-installer> | image <dist-macos> <dist-installer>
 
 import { spawnSync } from "node:child_process";
-import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bundleProblems } from "./build-bundle.mjs";
-import { distributionNames, installerTreeProblems } from "./build-macos-distribution.mjs";
-import { INSTALLER_RECORD, installerRecord } from "./build-macos-installer.mjs";
+import { distributionNames, installerTreeProblems, treeDifference, treeOf } from "./build-macos-distribution.mjs";
+import { INSTALLER_RECORD, installerRecord, macosBundleProblems } from "./build-macos-installer.mjs";
 import { cleanUp, describeFiles, filesUnder, recordedProblems, RELEASE_FILES, releaseRecord, scratchFolder } from "./release-build.mjs";
+import { revParse } from "./source-info.mjs";
 
 /** The identifiers the programs are signed with are under this one, which the disk image is signed with. */
 export const IDENTIFIER = "com.semnil.urx-cli";
@@ -115,10 +125,11 @@ const DEVELOPER_ID = "Developer ID Application: ";
 const isHash = (identity) => /^[0-9A-Fa-f]{40}$/.test(identity);
 
 /**
- * What keeps `signature` (`signatureOf`) from being one this release signs
- * with `identity` and `identifier`: ad-hoc for `-`; otherwise the Developer ID
- * chain to Apple's root, led by the identity when it is given by name, with a
- * secure timestamp. Code (`runtime`) is signed with the hardened runtime.
+ * What keeps `signature` (`signatureOf`, with the SHA-1 hash of its leaf
+ * certificate as `leafHash`) from being one this release signs with
+ * `identity` and `identifier`: ad-hoc for `-`; otherwise the Developer ID
+ * chain to Apple's root, led by the identity's certificate, with a secure
+ * timestamp. Code (`runtime`) is signed with the hardened runtime.
  */
 export function signatureProblems(signature, { identity, identifier, runtime = true }) {
   const problems = [];
@@ -128,23 +139,31 @@ export function signatureProblems(signature, { identity, identifier, runtime = t
     if (!signature.adhoc) problems.push("it does not have the ad-hoc signature it was given");
     return problems;
   }
-  return [...problems, ...developerIdProblems(signature, isHash(identity) ? undefined : identity)];
+  return [...problems, ...developerIdProblems(signature, identity)];
 }
 
-/** What keeps `signature` from being a Developer ID signature notarization takes, led by `authority` when one is given. */
-export function developerIdProblems(signature, authority) {
+/**
+ * What keeps `signature` from being a Developer ID signature notarization
+ * takes, led by the certificate of `identity`: its name, or the SHA-1 hash of
+ * the certificate.
+ */
+export function developerIdProblems(signature, identity) {
   const problems = [];
   const [leaf, ...chain] = signature.authorities;
   if (signature.adhoc || leaf === undefined || !leaf.startsWith(DEVELOPER_ID)) problems.push("it is not signed with a Developer ID Application identity");
-  else if (authority !== undefined && leaf !== authority) problems.push(`it is signed by ${leaf}, not ${authority}`);
+  else if (isHash(identity) ? signature.leafHash !== identity.toUpperCase() : leaf !== identity) problems.push(`it is signed by ${leaf}${signature.leafHash === undefined ? "" : ` (certificate ${signature.leafHash})`}, not ${identity}`);
   if (JSON.stringify(chain) !== JSON.stringify(["Developer ID Certification Authority", "Apple Root CA"])) problems.push("its signature does not chain to Apple's Developer ID authority");
   if (!signature.timestamped) problems.push("its signature has no secure timestamp");
   return problems;
 }
 
-/** What keeps Node's own signature on `runtime/node` from being one notarization takes: Developer ID, hardened runtime, timestamp. */
-export function runtimeProblems(signature) {
-  const problems = developerIdProblems(signature);
+/**
+ * What keeps the signature on `runtime/node` from being the one Node's
+ * official archive carries: by `signer` (build-inputs.json), with the hardened
+ * runtime and a secure timestamp, as notarization requires.
+ */
+export function runtimeProblems(signature, signer) {
+  const problems = developerIdProblems(signature, signer);
   if (!signature.runtime) problems.push("it is not signed with the hardened runtime");
   return problems;
 }
@@ -158,9 +177,17 @@ export function signer({ identity, keychain, run = runTool }) {
   const describe = (path) => {
     const verified = run("codesign", ["--verify", "--strict", "--verbose=2", path]);
     if (verified.status !== 0) throw new Error(`${path} has no valid signature: ${verified.stderr.trim()}`);
-    const shown = run("codesign", ["--display", "--verbose=2", path]);
-    if (shown.status !== 0) throw new Error(`the signature of ${path} could not be read: ${shown.stderr.trim()}`);
-    return signatureOf(shown.stderr);
+    // codesign writes the signature's certificates, the leaf first, as certificate0, certificate1 and on.
+    const certificates = scratchFolder("urx-certificates-");
+    try {
+      const shown = run("codesign", ["--display", "--verbose=2", `--extract-certificates=${join(certificates, "certificate")}`, path]);
+      if (shown.status !== 0) throw new Error(`the signature of ${path} could not be read: ${shown.stderr.trim()}`);
+      const leaf = join(certificates, "certificate0");
+      const leafHash = existsSync(leaf) ? createHash("sha1").update(readFileSync(leaf)).digest("hex").toUpperCase() : undefined;
+      return { ...signatureOf(shown.stderr), leafHash };
+    } finally {
+      cleanUp("sign-macos", certificates, () => rmSync(certificates, { recursive: true, force: true }));
+    }
   };
   const check = (path, identifier, runtime = true) => {
     const problems = signatureProblems(describe(path), { identity, identifier, runtime });
@@ -179,9 +206,9 @@ export function signer({ identity, keychain, run = runTool }) {
       check(path, identifier, runtime);
     },
     check,
-    /** Checks that `runtime/node` keeps Node's own signature, one notarization takes. */
-    checkRuntime(path) {
-      const problems = runtimeProblems(describe(path));
+    /** Checks that `runtime/node` keeps the signature of Node's archive, by `signer`. */
+    checkRuntime(path, signer) {
+      const problems = runtimeProblems(describe(path), signer);
       if (problems.length > 0) throw new Error(`${path}: ${problems.join("; ")}`);
     },
   };
@@ -220,43 +247,58 @@ export function signRelease(output, sign) {
   replaceFile(join(output, RELEASE_FILES), `${JSON.stringify({ product: "urx-cli", output: "release", files: describeFiles(output, RELEASE_FILES) }, null, 2)}\n`);
 }
 
+/** The Developer ID identity that signs the node binary of the macOS archive build-inputs.json records. */
+const nodeSigner = (inputs) => {
+  const signer = inputs?.node?.archives?.["darwin-arm64"]?.signer;
+  if (typeof signer !== "string" || !signer.startsWith(DEVELOPER_ID)) throw new Error("build-inputs.json records no Developer ID identity that signs the macOS node binary");
+  return signer;
+};
+
 /**
  * Checks the programs of the bundle at `bundle`: ours signed with the
- * signer's identity, Node's with its own Developer ID signature, and no other
- * Mach-O file in it.
+ * signer's identity, Node's by the signer of its archive (`inputs`,
+ * build-inputs.json), and no other Mach-O file in it.
  */
-function checkBundlePrograms(bundle, sign) {
+function checkBundlePrograms(bundle, sign, inputs) {
   const expected = [...Object.keys(BUNDLE_PROGRAMS), RUNTIME];
   const found = machOFiles(bundle);
   if (!same(found, expected)) throw new Error(`${bundle} holds the Mach-O files ${JSON.stringify(found)}, not ${JSON.stringify(expected.sort())}`);
   for (const [path, name] of Object.entries(BUNDLE_PROGRAMS)) sign.check(join(bundle, ...path.split("/")), identifierOf(name));
-  sign.checkRuntime(join(bundle, ...RUNTIME.split("/")));
+  sign.checkRuntime(join(bundle, ...RUNTIME.split("/")), nodeSigner(inputs));
 }
 
 /**
- * Signs `urx-install` in the installer tree at `tree` (`installer`) and
- * records it in installer.json. The tree must be as the installer build
- * recorded it, its bundle as its manifest lists, with every program in the
- * bundle signed.
+ * The release manifest of the installer tree at `tree`, once the tree is as
+ * the installer build recorded it (`installer.json`), its bundle as its
+ * manifest lists, and the bundle a macOS arm64 bundle of the CLI commit
+ * `commit` with the Node archive `inputs` records.
  */
-export function signInstaller(tree, sign) {
+function checkedInstallerTree(tree, { inputs, commit }) {
   const names = readdirSync(tree).sort();
   if (!same(names, [INSTALLER_RECORD, "urx-cli", INSTALLER])) throw new Error(`${tree} holds ${JSON.stringify(names)}, not ${INSTALLER} beside urx-cli with ${INSTALLER_RECORD}`);
   const bundle = join(tree, "urx-cli");
   const manifestBytes = readFileSync(join(bundle, "release-manifest.json"));
   const manifest = JSON.parse(manifestBytes.toString("utf8"));
-  const problems = () => {
-    const found = bundleProblems(bundle, manifest);
-    return found.length > 0 ? found : installerTreeProblems(tree, manifestBytes);
-  };
-  const before = problems();
-  if (before.length > 0) throw new Error(`${tree} is not the installer tree its record describes: ${before.join("; ")}`);
-  checkBundlePrograms(bundle, sign);
+  let problems = bundleProblems(bundle, manifest);
+  if (problems.length === 0) problems = [...macosBundleProblems(manifest, inputs, commit), ...installerTreeProblems(tree, manifestBytes)];
+  if (problems.length > 0) throw new Error(`${tree} is not the installer tree of ${commit} its record describes: ${problems.join("; ")}`);
+  return { manifest, manifestBytes };
+}
+
+/**
+ * Signs `urx-install` in the installer tree at `tree` (`installer`) and
+ * records it in installer.json. The tree must be as the installer build
+ * recorded it, its bundle a macOS bundle of the CLI commit `commit` as its
+ * manifest lists, with every program in the bundle signed.
+ */
+export function signInstaller(tree, sign, { inputs, commit }) {
+  const { manifest, manifestBytes } = checkedInstallerTree(tree, { inputs, commit });
+  const bundle = join(tree, "urx-cli");
+  checkBundlePrograms(bundle, sign, inputs);
   sign.sign(join(tree, INSTALLER), identifierOf(INSTALLER));
   if (bundleProblems(bundle, manifest).length > 0) throw new Error(`signing ${INSTALLER} changed the bundle beside it`);
   replaceFile(join(tree, INSTALLER_RECORD), `${JSON.stringify(installerRecord(readFileSync(join(tree, INSTALLER)), manifestBytes), null, 2)}\n`);
-  const after = problems();
-  if (after.length > 0) throw new Error(`${tree} is not the installer tree its record describes once signed: ${after.join("; ")}`);
+  checkedInstallerTree(tree, { inputs, commit });
 }
 
 /** The release the distribution files in `names` are of, when they are exactly one release's image and recovery ZIP. */
@@ -313,34 +355,58 @@ function withImage(image, scratch, run, inspect) {
 const IMAGE_PROGRAMS = [INSTALLER, ...Object.keys(BUNDLE_PROGRAMS).map((path) => `urx-cli/${path}`), `urx-cli/${RUNTIME}`].sort();
 
 /**
+ * What the recovery ZIP of the installer tree at `tree` holds, as `treeOf`
+ * lists it: the folder `folder` with the bundle's removal tool and notices,
+ * each with its contents and mode in the tree.
+ */
+export function recoveryTree(tree, folder) {
+  const top = treeOf(tree).find((entry) => entry.path === "urx-cli");
+  const bundle = treeOf(join(tree, "urx-cli"));
+  const tool = bundle.find((entry) => entry.path === "maintenance/urx-uninstall");
+  if (top === undefined || tool === undefined) throw new Error(`${tree} holds no bundle with a removal tool`);
+  return [
+    { path: folder, kind: "directory", mode: top.mode },
+    ...bundle.filter((entry) => entry.path === "notices" || entry.path.startsWith("notices/")).map((entry) => ({ ...entry, path: `${folder}/${entry.path}` })),
+    { ...tool, path: `${folder}/urx-uninstall` },
+  ];
+}
+
+/**
  * Signs the disk image in `folder` (`image`) and, signed with a Developer ID
  * identity, notarizes it with `credentials`, requires the ticket to hold every
  * program on it, staples the ticket and has Gatekeeper assess the image. The
- * folder must hold exactly one release's image and recovery ZIP, the image
- * its programs signed, the ZIP the image's removal tool.
+ * folder must hold exactly one release's image and recovery ZIP, of the
+ * release of the installer tree at `tree`, which the installer step signed
+ * and whose bundle is a macOS bundle of the CLI commit `commit` (`inputs`,
+ * build-inputs.json): the image exactly that tree, record aside, file for
+ * file and mode for mode, its programs signed, and the ZIP exactly the tree's
+ * removal tool and notices. Modes are compared where the file system has them.
  */
-export function signImage(folder, sign, { run = runTool, credentials, report = (text) => process.stderr.write(text) } = {}) {
+export function signImage(folder, tree, sign, { inputs, commit, run = runTool, credentials, report = (text) => process.stderr.write(text), platform = process.platform } = {}) {
   const release = distributionRelease(readdirSync(folder));
   if (release === undefined) throw new Error(`${folder} does not hold exactly one release's disk image and recovery ZIP`);
   const names = distributionNames(release);
   for (const name of [names.image, names.recovery]) if (!lstatSync(join(folder, name)).isFile()) throw new Error(`${join(folder, name)} is not a regular file`);
   const image = join(folder, names.image);
+  const { manifest } = checkedInstallerTree(tree, { inputs, commit });
+  if (manifest.release !== release) throw new Error(`${folder} holds the files of release ${release}, and the installer tree is of release ${manifest.release}`);
   if (!sign.adhoc && credentials === undefined) throw new Error("a Developer ID signature is notarized, and no notarization credentials were given");
+  const comparable = (entries) => (platform === "win32" ? entries.map(({ mode, ...entry }) => entry) : entries);
   const scratch = scratchFolder("urx-sign-");
   try {
-    const tool = withImage(image, scratch, run, (mount) => {
-      const top = readdirSync(mount).sort();
-      if (!same(top, ["urx-cli", INSTALLER])) throw new Error(`the disk image holds ${JSON.stringify(top)}`);
+    withImage(image, scratch, run, (mount) => {
+      const difference = treeDifference(comparable(treeOf(mount)), comparable(treeOf(tree).filter((entry) => entry.path !== INSTALLER_RECORD)));
+      if (difference !== null) throw new Error(`the disk image does not hold the installer tree the installer step signed: ${difference}`);
       const found = machOFiles(mount);
       if (!same(found, IMAGE_PROGRAMS)) throw new Error(`the disk image holds the Mach-O files ${JSON.stringify(found)}, not ${JSON.stringify(IMAGE_PROGRAMS)}`);
       sign.check(join(mount, INSTALLER), identifierOf(INSTALLER));
-      checkBundlePrograms(join(mount, "urx-cli"), sign);
-      return readFileSync(join(mount, "urx-cli", "maintenance", "urx-uninstall"));
+      checkBundlePrograms(join(mount, "urx-cli"), sign, inputs);
     });
     const extracted = join(scratch, "recovery");
     const unzipped = run("ditto", ["-x", "-k", join(folder, names.recovery), extracted]);
     if (unzipped.status !== 0) throw new Error(`${names.recovery} could not be extracted: ${unzipped.stderr.trim()}`);
-    if (!readFileSync(join(extracted, names.recoveryFolder, "urx-uninstall")).equals(tool)) throw new Error(`${names.recovery} does not hold the disk image's urx-uninstall`);
+    const recoveryDifference = treeDifference(comparable(treeOf(extracted)), comparable(recoveryTree(tree, names.recoveryFolder)));
+    if (recoveryDifference !== null) throw new Error(`${names.recovery} does not hold the installer tree's removal tool and notices: ${recoveryDifference}`);
 
     sign.sign(image, IDENTIFIER, false);
     if (sign.adhoc) {
@@ -377,17 +443,23 @@ export function signImage(folder, sign, { run = runTool, credentials, report = (
   }
 }
 
-const USAGE = "usage: node scripts/sign-macos.mjs programs <dist-release> | installer <dist-installer> | image <dist-macos>";
+const USAGE = "usage: node scripts/sign-macos.mjs programs <dist-release> | installer <dist-installer> | image <dist-macos> <dist-installer>";
 
 function main(argv) {
   if (process.platform !== "darwin") throw new Error("the macOS release is signed on macOS");
   const [step, folder, ...rest] = argv;
-  if (folder === undefined || rest.length > 0) throw new Error(USAGE);
+  const tree = step === "image" ? rest.shift() : undefined;
+  if (folder === undefined || rest.length > 0 || (step === "image" && tree === undefined)) throw new Error(USAGE);
   const keychain = process.env.URX_SIGNING_KEYCHAIN;
   const sign = signer({ identity: process.env.URX_SIGNING_IDENTITY, keychain: keychain === undefined || keychain === "" ? undefined : keychain });
+  // What the bundle has to be of: this checkout's commit, with the Node archive its build-inputs.json records.
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const commit = revParse(root);
+  if (commit === null) throw new Error(`${root} names no commit for the bundle to be of`);
+  const expected = { inputs: JSON.parse(readFileSync(join(root, "build-inputs.json"), "utf8")), commit };
   if (step === "programs") signRelease(folder, sign);
-  else if (step === "installer") signInstaller(folder, sign);
-  else if (step === "image") signImage(folder, sign, { credentials: sign.adhoc ? undefined : notaryCredentials(process.env) });
+  else if (step === "installer") signInstaller(folder, sign, expected);
+  else if (step === "image") signImage(folder, tree, sign, { ...expected, credentials: sign.adhoc ? undefined : notaryCredentials(process.env) });
   else throw new Error(USAGE);
   process.stderr.write(`${step} in ${basename(folder)} signed ${sign.adhoc ? "ad hoc" : "with a Developer ID identity"}\n`);
 }

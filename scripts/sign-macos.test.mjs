@@ -1,4 +1,5 @@
-import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, chmodSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -8,6 +9,7 @@ import { installerRecord } from "./build-macos-installer.mjs";
 import { recordedProblems, RELEASE_FILES, releaseRecord, sha256, writeReleaseFiles } from "./release-build.mjs";
 import {
   distributionRelease,
+  recoveryTree,
   isMachO,
   machOFiles,
   notarizationProblems,
@@ -39,6 +41,17 @@ const write = (root, path, contents) => {
 
 const IDENTITY = "Developer ID Application: Example Developer (ABCDE12345)";
 const NODE_IDENTITY = "Developer ID Application: Node.js Foundation (HX7739G8FX)";
+const OTHER_IDENTITY = "Developer ID Application: Someone Else (ZZZZZ99999)";
+/** The certificate of `identity` as the fake codesign writes it out, and its SHA-1 hash, by which an identity can be named. */
+const certificate = (identity) => `certificate of ${identity}`;
+const hashOf = (identity) => createHash("sha1").update(certificate(identity)).digest("hex").toUpperCase();
+const IDENTITY_HASH = hashOf(IDENTITY);
+const INPUTS = JSON.parse(readFileSync(new URL("../build-inputs.json", import.meta.url), "utf8"));
+const COMMIT = "a".repeat(40);
+/** What the bundle has to be of: the commit, and the Node archive build-inputs.json records with its signer. */
+const EXPECTED = { inputs: INPUTS, commit: COMMIT };
+/** Modes are a property of macOS (and other POSIX) trees only. */
+const posix = process.platform !== "win32";
 
 // What codesign prints for a program signed with a Developer ID identity, the hardened runtime and a timestamp.
 const DEVELOPER_ID_DISPLAY = `Executable=/tmp/real
@@ -85,11 +98,9 @@ describe("signatures as codesign shows them", () => {
 
   it("are this release's when they are the identity's, with the identifier, the hardened runtime and a timestamp", () => {
     const expected = { identity: IDENTITY, identifier: "com.semnil.urx-cli.test" };
-    const developerId = signatureOf(DEVELOPER_ID_DISPLAY);
+    const developerId = { ...signatureOf(DEVELOPER_ID_DISPLAY), leafHash: IDENTITY_HASH };
     expect(signatureProblems(developerId, expected)).toEqual([]);
-    // An identity given by its hash is not compared by name.
-    expect(signatureProblems(developerId, { ...expected, identity: "0123456789ABCDEF0123456789ABCDEF01234567" })).toEqual([]);
-    expect(signatureProblems(developerId, { ...expected, identity: "Developer ID Application: Someone Else (ZZZZZ99999)" })).toEqual([`it is signed by ${IDENTITY}, not Developer ID Application: Someone Else (ZZZZZ99999)`]);
+    expect(signatureProblems(developerId, { ...expected, identity: OTHER_IDENTITY })).toEqual([`it is signed by ${IDENTITY} (certificate ${IDENTITY_HASH}), not ${OTHER_IDENTITY}`]);
     expect(signatureProblems(developerId, { ...expected, identifier: "com.semnil.urx-cli.urx" })).toEqual(["it is signed as com.semnil.urx-cli.test, not com.semnil.urx-cli.urx"]);
     expect(signatureProblems({ ...developerId, runtime: false }, expected)).toEqual(["it is not signed with the hardened runtime"]);
     // The disk image is not code, and has no hardened runtime.
@@ -109,11 +120,23 @@ describe("signatures as codesign shows them", () => {
     expect(signatureProblems(developerId, { ...expected, identity: "-" })).toEqual(["it does not have the ad-hoc signature it was given"]);
   });
 
-  it("of Node are ones notarization takes: Developer ID, the hardened runtime and a timestamp", () => {
+  it("are the identity's, given by its certificate's hash, when the signature's certificate has that hash", () => {
+    const expected = { identity: IDENTITY_HASH, identifier: "com.semnil.urx-cli.test" };
+    const developerId = { ...signatureOf(DEVELOPER_ID_DISPLAY), leafHash: IDENTITY_HASH };
+    expect(signatureProblems(developerId, expected)).toEqual([]);
+    expect(signatureProblems(developerId, { ...expected, identity: IDENTITY_HASH.toLowerCase() })).toEqual([]);
+    const other = { ...signatureOf(DEVELOPER_ID_DISPLAY.replace(IDENTITY, OTHER_IDENTITY)), leafHash: hashOf(OTHER_IDENTITY) };
+    expect(signatureProblems(other, expected)).toEqual([`it is signed by ${OTHER_IDENTITY} (certificate ${hashOf(OTHER_IDENTITY)}), not ${IDENTITY_HASH}`]);
+    expect(signatureProblems({ ...developerId, leafHash: undefined }, expected)).toEqual([`it is signed by ${IDENTITY}, not ${IDENTITY_HASH}`]);
+  });
+
+  it("of Node are its archive's: by the signer build-inputs.json records, with the hardened runtime and a timestamp", () => {
     const node = signatureOf(DEVELOPER_ID_DISPLAY.replace(IDENTITY, NODE_IDENTITY));
-    expect(runtimeProblems(node)).toEqual([]);
-    expect(runtimeProblems({ ...node, runtime: false })).toEqual(["it is not signed with the hardened runtime"]);
-    expect(runtimeProblems(signatureOf(ADHOC_DISPLAY))).toContain("it is not signed with a Developer ID Application identity");
+    expect(INPUTS.node.archives["darwin-arm64"].signer).toBe(NODE_IDENTITY);
+    expect(runtimeProblems(node, NODE_IDENTITY)).toEqual([]);
+    expect(runtimeProblems({ ...node, runtime: false }, NODE_IDENTITY)).toEqual(["it is not signed with the hardened runtime"]);
+    expect(runtimeProblems(signatureOf(DEVELOPER_ID_DISPLAY), NODE_IDENTITY)).toEqual([`it is signed by ${IDENTITY}, not ${NODE_IDENTITY}`]);
+    expect(runtimeProblems(signatureOf(ADHOC_DISPLAY), NODE_IDENTITY)).toContain("it is not signed with a Developer ID Application identity");
   });
 });
 
@@ -166,9 +189,11 @@ function display(signature) {
 
 /**
  * Stands in for codesign, hdiutil, ditto, xcrun and spctl: a signature is
- * appended to the file it signs, so it travels with copies, the disk image is
- * a folder copied to the mount point, and the ZIP a folder copied out. Every
- * call is recorded.
+ * appended to the file it signs, so it travels with copies, under the name of
+ * the identity it was asked for by name or by its certificate's hash, and its
+ * certificate is written out when asked for; the disk image is a folder
+ * copied to the mount point, and the ZIP a folder copied out. Every call is
+ * recorded.
  */
 function fakeTools({ image, recovery, submission = { id: "f00d", status: "Accepted" }, log, assessment = "accepted\nsource=Notarized Developer ID\n", hook = () => {} } = {}) {
   const calls = [];
@@ -178,17 +203,23 @@ function fakeTools({ image, recovery, submission = { id: "f00d", status: "Accept
     const at = text.lastIndexOf(MARK);
     return at < 0 ? undefined : JSON.parse(text.slice(at + MARK.length));
   };
+  const named = (identity) => (identity === IDENTITY_HASH ? IDENTITY : identity);
   const run = (command, args) => {
     calls.push([command, ...args]);
     hook(command, args);
     const path = args.at(-1);
     if (command === "codesign" && args[0] === "--force") {
       const option = (name) => args[args.indexOf(name) + 1];
-      appendFileSync(path, `${MARK}${JSON.stringify({ identity: option("--sign"), identifier: option("--identifier"), runtime: args.includes("runtime"), timestamp: args.includes("--timestamp") })}`);
+      appendFileSync(path, `${MARK}${JSON.stringify({ identity: named(option("--sign")), identifier: option("--identifier"), runtime: args.includes("runtime"), timestamp: args.includes("--timestamp") })}`);
       return ok();
     }
     if (command === "codesign" && args[0] === "--verify") return signatureIn(path) === undefined ? { status: 1, stdout: "", stderr: `${path}: code object is not signed at all` } : ok();
-    if (command === "codesign" && args[0] === "--display") return ok("", display(signatureIn(path)));
+    if (command === "codesign" && args[0] === "--display") {
+      const signature = signatureIn(path);
+      const extract = args.find((arg) => arg.startsWith("--extract-certificates="));
+      if (extract !== undefined && signature.identity !== "-") writeFileSync(`${extract.slice("--extract-certificates=".length)}0`, certificate(signature.identity));
+      return ok("", display(signature));
+    }
     if (command === "hdiutil" && args[0] === "attach") {
       cpSync(image, args[args.indexOf("-mountpoint") + 1], { recursive: true });
       return ok();
@@ -206,6 +237,7 @@ function fakeTools({ image, recovery, submission = { id: "f00d", status: "Accept
   };
   return { run, calls };
 }
+const signs = (tools) => tools.calls.filter(([command, flag]) => command === "codesign" && flag === "--force");
 
 /** A macOS release output with its record: the three programs, the CLI and a notice. */
 function releaseOutput(extra = []) {
@@ -226,13 +258,12 @@ describe("the programs step (K41, K38)", () => {
     const before = releaseRecord(output);
     const tools = fakeTools();
     signRelease(output, signer({ identity: IDENTITY, keychain: "/tmp/signing.keychain-db", run: tools.run }));
-    const signs = tools.calls.filter(([command, flag]) => command === "codesign" && flag === "--force");
-    expect(signs.map((call) => [call[call.indexOf("--identifier") + 1], call.at(-1)])).toEqual([
+    expect(signs(tools).map((call) => [call[call.indexOf("--identifier") + 1], call.at(-1)])).toEqual([
       ["com.semnil.urx-cli.urx", join(output, "launcher", "urx")],
       ["com.semnil.urx-cli.urx-native", join(output, "native", "urx-native.node")],
       ["com.semnil.urx-cli.urx-uninstall", join(output, "maintenance", "urx-uninstall")],
     ]);
-    for (const call of signs) {
+    for (const call of signs(tools)) {
       expect(call).toEqual(expect.arrayContaining(["--timestamp", "--options", "runtime", "--keychain", "/tmp/signing.keychain-db"]));
       expect(call).not.toContain("--timestamp=none");
     }
@@ -243,14 +274,21 @@ describe("the programs step (K41, K38)", () => {
     expect(readdirSync(output).sort()).toEqual(["launcher", "main.js", "maintenance", "native", "notices", RELEASE_FILES].sort());
   });
 
+  it("signs with an identity given by its certificate's hash as with one given by name", () => {
+    const output = releaseOutput();
+    const tools = fakeTools();
+    signRelease(output, signer({ identity: IDENTITY_HASH, run: tools.run }));
+    expect(signs(tools)).toHaveLength(3);
+    for (const call of signs(tools)) expect(call).toEqual(expect.arrayContaining(["--sign", IDENTITY_HASH]));
+  });
+
   it("signs ad hoc with `-`, with no timestamp", () => {
     const output = releaseOutput();
     const tools = fakeTools();
     signRelease(output, signer({ identity: "-", run: tools.run }));
-    const signs = tools.calls.filter(([command, flag]) => command === "codesign" && flag === "--force");
-    expect(signs).toHaveLength(3);
-    for (const call of signs) expect(call).toEqual(expect.arrayContaining(["--sign", "-", "--timestamp=none", "--options", "runtime"]));
-    for (const call of signs) expect(call).not.toContain("--keychain");
+    expect(signs(tools)).toHaveLength(3);
+    for (const call of signs(tools)) expect(call).toEqual(expect.arrayContaining(["--sign", "-", "--timestamp=none", "--options", "runtime"]));
+    for (const call of signs(tools)) expect(call).not.toContain("--keychain");
     expect(recordedProblems(output, releaseRecord(output))).toEqual([]);
   });
 
@@ -307,8 +345,10 @@ describe("the programs step (K41, K38)", () => {
 });
 
 /**
- * An installer tree whose bundle's programs are signed with `identity` and
- * Node with `node`, and whose urx-install is built for the bundle's manifest.
+ * An installer tree of release 0.1.0 and the CLI commit COMMIT, with the Node
+ * archive build-inputs.json records, whose bundle's programs are signed with
+ * `identity` and Node as `node` describes, and whose urx-install is built for
+ * the bundle's manifest. Its executables have mode 0755 where modes exist.
  */
 function installerTree({ identity = IDENTITY, node = NODE_SIGNATURE, extra = [] } = {}) {
   const tree = scratch();
@@ -319,11 +359,21 @@ function installerTree({ identity = IDENTITY, node = NODE_SIGNATURE, extra = [] 
   write(bundle, "maintenance/urx-uninstall", program("removal", ours("urx-uninstall")));
   write(bundle, "runtime/node", program("node", node));
   write(bundle, "app/main.js", "export {};\n");
+  write(bundle, "notices/rust-crates.txt", "crates\n");
+  write(bundle, "notices/urx-cli.txt", "license\n");
   for (const [path, contents] of extra) write(bundle, path, contents);
-  const manifestBytes = Buffer.from(`${JSON.stringify(manifestOf(bundle, { release: "0.1.0" }), null, 2)}\n`);
+  const archive = INPUTS.node.archives["darwin-arm64"];
+  const manifest = manifestOf(bundle, {
+    release: "0.1.0",
+    app: { version: "0.1.0", commit: COMMIT },
+    common: { version: "0.11.0", commit: "b".repeat(40) },
+    runtime: { version: INPUTS.node.version, archive: archive.file, sha256: archive.sha256 },
+  });
+  const manifestBytes = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
   writeFileSync(join(bundle, "release-manifest.json"), manifestBytes);
   write(tree, "urx-install", program(`installer for ${sha256(manifestBytes)}`));
   writeFileSync(join(tree, "installer.json"), `${JSON.stringify(installerRecord(readFileSync(join(tree, "urx-install")), manifestBytes), null, 2)}\n`);
+  if (posix) for (const path of ["urx-install", "urx-cli/bin/urx", "urx-cli/runtime/node", "urx-cli/maintenance/urx-uninstall"]) chmodSync(join(tree, ...path.split("/")), 0o755);
   return { tree, manifestBytes };
 }
 
@@ -331,9 +381,8 @@ describe("the installer step (K41)", () => {
   it("signs urx-install beside a bundle whose programs are signed and records it", () => {
     const { tree, manifestBytes } = installerTree();
     const tools = fakeTools();
-    signInstaller(tree, signer({ identity: IDENTITY, run: tools.run }));
-    const signs = tools.calls.filter(([command, flag]) => command === "codesign" && flag === "--force");
-    expect(signs.map((call) => [call[call.indexOf("--identifier") + 1], call.at(-1)])).toEqual([["com.semnil.urx-cli.urx-install", join(tree, "urx-install")]]);
+    signInstaller(tree, signer({ identity: IDENTITY, run: tools.run }), EXPECTED);
+    expect(signs(tools).map((call) => [call[call.indexOf("--identifier") + 1], call.at(-1)])).toEqual([["com.semnil.urx-cli.urx-install", join(tree, "urx-install")]]);
     expect(installerTreeProblems(tree, manifestBytes)).toEqual([]);
     const record = JSON.parse(readFileSync(join(tree, "installer.json"), "utf8"));
     expect(record.installer.sha256).toBe(sha256(readFileSync(join(tree, "urx-install"))));
@@ -342,65 +391,101 @@ describe("the installer step (K41)", () => {
     expect(checked.slice(0, 4).sort()).toEqual(["bin/urx", "maintenance/urx-uninstall", "native/urx-native.node", "runtime/node"].map((path) => join(tree, "urx-cli", ...path.split("/"))).sort());
   });
 
+  it("takes the identity by its certificate's hash, and refuses another developer's programs by it as by name", () => {
+    const ours = installerTree();
+    signInstaller(ours.tree, signer({ identity: IDENTITY_HASH, run: fakeTools().run }), EXPECTED);
+    for (const identity of [IDENTITY, IDENTITY_HASH]) {
+      const tools = fakeTools();
+      const other = installerTree({ identity: OTHER_IDENTITY });
+      expect(() => signInstaller(other.tree, signer({ identity, run: tools.run }), EXPECTED)).toThrow(`it is signed by ${OTHER_IDENTITY} (certificate ${hashOf(OTHER_IDENTITY)}), not ${identity}`);
+      expect(signs(tools)).toEqual([]);
+    }
+  });
+
   it("signs nothing beside a bundle whose programs are not signed with the identity", () => {
     const tools = fakeTools();
-    const other = installerTree({ identity: "Developer ID Application: Someone Else (ZZZZZ99999)" });
-    expect(() => signInstaller(other.tree, signer({ identity: IDENTITY, run: tools.run }))).toThrow(`not ${IDENTITY}`);
     const adhoc = installerTree({ identity: "-" });
-    expect(() => signInstaller(adhoc.tree, signer({ identity: IDENTITY, run: tools.run }))).toThrow("it is not signed with a Developer ID Application identity");
-    expect(tools.calls.filter(([command, flag]) => command === "codesign" && flag === "--force")).toEqual([]);
+    expect(() => signInstaller(adhoc.tree, signer({ identity: IDENTITY, run: tools.run }), EXPECTED)).toThrow("it is not signed with a Developer ID Application identity");
+    expect(signs(tools)).toEqual([]);
   });
 
-  it("signs nothing beside a Node without a signature notarization takes", () => {
+  it("signs nothing beside a Node not signed as its archive is", () => {
     const tools = fakeTools();
     const { tree } = installerTree({ node: { ...NODE_SIGNATURE, runtime: false } });
-    expect(() => signInstaller(tree, signer({ identity: IDENTITY, run: tools.run }))).toThrow("runtime/node: it is not signed with the hardened runtime");
+    expect(() => signInstaller(tree, signer({ identity: IDENTITY, run: tools.run }), EXPECTED)).toThrow(`${join(tree, "urx-cli", "runtime", "node")}: it is not signed with the hardened runtime`);
+    const other = installerTree({ node: { ...NODE_SIGNATURE, identity: OTHER_IDENTITY } });
+    expect(() => signInstaller(other.tree, signer({ identity: IDENTITY, run: tools.run }), EXPECTED)).toThrow(`it is signed by ${OTHER_IDENTITY} (certificate ${hashOf(OTHER_IDENTITY)}), not ${NODE_IDENTITY}`);
     const unsigned = installerTree({ node: null });
     writeFileSync(join(unsigned.tree, "urx-cli", "runtime", "node"), program("node"));
-    expect(() => signInstaller(unsigned.tree, signer({ identity: IDENTITY, run: tools.run }))).toThrow("is not the installer tree");
-    expect(tools.calls.filter(([command, flag]) => command === "codesign" && flag === "--force")).toEqual([]);
+    expect(() => signInstaller(unsigned.tree, signer({ identity: IDENTITY, run: tools.run }), EXPECTED)).toThrow("is not the installer tree");
+    const noSigner = structuredClone(INPUTS);
+    delete noSigner.node.archives["darwin-arm64"].signer;
+    expect(() => signInstaller(installerTree().tree, signer({ identity: IDENTITY, run: tools.run }), { ...EXPECTED, inputs: noSigner })).toThrow("build-inputs.json records no Developer ID identity that signs the macOS node binary");
+    expect(signs(tools)).toEqual([]);
   });
 
-  it("signs nothing in a tree that is not as the installer build recorded it", () => {
+  it("signs nothing in a tree that is not as the installer build recorded it, or not of the commit", () => {
     const tools = fakeTools();
     const changed = installerTree();
     writeFileSync(join(changed.tree, "urx-cli", "app", "main.js"), "changed\n");
-    expect(() => signInstaller(changed.tree, signer({ identity: IDENTITY, run: tools.run }))).toThrow("app/main.js is not as it was built");
+    expect(() => signInstaller(changed.tree, signer({ identity: IDENTITY, run: tools.run }), EXPECTED)).toThrow("app/main.js is not as it was built");
     const extra = installerTree();
     write(extra.tree, "notes.txt", "notes\n");
-    expect(() => signInstaller(extra.tree, signer({ identity: IDENTITY, run: tools.run }))).toThrow("not urx-install beside urx-cli with installer.json");
+    expect(() => signInstaller(extra.tree, signer({ identity: IDENTITY, run: tools.run }), EXPECTED)).toThrow("not urx-install beside urx-cli with installer.json");
     const machO = installerTree({ extra: [["app/node_modules/x/x.node", program("addon")]] });
-    expect(() => signInstaller(machO.tree, signer({ identity: IDENTITY, run: tools.run }))).toThrow("holds the Mach-O files");
-    expect(tools.calls.filter(([command, flag]) => command === "codesign" && flag === "--force")).toEqual([]);
+    expect(() => signInstaller(machO.tree, signer({ identity: IDENTITY, run: tools.run }), EXPECTED)).toThrow("holds the Mach-O files");
+    const another = installerTree();
+    expect(() => signInstaller(another.tree, signer({ identity: IDENTITY, run: tools.run }), { ...EXPECTED, commit: "c".repeat(40) })).toThrow(`the bundle is of urx-cli ${COMMIT}, not of HEAD ${"c".repeat(40)}`);
+    expect(signs(tools)).toEqual([]);
   });
 });
 
-/** A distribution folder of release 0.1.0 with its image (a folder the fake hdiutil copies) and recovery ZIP (a folder the fake ditto copies). */
-function distribution({ identity = IDENTITY, recoveryTool } = {}) {
+/**
+ * The distribution folder of `release`, its image a folder the fake hdiutil
+ * copies and its recovery ZIP a folder the fake ditto copies, made from an
+ * installer tree of release 0.1.0 signed with `identity`, as the distribution
+ * build makes them; `change` alters the image or the ZIP's folder first.
+ */
+function distribution({ identity = IDENTITY, release = "0.1.0", change = () => {} } = {}) {
   const { tree } = installerTree({ identity });
-  const tools = fakeTools();
-  signInstaller(tree, signer({ identity, run: tools.run }));
-  rmSync(join(tree, "installer.json"));
-  const names = distributionNames("0.1.0");
+  signInstaller(tree, signer({ identity, run: fakeTools().run }), EXPECTED);
+  const image = scratch();
+  cpSync(tree, image, { recursive: true });
+  rmSync(join(image, "installer.json"));
+  const recovery = scratch();
+  const inside = join(recovery, distributionNames("0.1.0").recoveryFolder);
+  mkdirSync(inside);
+  cpSync(join(tree, "urx-cli", "maintenance", "urx-uninstall"), join(inside, "urx-uninstall"));
+  cpSync(join(tree, "urx-cli", "notices"), join(inside, "notices"), { recursive: true });
+  change({ image, recovery: inside });
+  const names = distributionNames(release);
   const folder = scratch();
   writeFileSync(join(folder, names.image), "disk image\n");
   writeFileSync(join(folder, names.recovery), "zip\n");
-  const recovery = scratch();
-  write(recovery, `${names.recoveryFolder}/urx-uninstall`, recoveryTool ?? readFileSync(join(tree, "urx-cli", "maintenance", "urx-uninstall")));
-  return { folder, image: tree, recovery, names };
+  return { folder, tree, image, recovery, names };
 }
 
 const PROGRAMS = ["urx-cli/bin/urx", "urx-cli/maintenance/urx-uninstall", "urx-cli/native/urx-native.node", "urx-cli/runtime/node", "urx-install"];
 const ticket = (programs = PROGRAMS) => ({ status: "Accepted", issues: null, ticketContents: [{ path: "urx-cli-0.1.0-macos-arm64.dmg" }, ...programs.map((path) => ({ path: `urx-cli-0.1.0-macos-arm64.dmg/${path}`, cdhash: "00" }))] });
 const CREDENTIALS = ["--keychain-profile", "urx-notary"];
 const quiet = () => {};
+/** Signs the distribution `made` (`distribution`) with `identity`, notarizing with the fake tools' `options`; the tools. */
+const signMade = (made, { identity = IDENTITY, expected = EXPECTED, ...options } = {}) => {
+  const tools = fakeTools({ image: made.image, recovery: made.recovery, log: ticket(), ...options });
+  const credentials = identity === "-" ? undefined : CREDENTIALS;
+  try {
+    signImage(made.folder, made.tree, signer({ identity, run: tools.run }), { ...expected, run: tools.run, credentials, report: quiet });
+  } finally {
+    made.tools = tools;
+  }
+  return tools;
+};
 
 describe("the image step (K41, K20)", () => {
   it("signs the disk image, notarizes it, requires every program in the ticket, staples it and has Gatekeeper assess it", () => {
-    const { folder, image, recovery, names } = distribution();
-    const tools = fakeTools({ image, recovery, log: ticket() });
-    signImage(folder, signer({ identity: IDENTITY, run: tools.run }), { run: tools.run, credentials: CREDENTIALS, report: quiet });
-    const dmg = join(folder, names.image);
+    const made = distribution();
+    const tools = signMade(made);
+    const dmg = join(made.folder, made.names.image);
     const steps = tools.calls.filter(([command, flag]) => !(command === "codesign" && flag !== "--force") && command !== "hdiutil" && command !== "ditto");
     expect(steps).toEqual([
       ["codesign", "--force", "--sign", IDENTITY, "--identifier", "com.semnil.urx-cli", "--timestamp", dmg],
@@ -417,36 +502,69 @@ describe("the image step (K41, K20)", () => {
   });
 
   it("signs ad hoc with `-` and notarizes nothing", () => {
-    const { folder, image, recovery, names } = distribution({ identity: "-" });
-    const tools = fakeTools({ image, recovery });
-    signImage(folder, signer({ identity: "-", run: tools.run }), { run: tools.run, report: quiet });
+    const made = distribution({ identity: "-" });
+    const tools = signMade(made, { identity: "-" });
     expect(tools.calls.filter(([command]) => command === "xcrun" || command === "spctl")).toEqual([]);
-    expect(tools.calls.find(([command, flag]) => command === "codesign" && flag === "--force")).toEqual(["codesign", "--force", "--sign", "-", "--identifier", "com.semnil.urx-cli", "--timestamp=none", join(folder, names.image)]);
+    expect(signs(tools)).toEqual([["codesign", "--force", "--sign", "-", "--identifier", "com.semnil.urx-cli", "--timestamp=none", join(made.folder, made.names.image)]]);
   });
 
   it("is not done until the ticket holds every program on the image and Gatekeeper accepts it as notarized", () => {
-    const signWith = (options) => {
-      const { folder, image, recovery } = distribution();
-      const tools = fakeTools({ image, recovery, ...options });
-      signImage(folder, signer({ identity: IDENTITY, run: tools.run }), { run: tools.run, credentials: CREDENTIALS, report: quiet });
-      return tools;
-    };
-    expect(() => signWith({ log: ticket(PROGRAMS.filter((path) => path !== "urx-cli/runtime/node")) })).toThrow("the ticket holds no urx-cli/runtime/node");
-    expect(() => signWith({ submission: { id: "f00d", status: "Invalid" }, log: { ...ticket(), status: "Invalid", issues: [{ severity: "error", path: "x", message: "The binary is not signed." }] } })).toThrow(
-      'notarization says "Invalid", not Accepted; notarization reports error at x: The binary is not signed.',
-    );
-    expect(() => signWith({ log: ticket(), assessment: "rejected\nsource=Unnotarized Developer ID\n" })).toThrow("Gatekeeper does not accept");
-    expect(() => signWith({ submission: { status: "Accepted" }, log: ticket() })).toThrow("notarytool named no submission");
+    expect(() => signMade(distribution(), { log: ticket(PROGRAMS.filter((path) => path !== "urx-cli/runtime/node")) })).toThrow("the ticket holds no urx-cli/runtime/node");
+    expect(() =>
+      signMade(distribution(), { submission: { id: "f00d", status: "Invalid" }, log: { ...ticket(), status: "Invalid", issues: [{ severity: "error", path: "x", message: "The binary is not signed." }] } }),
+    ).toThrow('notarization says "Invalid", not Accepted; notarization reports error at x: The binary is not signed.');
+    expect(() => signMade(distribution(), { assessment: "rejected\nsource=Unnotarized Developer ID\n" })).toThrow("Gatekeeper does not accept");
+    expect(() => signMade(distribution(), { submission: { status: "Accepted" } })).toThrow("notarytool named no submission");
   });
 
-  it("signs nothing when the image's programs are not this release's, or the recovery ZIP holds another removal tool", () => {
-    const other = distribution({ identity: "Developer ID Application: Someone Else (ZZZZZ99999)" });
-    const otherTools = fakeTools({ image: other.image, recovery: other.recovery, log: ticket() });
-    expect(() => signImage(other.folder, signer({ identity: IDENTITY, run: otherTools.run }), { run: otherTools.run, credentials: CREDENTIALS, report: quiet })).toThrow(`not ${IDENTITY}`);
-    const recovery = distribution({ recoveryTool: program("another removal tool") });
-    const recoveryTools = fakeTools({ image: recovery.image, recovery: recovery.recovery, log: ticket() });
-    expect(() => signImage(recovery.folder, signer({ identity: IDENTITY, run: recoveryTools.run }), { run: recoveryTools.run, credentials: CREDENTIALS, report: quiet })).toThrow("does not hold the disk image's urx-uninstall");
-    for (const tools of [otherTools, recoveryTools]) expect(tools.calls.filter(([command, flag]) => command === "codesign" && flag === "--force")).toEqual([]);
+  it("signs nothing when the image is not the installer tree the installer step signed", () => {
+    const refused = (change, message) => {
+      const made = distribution({ change });
+      expect(() => signMade(made)).toThrow(message);
+      expect(signs(made.tools)).toEqual([]);
+    };
+    const prefix = "the disk image does not hold the installer tree the installer step signed: ";
+    refused(({ image }) => writeFileSync(join(image, "urx-cli", "app", "main.js"), "changed\n"), `${prefix}urx-cli/app/main.js does not hold what it should`);
+    refused(({ image }) => rmSync(join(image, "urx-cli", "release-manifest.json")), `${prefix}urx-cli/release-manifest.json is missing`);
+    refused(({ image }) => writeFileSync(join(image, "urx-cli", "extra.txt"), "extra\n"), `${prefix}urx-cli/extra.txt should not be there`);
+    refused(({ image }) => writeFileSync(join(image, "urx-install"), program("another installer")), `${prefix}urx-install does not hold what it should`);
+    if (posix) refused(({ image }) => chmodSync(join(image, "urx-cli", "bin", "urx"), 0o644), `${prefix}urx-cli/bin/urx has mode 644, not 755`);
+  });
+
+  it("signs nothing when the recovery ZIP is not the installer tree's removal tool and notices", () => {
+    const refused = (change, message) => {
+      const made = distribution({ change });
+      expect(() => signMade(made)).toThrow(message);
+      expect(signs(made.tools)).toEqual([]);
+    };
+    const prefix = "urx-cli-0.1.0-macos-arm64-recovery.zip does not hold the installer tree's removal tool and notices: urx-cli-0.1.0-recovery/";
+    refused(({ recovery }) => writeFileSync(join(recovery, "urx-uninstall"), program("another removal tool")), `${prefix}urx-uninstall does not hold what it should`);
+    refused(({ recovery }) => rmSync(join(recovery, "notices", "urx-cli.txt")), `${prefix}notices/urx-cli.txt is missing`);
+    refused(({ recovery }) => writeFileSync(join(recovery, "notes.txt"), "notes\n"), `${prefix}notes.txt should not be there`);
+    if (posix) refused(({ recovery }) => chmodSync(join(recovery, "urx-uninstall"), 0o644), `${prefix}urx-uninstall has mode 644, not 755`);
+  });
+
+  it("signs nothing for another release, or an installer tree of another commit or another developer", () => {
+    const renamed = distribution({ release: "0.2.0" });
+    expect(() => signMade(renamed)).toThrow("holds the files of release 0.2.0, and the installer tree is of release 0.1.0");
+    const another = distribution();
+    expect(() => signMade(another, { expected: { ...EXPECTED, commit: "c".repeat(40) } })).toThrow(`the bundle is of urx-cli ${COMMIT}, not of HEAD ${"c".repeat(40)}`);
+    const other = distribution({ identity: OTHER_IDENTITY });
+    expect(() => signMade(other)).toThrow(`it is signed by ${OTHER_IDENTITY} (certificate ${hashOf(OTHER_IDENTITY)}), not ${IDENTITY}`);
+    for (const made of [renamed, another, other]) expect(signs(made.tools)).toEqual([]);
+  });
+
+  it("holds in its recovery ZIP the installer tree's removal tool and notices, with their modes", () => {
+    const { tree } = installerTree();
+    const recovery = recoveryTree(tree, "urx-cli-0.1.0-recovery");
+    expect(recovery.map((entry) => `${entry.kind} ${entry.path}`).sort()).toEqual([
+      "directory urx-cli-0.1.0-recovery",
+      "directory urx-cli-0.1.0-recovery/notices",
+      "file urx-cli-0.1.0-recovery/notices/rust-crates.txt",
+      "file urx-cli-0.1.0-recovery/notices/urx-cli.txt",
+      "file urx-cli-0.1.0-recovery/urx-uninstall",
+    ]);
+    if (posix) expect(recovery.find((entry) => entry.path.endsWith("/urx-uninstall")).mode).toBe(0o755);
   });
 
   it("takes a folder holding exactly one release's image and recovery ZIP, and notarization credentials for a Developer ID identity", () => {
@@ -454,21 +572,20 @@ describe("the image step (K41, K20)", () => {
     expect(distributionRelease(["urx-cli-0.1.0-macos-arm64.dmg", "urx-cli-0.2.0-macos-arm64-recovery.zip"])).toBeUndefined();
     expect(distributionRelease(["urx-cli-0.1.0-macos-arm64.dmg"])).toBeUndefined();
     expect(distributionRelease(["urx-cli-0.1.0-macos-arm64.dmg", "urx-cli-0.1.0-macos-arm64-recovery.zip", "notes.txt"])).toBeUndefined();
-    const { folder, image, recovery } = distribution();
-    const tools = fakeTools({ image, recovery });
-    expect(() => signImage(folder, signer({ identity: IDENTITY, run: tools.run }), { run: tools.run })).toThrow("no notarization credentials were given");
+    const made = distribution();
+    const tools = fakeTools({ image: made.image, recovery: made.recovery });
+    expect(() => signImage(made.folder, made.tree, signer({ identity: IDENTITY, run: tools.run }), { ...EXPECTED, run: tools.run })).toThrow("no notarization credentials were given");
     expect(tools.calls).toEqual([]);
   });
 
   // Windows makes a link only with a privilege the tests do not have.
-  it.skipIf(process.platform === "win32")("takes the image and the ZIP only as regular files", () => {
-    const { folder, names } = distribution();
+  it.skipIf(!posix)("takes the image and the ZIP only as regular files", () => {
+    const made = distribution();
     const linked = distribution();
-    rmSync(join(linked.folder, names.recovery));
-    symlinkSync(join(folder, names.recovery), join(linked.folder, names.recovery));
-    const tools = fakeTools({ image: linked.image, recovery: linked.recovery });
-    expect(() => signImage(linked.folder, signer({ identity: "-", run: tools.run }), { run: tools.run, report: quiet })).toThrow(`${join(linked.folder, names.recovery)} is not a regular file`);
-    expect(tools.calls).toEqual([]);
+    rmSync(join(linked.folder, linked.names.recovery));
+    symlinkSync(join(made.folder, made.names.recovery), join(linked.folder, linked.names.recovery));
+    expect(() => signMade(linked, { identity: "-" })).toThrow(`${join(linked.folder, linked.names.recovery)} is not a regular file`);
+    expect(linked.tools.calls).toEqual([]);
   });
 
   it("are a keychain profile, or an Apple ID with its password and team", () => {

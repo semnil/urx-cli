@@ -118,8 +118,9 @@ jobs:
       - run: node scripts/build-macos-distribution.mjs
         if: runner.os == 'macOS'
         timeout-minutes: 10
-      # The disk image signed ad hoc, which notarizes nothing.
-      - run: node scripts/sign-macos.mjs image dist-macos
+      # The disk image, checked against the installer tree, signed ad hoc,
+      # which notarizes nothing.
+      - run: node scripts/sign-macos.mjs image dist-macos dist-installer
         if: runner.os == 'macOS'
         env:
           URX_SIGNING_IDENTITY: "-"

@@ -4,9 +4,12 @@ name: Release
 # draft GitHub Release (K17, K41): the Windows per-user setup, and the macOS
 # disk image and recovery ZIP, signed with a Developer ID identity and the
 # image notarized and stapled. The draft is left for a person to review and
-# publish. A dispatch on a branch is a packaging check: it builds the same
-# files as job artifacts, signs them when the signing secrets are set and ad
-# hoc when none is, and creates nothing.
+# publish. What makes a run a release is the ref, not the event: a dispatch
+# on a release tag is that tag's release as its push is, which is how a tag
+# whose run failed is built again (once any draft it left is deleted). A
+# dispatch on a branch is a packaging check: it builds the same files as job
+# artifacts, signs them when the signing secrets are set and ad hoc when none
+# is, and creates nothing.
 #
 # What a release tag is, `v` and the root package.json's version, is decided
 # by scripts/release-tag.mjs, which check-tag runs at the tag. The glob below
@@ -32,7 +35,9 @@ name: Release
 #   macos-sign-installer  signs urx-install
 #   macos-distribute      the disk image and the recovery ZIP, checked on the
 #                         disposable runner by installing from the image
-#   macos-sign-image      signs the image, notarizes it and staples the ticket
+#   macos-sign-image      checks that the image holds exactly the installer
+#                         tree macos-sign-installer signed, signs the image,
+#                         notarizes it and staples the ticket
 #
 # scripts/release-workflow.test.mjs holds this arrangement.
 on:
@@ -404,7 +409,7 @@ jobs:
           retention-days: 1
 
   macos-sign-image:
-    needs: [signing-material, macos-distribute]
+    needs: [signing-material, macos-sign-installer, macos-distribute]
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -421,6 +426,13 @@ jobs:
         with:
           name: macos-distribution
           path: ${{ runner.temp }}/dist-macos
+      # The installer tree macos-sign-installer signed, which the image has to hold.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        timeout-minutes: 5
+        with:
+          name: macos-installer-signed
+          path: ${{ runner.temp }}/handoff
+      - run: bash scripts/unpack-handoff.sh "$RUNNER_TEMP/handoff/macos-installer-signed.tar" dist-installer "$RUNNER_TEMP/in"
       - name: Make the signing keychain
         if: needs.signing-material.outputs.signed == 'true'
         env:
@@ -437,7 +449,7 @@ jobs:
           URX_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARIZATION_USERNAME }}
           URX_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARIZATION_PASSWORD }}
           URX_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARIZATION_TEAM_ID }}
-        run: node scripts/sign-macos.mjs image "$RUNNER_TEMP/dist-macos"
+        run: node scripts/sign-macos.mjs image "$RUNNER_TEMP/dist-macos" "$RUNNER_TEMP/in/dist-installer"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         timeout-minutes: 5
         with:

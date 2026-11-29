@@ -111,7 +111,7 @@ function exposures(workflow) {
         found.push(`${label} runs a shell script other than scripts/signing-keychain.sh and scripts/unpack-handoff.sh into the temporary folder`);
       }
       if (run.some((command) => /^(?:\S*\/)?(?:bsd|gnu)?tar\b/.test(command) && /\s-[a-zA-Z]*x|\s--extract\b/.test(command))) found.push(`${label} unpacks a tar file itself`);
-      if (run.some((command) => /^node scripts\/sign-macos\.mjs\s/.test(command) && !/^node scripts\/sign-macos\.mjs \w+ "\$RUNNER_TEMP\//.test(command))) found.push(`${label} signs inside the checkout`);
+      if (run.some((command) => /^node scripts\/sign-macos\.mjs\s/.test(command) && !/^node scripts\/sign-macos\.mjs \w+(?: "\$RUNNER_TEMP\/[^"]+")+$/.test(command))) found.push(`${label} signs inside the checkout`);
       if (action(step) === "actions/download-artifact" && !String(step.with?.path ?? "").startsWith("${{ runner.temp }}/")) found.push(`${label} downloads into the checkout`);
       const signs = run.length === 1 && (run[0] === "bash scripts/signing-keychain.sh" || /^node scripts\/sign-macos\.mjs\s/.test(run[0]));
       if (namesSecret(step) && !signs) found.push(`${label} holds a secret`);
@@ -127,6 +127,10 @@ function exposures(workflow) {
     if (!needsOf(job).includes(before)) found.push(`${name} does not need ${before}`);
     if (!downloads(job).includes(handed)) found.push(`${name} does not download ${handed}`);
   }
+
+  // The image is checked against the installer tree the installer step signed, not against what the compile job made.
+  const image = jobs["macos-sign-image"];
+  if (image !== undefined && !(needsOf(image).includes("macos-sign-installer") && downloads(image).includes("macos-installer-signed"))) found.push("macos-sign-image does not take the installer tree macos-sign-installer signed");
 
   const release = jobs.release;
   if (release === undefined) return [...found, "no release job"];
@@ -220,6 +224,10 @@ describe("the release workflow's signing material", () => {
     expect(exposures(mutated((w) => (stepOf(w, "macos-sign-image", (step) => action(step) === "actions/upload-artifact").with.name = "other")))).toContain("macos-sign-image does not upload macos-distribution-signed");
     expect(exposures(mutated((w) => (stepOf(w, "release", (step) => step.with?.name === "macos-distribution-signed").with.name = "macos-distribution")))).toContain("release does not download macos-distribution-signed");
     expect(exposures(mutated((w) => (w.jobs.release.needs = ["check-tag", "windows", "macos-distribute"])))).toContain("release does not need macos-sign-image");
+    expect(exposures(mutated((w) => (w.jobs["macos-sign-image"].needs = ["signing-material", "macos-distribute"])))).toContain("macos-sign-image does not take the installer tree macos-sign-installer signed");
+    expect(exposures(mutated((w) => (stepOf(w, "macos-sign-image", (step) => step.with?.name === "macos-installer-signed").with.name = "macos-installer")))).toContain(
+      "macos-sign-image does not take the installer tree macos-sign-installer signed",
+    );
   });
 
   it("leaves the token that can write to a job that runs no repository code", () => {

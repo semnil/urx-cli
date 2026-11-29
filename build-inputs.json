@@ -1,12 +1,13 @@
 {
-  "note": "The exact tool versions and archive and installer hashes a build uses. .node-version, package.json and rust-toolchain.toml repeat some of them for the tools that read those files; `pnpm build-inputs:check` fails when they differ from this file. The urx-device commit is pinned by the vendor/urx-device gitlink alone, and the napi-rs crates and CLI by Cargo.lock and pnpm-lock.yaml, which carry their checksums.",
+  "note": "The exact tool versions and archive and installer hashes a build uses, and the Developer ID identity that signs the node binary in the macOS archive, which the macOS signing steps require of the bundle's runtime. .node-version, package.json and rust-toolchain.toml repeat some of them for the tools that read those files; `pnpm build-inputs:check` fails when they differ from this file. The urx-device commit is pinned by the vendor/urx-device gitlink alone, and the napi-rs crates and CLI by Cargo.lock and pnpm-lock.yaml, which carry their checksums.",
   "node": {
     "version": "26.13.0",
     "checksums": "https://nodejs.org/dist/v26.13.0/SHASUMS256.txt",
     "archives": {
       "darwin-arm64": {
         "file": "node-v26.13.0-darwin-arm64.tar.gz",
-        "sha256": "d38bd5e5a2ddce6bbb5ce45e46e208337da4d51fffe611e567fd32073d6439f6"
+        "sha256": "d38bd5e5a2ddce6bbb5ce45e46e208337da4d51fffe611e567fd32073d6439f6",
+        "signer": "Developer ID Application: Node.js Foundation (HX7739G8FX)"
       },
       "win-x64": {
         "file": "node-v26.13.0-win-x64.zip",
