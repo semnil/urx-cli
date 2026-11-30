@@ -96,6 +96,15 @@ describe("the addon transport", () => {
     expect(tickets.size).toBe(1000);
   });
 
+  it("resolve a delay once its time has passed, sending nothing (K36-9)", async () => {
+    const { connection, calls } = native();
+    const transport = new AddonTransport(connection);
+    const start = performance.now();
+    await transport.delay(30);
+    expect(performance.now() - start).toBeGreaterThanOrEqual(28);
+    expect(calls).toEqual([]);
+  });
+
   it("reject a request whose operation another transport created, sending nothing", async () => {
     const { connection, calls } = native();
     const transport = new AddonTransport(connection);

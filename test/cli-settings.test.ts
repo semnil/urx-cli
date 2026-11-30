@@ -657,7 +657,7 @@ describe("the sends and buses (F05-S, F05-B)", () => {
     expect(at.requests.slice(-4)).toEqual(guarded(value("723:0:1")));
   });
 
-  it("read and write a MIX type, and write a bus name only where its write is defined (F05-B-A)", async () => {
+  it("read and write a MIX type, and refuse a setting a bus does not have (F05-B-A)", async () => {
     const at = await unit({ parameters: { "587:0:2": 1, "333:0:0": "FX1" } });
     expect((await urx(["bus", "type", "get", "--bus", "mix-2"], at.listPort)).stdout).toMatch(/^bus mix-2: fixed \(observed/);
     // One write at the representative: the partner follows (F03-G).
@@ -669,8 +669,7 @@ describe("the sends and buses (F05-S, F05-B)", () => {
     expect((await urx(["bus", "name", "get", "--bus", "fx-1"], at.listPort)).stdout).toMatch(/^bus fx-1: "Reverb" \(observed/);
     const before = at.requests.length;
     for (const args of [
-      // MIX 1/2 names have no write (K36 phase 10), and STEREO has no Pan Link or type.
-      ["bus", "name", "set", "--bus", "mix-1", "--value", "Mon"],
+      // STEREO has no Pan Link or type.
       ["bus", "pan-link", "get", "--bus", "stereo"],
       ["bus", "type", "get", "--bus", "fx-1"],
     ]) {
@@ -678,6 +677,42 @@ describe("the sends and buses (F05-S, F05-B)", () => {
       expect(JSON.parse(result.stdout).error.code, args.join(" ")).toBe("unsupported_operation");
     }
     expect(parameterRequests(at.requests.slice(before))).toEqual([]);
+  });
+
+  it("write a MIX 1/2 name and color at the representative and then the partner instance, each a step (F05-B-A, O11)", async () => {
+    const at = await unit();
+    const name = await urx(["bus", "name", "set", "--bus", "mix-1", "--value", "Mon", "--json"], at.listPort);
+    expect(name.exit).toBe(0);
+    expect(JSON.parse(name.stdout).data.steps).toEqual(
+      ["instance-1", "instance-2"].map((component) => ({ setting: "bus.name", target: { bus: "mix-1" }, component, requested: "Mon", planned: "Mon", outcome: "accepted", error: null })),
+    );
+    const [regist, lock, , unregist] = guarded(value("584:0:0"));
+    expect(at.requests.slice(-5)).toEqual([regist, lock, value("584:0:0"), value("584:0:1"), unregist]);
+    expect((await urx(["bus", "color", "set", "--bus", "mix-2", "--value", "cyan"], at.listPort)).stdout).toBe("bus mix-2 instance-1: cyan accepted\nbus mix-2 instance-2: cyan accepted\n");
+    expect(at.requests.slice(-5)).toEqual([regist, lock, value("586:0:2"), value("586:0:3"), unregist]);
+    const dry = await urx(["bus", "name", "set", "--bus", "mix-2", "--value", "Mon", "--dry-run"], at.listPort);
+    expect(dry.stdout).toBe('bus mix-2 instance-1: "Mon" would be sent; nothing was sent (dry run)\nbus mix-2 instance-2: "Mon" would be sent; nothing was sent (dry run)\n');
+    expect(at.requests.slice(-1)).toEqual([unregist]);
+    expect(at.requests.filter((line) => line.includes("584:0:2") || line.includes("584:0:3"))).toEqual([]);
+  });
+
+  it("keep the representative's accepted write when the partner's is refused, with exit 6, and send no partner after a refused representative (O11, E1)", async () => {
+    const at = await unit({ writeResponses: { "/vd/parameters/584:0:3": 400 } });
+    const partial = await urx(["bus", "name", "set", "--bus", "mix-2", "--value", "Mon", "--json"], at.listPort);
+    expect(partial.exit).toBe(6);
+    const result = JSON.parse(partial.stdout);
+    expect(result.data.steps.map((step: { component: string; outcome: string; error: { code: string } | null }) => [step.component, step.outcome, step.error?.code ?? null])).toEqual([
+      ["instance-1", "accepted", null],
+      ["instance-2", "rejected", "device_rejected"],
+    ]);
+    expect(result.error.code).toBe("device_rejected");
+    await at.close();
+    peer = undefined;
+    const refused = await unit({ writeResponses: { "/vd/parameters/586:0:0": 400 } });
+    const first = await urx(["bus", "color", "set", "--bus", "mix-1", "--value", "red", "--json"], refused.listPort);
+    expect(first.exit).toBe(4);
+    expect(JSON.parse(first.stdout).data.steps.map((step: { outcome: string }) => step.outcome)).toEqual(["rejected", "not_sent"]);
+    expect(refused.requests.filter((line) => line.includes("586:0:1"))).toEqual([]);
   });
 
   it("refuse a bus token no rule names before looking for a device, and assign a channel to STEREO (F05-B-A)", async () => {
@@ -954,10 +989,9 @@ describe("the FX return parameters (F06-F, F06-V)", () => {
       ["send", "pan", "set", "--source", "channel-1", "--destination", "fx-1", "--value", "abc"],
       ["send", "on", "set", "--source", "mix-1", "--destination", "fx-1", "--value", "maybe"],
       ["bus", "pan-link", "set", "--bus", "stereo", "--value", "maybe"],
-      // A target every model reads but none writes (F03-G): a send tap to FX, a MIX color.
+      // A target every model reads but none writes (F03-G): a send tap to FX.
       ["send", "tap", "set", "--source", "channel-1", "--destination", "fx-1", "--value", "maybe"],
       ["send", "tap", "set", "--source", "channel-1", "--destination", "fx-1", "--value", "maybe", "--dry-run"],
-      ["bus", "color", "set", "--bus", "mix-1", "--value", "maybe"],
     ]) {
       const result = JSON.parse((await urx([...args, "--json"], at.listPort)).stdout);
       expect(result.error.code, args.join(" ")).toBe("unsupported_operation");
@@ -970,11 +1004,12 @@ describe("the FX return parameters (F06-F, F06-V)", () => {
       [...reverb, "set", "--bus", "fx-1", "--effect", "rev-x-hall", "--parameter", "hpf", "--value", "thru"],
       ["send", "pan", "set", "--source", "channel-1", "--destination", "mix-1", "--value", "abc"],
       ["bus", "pan-link", "set", "--bus", "mix-1", "--value", "maybe"],
-      // A write some model has: URX22's MIX on, a tap to a MIX, FX 1's color; and AUX's gain, whose value urx-device checks
-      // before its unbound write (F03-G).
+      // A write some model has: URX22's MIX on, a tap to a MIX, FX 1's and MIX 1's colors; and AUX's gain, whose value
+      // urx-device checks before its unbound write (F03-G).
       ["bus", "on", "set", "--bus", "mix-1", "--value", "maybe"],
       ["send", "tap", "set", "--source", "channel-1", "--destination", "mix-1", "--value", "maybe"],
       ["bus", "color", "set", "--bus", "fx-1", "--value", "maybe"],
+      ["bus", "color", "set", "--bus", "mix-1", "--value", "maybe"],
       ["source", "gain", "set", "--source", "aux", "--value", "abc"],
       // Sends to a MIX, which every model writes (F03-G).
       ["send", "on", "set", "--source", "fx-2", "--destination", "mix-2", "--value", "maybe"],

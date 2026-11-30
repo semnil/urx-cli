@@ -272,6 +272,111 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     expectAsRead(state(), values);
   });
 
+  it("reads every instance of a MIX 1/2 name and color, and writes one whose partner holds another value back as the unit stored it (ST-38)", async () => {
+    // The partner of MIX 1's name and of MIX 2's color hold another value than their representative.
+    const values: Record<string, number | string> = { ...fullUnit("URX22"), "584:0:1": "Partner", "586:0:3": 1 };
+    const { peer, state, writes } = await unit("URX22", values);
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    const record = result(run.stdout);
+    expect(run.exit).toBe(0);
+    expect(record.data).toMatchObject({ refused: false, restored: true, restore_lines: [], left_without_line: [] });
+    expect(itemOf(record, "bus.name", { bus: "mix-1" })).toMatchObject({ verdict: "round_tripped", stored: [{ kind: "text", value: values["584:0:0"] }, { kind: "text", value: "Partner" }] });
+    expect(itemOf(record, "bus.color", { bus: "mix-2" })).toMatchObject({ verdict: "round_tripped", stored: [{ kind: "numeric", value: String(values["586:0:2"]) }, { kind: "numeric", value: "1" }] });
+    // Where every instance holds the value read, the item is written back as any other.
+    expect(itemOf(record, "bus.name", { bus: "mix-2" })).toMatchObject({ verdict: "round_tripped", stored: null });
+    // Each instance is written its test value, then its own value back.
+    expect(writes.filter((write) => write.key === "584:0:1").map((write) => String(write.value)).at(-1)).toBe("Partner");
+    expect(writes.filter((write) => write.key === "586:0:3").map((write) => String(write.value)).at(-1)).toBe("1");
+    expectAsRead(state(), values);
+  });
+
+  it("leaves a MIX 1/2 name unwritten where its partner alone holds a preset, and writes everything else back (ST-30, ST-38)", async () => {
+    const values: Record<string, number | string> = { ...fullUnit("URX22"), "584:0:1": 3 };
+    const { peer, state } = await unit("URX22", values);
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(0);
+    const record = result(run.stdout);
+    expect(itemOf(record, "bus.name", { bus: "mix-1" })).toMatchObject({ verdict: "unrestorable", stored: [{ kind: "text", value: values["584:0:0"] }, { kind: "numeric", value: "3" }] });
+    expect(writesOf(peer.requests).filter((key) => key === "584:0:0" || key === "584:0:1")).toEqual([]);
+    expect(itemOf(record, "bus.name", { bus: "mix-2" })?.verdict).toBe("round_tripped");
+    expect(record.data).toMatchObject({ refused: false, restored: true, restore_lines: [], left_without_line: [] });
+    expectAsRead(state(), values);
+  });
+
+  it("finds at the end a MIX 1/2 name with a preset at either instance that another write changed, and lists it with no line (ST-30, ST-38)", async () => {
+    const link = keyOf("URX22", "channel.stereo-link", { channel: 1 }) as string;
+    // A preset at the representative or at the partner; the link's test write changes the other instance, with no notification.
+    for (const [preset, changed] of [
+      ["584:0:0", "584:0:1"],
+      ["584:0:1", "584:0:0"],
+    ] as const) {
+      const values: Record<string, number | string> = { ...fullUnit("URX22"), [preset]: 3 };
+      let linkWrites = 0;
+      const made = await unit("URX22", values, {
+        onWrite: (key, _value, parameters) => {
+          if (key === link && ++linkWrites === 1) (parameters as Map<string, number | string>).set(changed, "Changed");
+        },
+      });
+      const run = await urx(["self-test", "--json"], made.peer.listPort);
+      const record = result(run.stdout);
+      expect(writesOf(made.peer.requests).filter((key) => key === "584:0:0" || key === "584:0:1"), preset).toEqual([]);
+      expect(itemOf(record, "bus.name", { bus: "mix-1" })?.verdict, preset).toBe("not_restored");
+      expect(record.data.restored, preset).toBe(false);
+      expect((record.data.restore_lines as string[]).filter((line) => line.startsWith("bus name set --bus=mix-1 ")), preset).toEqual([]);
+      expect((record.data.left_without_line as { setting: string; target: unknown }[]).filter((each) => each.setting === "bus.name"), preset).toEqual([expect.objectContaining({ target: { bus: "mix-1" } })]);
+      await made.peer.close();
+    }
+  });
+
+  it("never writes, and does not take as restored, a MIX 1/2 name not every instance of which was read at the start (ST-38)", async () => {
+    const link = keyOf("URX22", "channel.stereo-link", { channel: 1 }) as string;
+    // The representative's read refused, or the partner's stored read, with a preset at the representative or text at both;
+    // the link's test write changes the partner, or nothing does.
+    for (const [refused, preset] of [
+      ["584:0:0", false],
+      ["584:0:1", true],
+      ["584:0:1", false],
+    ] as const) {
+      for (const change of [false, true]) {
+        const label = `${refused} ${preset ? "preset" : "text"} ${change ? "changed" : "kept"}`;
+        const values: Record<string, number | string> = { ...fullUnit("URX22"), ...(preset ? { "584:0:0": 3 } : {}) };
+        let linkWrites = 0;
+        const made = await unit("URX22", values, {
+          readSequences: { [`/vd/parameters/${refused}`]: [{ code: 404 }, null] },
+          onWrite: (key, _value, parameters) => {
+            if (change && key === link && ++linkWrites === 1) (parameters as Map<string, number | string>).set("584:0:1", "Changed");
+          },
+        });
+        const record = result((await urx(["self-test", "--json"], made.peer.listPort)).stdout);
+        expect(record.error, label).toBeNull();
+        expect(writesOf(made.peer.requests).filter((key) => key === "584:0:0" || key === "584:0:1"), label).toEqual([]);
+        expect(record.data.restored, label).toBe(false);
+        expect((record.data.restore_lines as string[]).filter((line) => line.startsWith("bus name set --bus=mix-1 ")), label).toEqual([]);
+        expect((record.data.left_without_line as { setting: string; target: unknown }[]).filter((each) => each.setting === "bus.name"), label).toEqual([expect.objectContaining({ target: { bus: "mix-1" } })]);
+        await made.peer.close();
+      }
+    }
+  });
+
+  it("reads every instance of a MIX 1/2 name and color after each write, so a partner storing another value is found (ST-38)", async () => {
+    // The partner of MIX 1's color stores 5 for its test write; of MIX 2's, for its write back.
+    for (const [key, write, verdict] of [
+      ["586:0:1", 1, "mismatch"],
+      ["586:0:3", 2, "restore_mismatch"],
+    ] as const) {
+      const values: Record<string, number | string> = fullUnit("URX22");
+      let writes = 0;
+      const made = await unit("URX22", values, { storeWrite: (path) => (path.endsWith(`/${key}`) && ++writes === write ? 5 : undefined) });
+      const run = await urx(["self-test", "--json"], made.peer.listPort);
+      const record = result(run.stdout);
+      expect(itemOf(record, "bus.color", { bus: key === "586:0:1" ? "mix-1" : "mix-2" })?.verdict, key).toBe(verdict);
+      // The second write back puts the partner back, and the end reads it so.
+      expect(record.data, key).toMatchObject({ restored: true });
+      expectAsRead(made.state(), values);
+      await made.peer.close();
+    }
+  });
+
   it("floors only settings on a grid, at every target on every model", async () => {
     const { targetRuleOf } = await import("../src/values.js");
     for (const model of ["URX22", "URX44", "URX44V"] as const) {

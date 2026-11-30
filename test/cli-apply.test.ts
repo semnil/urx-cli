@@ -105,7 +105,13 @@ describe("a settings file applied to the connected device (F18-M-A, K36, O11)", 
     expect(at.requests.indexOf(`<id-a> get ${LOCK}`)).toBeLessThan(at.requests.indexOf(`<id-a> get ${RATE}`));
     // No clock write (L3), and one write a step.
     expect(writesOf(at.requests).filter((request) => request.includes("/766:"))).toEqual([]);
-    expect(at.requests.slice(-2)).toEqual([`<id-a> post ${RATE}?operation=unregist`, `<id-a> post ${LOCK}?operation=unregist`]);
+    // The rate, and each address whose announcement a later step waits for (K36-9), are watched in one subscription,
+    // released after the last write, before the guard.
+    const watched = at.requests.filter((request) => request.endsWith("?operation=regist")).slice(1);
+    expect(watched[0]).toBe(`<id-a> post ${RATE}?operation=regist`);
+    expect(watched.length).toBeGreaterThan(1);
+    const released = [...watched.map((request) => request.replace("?operation=regist", "?operation=unregist")), `<id-a> post ${LOCK}?operation=unregist`];
+    expect(at.requests.slice(-released.length)).toEqual(released);
   }, 60_000);
 
   it("refuse a file whose sample rate is not the device's before any write (L3)", async () => {
@@ -278,6 +284,19 @@ describe("the Insert-FX parameters an import applies (F18-X-A, F18-N-A)", () => 
         expect(sent.endsWith(unitText) || (rule?.unit === "ratio" && sent === "inf"), `${labelOf(step)}: ${sent}`).toBe(true);
       }
     }
+  }, 60_000);
+
+  it("name the instance of each step of a MIX 1/2 name and color, written at both instances (O11)", async () => {
+    const params = currentOf("URX44", SELECTED);
+    const bytes = fileBytes(chunkBytes("CURRENT", params));
+    const at = await unit("URX44", deviceValuesOf(params));
+    const [result] = records((await urx(["settings", "apply", file(bytes), "--json", "--dry-run"], at.listPort)).stdout);
+    const steps = (result?.data.steps as { setting: string; target: { bus?: string }; component: string | null }[]).filter((step) => step.component?.startsWith("instance-") === true);
+    expect(steps.map((step) => `${step.setting} ${step.target.bus} ${step.component}`).sort()).toEqual(
+      ["bus.name", "bus.color"].flatMap((setting) => ["mix-1", "mix-2"].flatMap((bus) => ["instance-1", "instance-2"].map((component) => `${setting} ${bus} ${component}`))).sort(),
+    );
+    const lines = (await urx(["settings", "apply", file(bytes), "--dry-run"], at.listPort)).stdout.split("\n");
+    for (const component of ["instance-1", "instance-2"]) expect(lines.filter((line) => line.includes(` ${component}: would send `))).toHaveLength(4);
   }, 60_000);
 
   it("name each omitted parameter's band, with the Multi-band compressor's 1-knob on", async () => {

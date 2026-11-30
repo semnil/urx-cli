@@ -229,7 +229,8 @@ export class ApplyCommand {
     // The file does not record the model it came from (F18-M-A).
     yield `settings apply: ${steps.length} writes planned from the file's CURRENT values, read for the connected ${model}; the file does not record which model saved it\n`;
     for (const [index, step] of steps.entries()) {
-      const label = settingLabel(step.setting, step.target);
+      // A step of a write of more than one required instance names its component (O11): a MIX 1/2 name's or color's instance.
+      const label = step.component === null ? settingLabel(step.setting, step.target) : `${settingLabel(step.setting, step.target)} ${step.component}`;
       const asked = step.planned === null || sameValue(step.requested, step.planned) ? "" : ` (requested ${shown(step.setting, step.target, step.requested)})`;
       const value = shown(step.setting, step.target, step.planned ?? step.requested);
       if (this.dryRun && step.error !== null) yield `${label}: the preview of ${value} failed (${step.error})${asked}\n`;
@@ -243,7 +244,7 @@ export class ApplyCommand {
       else if (step.outcome === "uncertain") yield `${label}: whether the device received and accepted ${value} is unknown${asked}\n`;
       else yield `${label}: ${value} not sent${asked}\n`;
     }
-    for (const omission of plan.omissions) yield `${settingLabel(omission.setting, omission.target)}: not applied (${omission.reason})\n`;
+    for (const omission of plan.omissions) yield `${settingLabel(omission.setting, omission.target)}${omission.component === null ? "" : ` ${omission.component}`}: not applied (${omission.reason})\n`;
     const count = (outcome: string) => steps.filter((step) => step.outcome === outcome).length;
     const checked = steps.filter((step, index) => index < reached && step.error === null).length;
     yield this.dryRun

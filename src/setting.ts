@@ -581,6 +581,13 @@ export class SettingCommand {
       // A dry run whose guard or prerequisites passed has its verified plan; one that did not stopped before any step.
       return knobResult(base, verb, dryRun, error, reading, this.#failedComponent, written, this.#stepError, plan !== null, (plan as VerifiedPlan<unknown> | null)?.unverified ?? [], where);
     }
+    const unverified = (plan as VerifiedPlan<unknown> | null)?.unverified ?? [];
+    const written = (plan ?? this.#progress ?? this.#intended) as { requested: unknown; planned: unknown; outcome?: string; steps?: readonly CompositeStep[] } | null;
+    // A write of more than one required instance, as a MIX 1/2 name or color, is its steps in order (O11).
+    if (verb === "set" && written?.steps !== undefined) {
+      const shown = { json: present, text: (value: unknown) => valueText(rule as Parameters<typeof valueText>[0], value) };
+      return compositeWrite(base, binding.setting, dryRun, error, written.steps, this.#stepError, plan !== null, unverified, where, shown);
+    }
     if (verb === "get") {
       // A value read before a later failure, such as a failed close, is still the result's.
       const data = { ...base, reading: reading === null ? null : readingJson(false, present, reading) };
@@ -593,9 +600,7 @@ export class SettingCommand {
       isSupported(rule) && !this.#unread
         ? present(value)
         : ((this.#fx ? agreedJson(effectCandidateRules(binding.setting, this.#effect, this.#parameter), givenValue) : isSupported(rule) ? agreedJson([rule], givenValue) : bandRequestedJson(binding, givenValue)) ?? null);
-    const written = (plan ?? this.#progress ?? this.#intended) as { requested: unknown; planned: unknown; outcome?: string } | null;
     const outcome = dryRun ? "not_sent" : (written?.outcome ?? "not_sent");
-    const unverified = (plan as VerifiedPlan<unknown> | null)?.unverified ?? [];
     const data = {
       ...base,
       requested: shownRequested(written?.requested ?? this.#requested),
@@ -623,16 +628,16 @@ export class SettingCommand {
 
   /**
    * The exit code of a failed result: a write sent without a confirmed answer is uncertain acceptance (E1); a
-   * composite write with an accepted step before its failure is a partial success (O11), apart from an
-   * interruption, which keeps its own code.
+   * composite write (a knob assignment, or a write of more than one required instance) with an accepted step
+   * before its failure is a partial success (O11), apart from an interruption, which keeps its own code.
    */
   exit(error: ResultError): number {
-    const knob = this.knob;
     const progress = this.#progress;
+    // Only a composite write has steps.
     const steps = ((progress ?? this.#plan) as { steps?: readonly CompositeStep[] } | null)?.steps ?? [];
     // Every step accepted is no partial success: a later failure, such as the lock's release, keeps its own code.
-    if (knob && error.code !== "interrupted" && steps.some((step) => step.outcome === "accepted") && steps.some((step) => step.outcome !== "accepted")) return EXIT.partial;
-    if (knob && steps.some((step) => step.outcome === "uncertain")) return error.code === "interrupted" ? baseExitCode(error.code) : EXIT.uncertain;
+    if (error.code !== "interrupted" && steps.some((step) => step.outcome === "accepted") && steps.some((step) => step.outcome !== "accepted")) return EXIT.partial;
+    if (steps.some((step) => step.outcome === "uncertain")) return error.code === "interrupted" ? baseExitCode(error.code) : EXIT.uncertain;
     return (progress as WriteProgress<unknown> | null)?.outcome === "uncertain" ? EXIT.uncertain : baseExitCode(error.code);
   }
 
@@ -693,7 +698,28 @@ export function knobResult(
     const human = reading === null ? null : readingLines(true, undefined, where, reading, "");
     return { data: { ...base, reading: shown, failed_component: failedComponent }, human };
   }
-  const steps = written?.steps ?? [];
+  const shown = { json: (value: unknown) => value, text: (value: unknown) => quoted(String(value)) };
+  return compositeWrite(base, "knob.assignment", dryRun, error, written?.steps ?? [], stepError, verified, unverified, where, shown);
+}
+
+/**
+ * A composite write's result (O11): a knob assignment's three steps, or each
+ * required instance of a write of more than one, in order, the failure on
+ * the step it stopped at. `shown` gives a step's value for JSON and for a
+ * person.
+ */
+function compositeWrite(
+  base: Record<string, unknown>,
+  setting: string,
+  dryRun: boolean,
+  error: ResultError | null,
+  steps: readonly CompositeStep[],
+  stepError: ResultError | null,
+  verified: boolean,
+  unverified: readonly string[],
+  where: string,
+  shown: { readonly json: (value: unknown) => unknown; readonly text: (value: unknown) => string },
+): { data: Readonly<Record<string, unknown>>; human: string | null } {
   // A dry run that stopped before its verified plan, as at a locked Console Lock, could not have started a step.
   const previewed = dryRun && (error === null || verified);
   // The step the failure stopped at: one the device refused or left uncertain, or one whose write failed of its own before
@@ -705,18 +731,18 @@ export function knobResult(
   const failed = unsent ? steps.findIndex((step) => step.outcome === "not_sent") : sent;
   const stopped = failed >= 0 || error === null || previewed || error.code === "interrupted" ? failed : steps.findIndex((step) => step.outcome === "not_sent");
   const items = steps.map((step, i) => ({
-    setting: "knob.assignment",
+    setting,
     target: base.target,
     component: step.component,
-    requested: step.requested,
-    planned: step.planned,
+    requested: shown.json(step.requested),
+    planned: shown.json(step.planned),
     outcome: dryRun ? "not_sent" : step.outcome,
     error: i === stopped && error !== null ? (i === failed ? (stepError ?? error) : error) : null,
   }));
   const data = { ...base, steps: items, ...(dryRun ? { unverified: unverified.map((code) => ({ code, message: UNVERIFIED, step: null })) } : {}) };
   const said = (outcome: string) =>
     previewed ? "would be sent; nothing was sent (dry run)" : outcome === "accepted" ? "accepted" : outcome === "rejected" ? "rejected by the device" : outcome === "uncertain" ? "whether the device received and accepted it is unknown" : "not sent";
-  const human = items.length === 0 ? null : items.map((item) => `${where} ${item.component}: ${quoted(String(item.planned))} ${said(item.outcome)}\n`).join("");
+  const human = items.length === 0 ? null : steps.map((step, i) => `${where} ${step.component}: ${shown.text(step.planned)} ${said(items[i]?.outcome as string)}\n`).join("");
   return { data, human };
 }
 

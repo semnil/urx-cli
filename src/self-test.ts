@@ -39,6 +39,7 @@ import {
   targetsOf,
   validateSetting,
   writeAddressesOf,
+  writeComponentsOf,
   writeSetting,
   writeStoredValues,
   type OperationFailure,
@@ -158,6 +159,8 @@ interface Item {
   readAt?: number;
   /** Whether its last read after a write or a notification failed, so the value the unit holds is not known. */
   unknown?: boolean;
+  /** Whether it is a write of more than one required instance not every instance of which was read at the start: never written, and not confirmed at the end (ST-38). */
+  unconfirmable?: boolean;
   /** The count of writes the run had sent when it was last read. */
   readSent?: number;
   /** The read at the end of a run that wrote everything back (ST-19). */
@@ -409,13 +412,19 @@ function componentsOf(value: unknown): readonly unknown[] | undefined {
 
 /**
  * The keys of the addresses a write from `from` to `to` changes: a knob's
- * components that take another string (from its strings or as stored), or
- * every address of the item.
+ * components that take another string (from its strings or as stored), the
+ * instances of a write of more than one (O11) whose value as stored, read
+ * through `instance`, is not the other side's value (ST-38), or every
+ * address of the item.
  */
-function changedKeys(item: Item, from: unknown, to: unknown): readonly string[] {
+function changedKeys(item: Item, from: unknown, to: unknown, instance?: (stored: StoredValue) => unknown): readonly string[] {
   const keys = item.keys as readonly string[];
   const before = componentsOf(from);
   const after = componentsOf(to);
+  if (instance !== undefined && keys.length > 1 && isStored(from) !== isStored(to)) {
+    const [stored, plain] = isStored(from) ? [from, to] : [to as Stored, from];
+    if (stored.stored.length === keys.length) return keys.filter((_, index) => !same(instance(stored.stored[index] as StoredValue), plain));
+  }
   if (before === undefined || after === undefined || before.length !== keys.length || after.length !== keys.length) return keys;
   return keys.filter((_, index) => before[index] !== after[index]);
 }
@@ -560,9 +569,27 @@ class SelfTestCommand {
     return { failure };
   }
 
-  /** An item's read after its write back: as stored where it is written back so, through its setting's read otherwise. */
-  #readBackOf(run: CommandRun, context: OperationContext, phase: PhaseName, item: Item): Promise<ReadOutcome> {
+  /**
+   * An item's read after a write: every instance of a write of more than one, as stored (ST-38); as stored where it is
+   * written back so (ST-29); through its setting's read otherwise.
+   */
+  async #readBackOf(run: CommandRun, context: OperationContext, phase: PhaseName, item: Item): Promise<ReadOutcome> {
+    if (this.#instances(item) > 1) {
+      const read = await this.#readStored(run, context, phase, item);
+      return read === null || !("value" in read) ? read : { value: this.#instancesValue(item, read.value as Stored) };
+    }
     return isStored(item.restoreValue) ? this.#readStored(run, context, phase, item) : this.#read(run, context, phase, item.setting, item.target);
+  }
+
+  /**
+   * The instances of a write of more than one as read (ST-38): the value they all hold, as its setting's read reads it, or
+   * where they differ, or one does not decode, the values as stored, which no single value equals.
+   */
+  #instancesValue(item: Item, stored: Stored): unknown {
+    const values = stored.stored.map((each) => this.#decode(item, each));
+    const first = values[0];
+    const agree = first !== undefined && values.every((each) => each !== undefined && same(writeValueOf(item, each), writeValueOf(item, first)));
+    return agree ? first : stored;
   }
 
   /**
@@ -616,6 +643,7 @@ class SelfTestCommand {
       if ("failure" in read) {
         item.verdict = read.failure.code === "precondition_failed" ? "not_applicable" : read.failure.code === "unsupported_operation" ? "excluded" : "unread";
         item.unknown = item.verdict === "unread";
+        item.unconfirmable = item.verdict === "unread" && this.#instances(item) > 1;
         continue;
       }
       item.captured = read.value;
@@ -661,6 +689,8 @@ class SelfTestCommand {
   async #check(run: CommandRun, context: OperationContext, items: readonly Item[]): Promise<boolean> {
     this.#byKey = new Map(items.map((item) => [`${item.setting} ${JSON.stringify(item.target)}`, item]));
     const unwritable: Item[] = [];
+    // Those read as stored only for their instances: their own write gives back the value read (ST-38).
+    const exact = new Set<Item>();
     for (const item of items) {
       if (item.verdict !== null) continue;
       if (this.#held(item)) {
@@ -668,13 +698,25 @@ class SelfTestCommand {
         continue;
       }
       if (item.rule?.kind === "name" && (item.captured as { readonly kind?: string } | undefined)?.kind === "preset") {
+        // A write of more than one required instance: every instance is read as stored below, kept to compare at the end (ST-38).
+        if (this.#instances(item) > 1) {
+          exact.add(item);
+          unwritable.push(item);
+          continue;
+        }
         item.verdict = "unrestorable";
         item.preset = true;
         continue;
       }
       const back = await this.#plan(context, item, item.restoreValue);
       if ("planned" in back) {
+        // A write of more than one required instance (a MIX 1/2 name or color, O11) sends the value read at the
+        // representative to every instance: the others are read as stored too, as one may hold another value (ST-38).
         if (!same(back.planned, item.restoreValue)) unwritable.push(item);
+        else if (this.#instances(item) > 1) {
+          exact.add(item);
+          unwritable.push(item);
+        }
       } else if (back.code === "precondition_failed") item.verdict = "not_applicable";
       else if (back.code === "unsupported_operation" && !(await this.#writable(context, item))) item.verdict = "excluded";
       else unwritable.push(item);
@@ -686,9 +728,23 @@ class SelfTestCommand {
       if ("failure" in read) {
         item.verdict = "unread";
         item.unknown = true;
+        item.unconfirmable = exact.has(item);
         continue;
       }
       const stored = read.value as Stored;
+      // A name an instance holds as a preset, which no write gives back, is never written, as one read so (ST-30, ST-38).
+      if (exact.has(item) && item.rule?.kind === "name" && stored.stored.some((each) => (this.#decode(item, each) as { readonly kind?: string } | undefined)?.kind !== "text")) {
+        item.unwritable = false;
+        item.verdict = "unrestorable";
+        item.preset = true;
+        item.stored = stored.stored;
+        continue;
+      }
+      // Every instance holding the value first read, which its own write gives back to each: an item like any other (ST-38).
+      if (exact.has(item) && stored.stored.every((each) => same(writeValueOf(item, this.#decode(item, each)), readValueOf(item)))) {
+        item.unwritable = false;
+        continue;
+      }
       // The value as stored is the value first read only where the setting's own read reads it so: one that changed between
       // the two reads, or that no write back takes (a name held as a preset), is not known (ST-29).
       if (!same(writeValueOf(item, this.#shown(item, stored)), readValueOf(item))) {
@@ -916,7 +972,7 @@ class SelfTestCommand {
         if (heard.index >= stored.length) return { known: false };
         stored[heard.index] = heard.stored;
       }
-      const changed = new Set(changing.flatMap((each) => changedKeys(item, observation.value, each.value)));
+      const changed = new Set(changing.flatMap((each) => changedKeys(item, observation.value, each.value, this.#instanceValue(item))));
       const confirmed = write === undefined || [...changed].every((key) => newer.some((heard) => heard.key === key));
       return confirmed ? { known: true, value: { stored } } : { known: false };
     }
@@ -930,7 +986,7 @@ class SelfTestCommand {
         triple[name] = heard.stored.value;
       }
       // Each component the writes change is confirmed by a notification of it after the last of them.
-      const changed = new Set(changing.flatMap((each) => changedKeys(item, observation.value, each.value)));
+      const changed = new Set(changing.flatMap((each) => changedKeys(item, observation.value, each.value, this.#instanceValue(item))));
       const confirmed = write === undefined || [...changed].every((key) => newer.some((heard) => heard.key === key));
       return confirmed ? { known: true, value: triple } : { known: false };
     }
@@ -1068,7 +1124,7 @@ class SelfTestCommand {
       if ("planned" in write) {
         if (testing) item.written = true;
         if (!same(write.planned, before)) {
-          const keys = changedKeys(item, before, write.planned);
+          const keys = changedKeys(item, before, write.planned, this.#instanceValue(item));
           // A write back as stored that changes none of the strings the item holds changes nothing to hear from.
           if (keys.length > 0 || componentsOf(before) === undefined) pending.owed.set(item, keys);
         }
@@ -1146,7 +1202,8 @@ class SelfTestCommand {
     for (const item of sent) {
       const before = this.#notified;
       const at = ++this.#clock;
-      const read = testing ? await this.#read(run, context, phase, item.setting, item.target) : await this.#readBackOf(run, context, phase, item);
+      // A test write is read through its setting's read, but every instance of a write of more than one (ST-38).
+      const read = testing && this.#instances(item) < 2 ? await this.#read(run, context, phase, item.setting, item.target) : await this.#readBackOf(run, context, phase, item);
       if (read === null) return false;
       item.readAt = before;
       item.readSent = this.#sent;
@@ -1292,7 +1349,8 @@ class SelfTestCommand {
     this.#writing = true;
     // Silence first, each level or gain read back at its lowest value before anything that can make a sound is written.
     if (!(await this.#phase(run, context, "silence", silence, "test"))) return;
-    const owedBack = (item: Item) => item.written || this.#unrestored(item);
+    // A write of more than one required instance not all read at the start is never written, its instances not known (ST-38).
+    const owedBack = (item: Item) => item.unconfirmable !== true && (item.written || this.#unrestored(item));
     this.#silence = silence;
     if (!this.#winding && (!silence.every((item) => item.written && item.verdict === null) || !this.#floored())) {
       if (!(await this.#phase(run, context, "unsilence", silence.filter(owedBack), "back"))) return;
@@ -1355,7 +1413,8 @@ class SelfTestCommand {
     for (const item of this.#items) {
       // A name held as a preset is read again as it is, never written: a change another write made is found (ST-30).
       if (item.preset === true) {
-        const read = await this.#read(run, context, "verify", item.setting, item.target);
+        // Every instance of a write of more than one, as stored (ST-38).
+        const read = item.stored === undefined ? await this.#read(run, context, "verify", item.setting, item.target) : await this.#readStored(run, context, "verify", item);
         if (read === null) return false;
         item.finalRead = "value" in read ? read.value : undefined;
         item.finalUnread = !("value" in read);
@@ -1392,7 +1451,9 @@ class SelfTestCommand {
     if (item.verdict === "uncertain") return "unknown";
     // A read the unit refused at the end leaves the item not known: a notification may have come before the write it follows.
     if (item.finalUnread === true) return "unknown";
-    if (item.preset === true) return item.finalRead === undefined || JSON.stringify(item.finalRead) === JSON.stringify(item.captured) ? "kept" : "changed";
+    if (item.preset === true) return item.finalRead === undefined || JSON.stringify(item.finalRead) === JSON.stringify(item.stored === undefined ? item.captured : { stored: item.stored }) ? "kept" : "changed";
+    // Every instance of a write of more than one not read at the start: what it holds at the end cannot be compared (ST-38).
+    if (item.unconfirmable === true) return "unknown";
     if (item.restoreValue === undefined || item.observation === undefined) return "kept";
     const latest = this.#latest(item);
     return !latest.known ? "unknown" : same(latest.value, item.restoreValue) ? "kept" : "changed";
@@ -1569,7 +1630,8 @@ class SelfTestCommand {
 
   /** Whether a restore line can write the item: a value read that its write gives back, of a setting the run writes. */
   #lineable(item: Item): boolean {
-    return item.restoreValue !== undefined && item.cls !== "excluded" && item.verdict !== "excluded" && item.verdict !== "unrestorable";
+    // A name any instance holds as a preset has no line, whatever its verdict became: no write gives a preset back (ST-30, ST-38).
+    return item.restoreValue !== undefined && item.preset !== true && item.unconfirmable !== true && item.cls !== "excluded" && item.verdict !== "excluded" && item.verdict !== "unrestorable";
   }
 
   /** `items` with the silence items moved last. */
@@ -1605,8 +1667,23 @@ class SelfTestCommand {
   #shown(item: Item, value: unknown): unknown {
     if (!isStored(value)) return value;
     if (item.setting === "knob.assignment") return Object.fromEntries(KNOB.components.map((component, index) => [component.name, value.stored[index]?.value]));
+    // A write of more than one required instance shows the representative's value, the one its read reads (ST-38).
     const first = value.stored[0];
-    return value.stored.length === 1 && first !== undefined ? this.#decode(item, first) : undefined;
+    return first !== undefined && (value.stored.length === 1 || this.#instances(item) === value.stored.length) ? this.#decode(item, first) : undefined;
+  }
+
+  /** An instance's value as stored, in the form its write takes, for a write of more than one required instance (ST-38). */
+  #instanceValue(item: Item): ((stored: StoredValue) => unknown) | undefined {
+    return this.#instances(item) > 1 ? (stored) => writeValueOf(item, this.#decode(item, stored)) : undefined;
+  }
+
+  /** The number of required instances an item's write sends to (O11): 0 for one write, or where the model writes none. */
+  #instances(item: Item): number {
+    try {
+      return writeComponentsOf(this.#model, item.setting, item.target).length;
+    } catch {
+      return 0;
+    }
   }
 
   /** A value in the result's JSON (O6, O10); null where there is none. */
@@ -1662,7 +1739,7 @@ class SelfTestCommand {
       left_without_line: [] as unknown[],
     };
     // No line writes back a value its own write cannot give back, nor a name held as a preset.
-    const unlined = [...restoring.filter((item) => item.unwritable === true), ...left.filter((item) => item.preset === true)];
+    const unlined = [...restoring.filter((item) => item.unwritable === true), ...left.filter((item) => item.preset === true || item.unconfirmable === true)];
     data.left_without_line = unlined.map((item) => ({ setting: item.setting, target: item.target, captured: this.#json(item, item.captured), stored: item.stored ?? null }));
     return { data, human: device === null || !this.#ran ? null : this.#human(device, counts, data.restore_lines, unlined, error) };
   }
