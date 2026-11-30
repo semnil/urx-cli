@@ -159,6 +159,8 @@ interface Item {
   readAt?: number;
   /** Whether its last read after a write or a notification failed, so the value the unit holds is not known. */
   unknown?: boolean;
+  /** The event count at which a Ctrl+C ended the reads after the side-effect round trips before this item was read again (ST-32, ST-35). */
+  skippedSince?: number;
   /** Whether it is a write of more than one required instance not every instance of which was read at the start: never written, and not confirmed at the end (ST-38). */
   unconfirmable?: boolean;
   /** The count of writes the run had sent when it was last read. */
@@ -870,16 +872,27 @@ class SelfTestCommand {
 
   /**
    * Each item to test read once more before its test write (ST-35, ST-36): one it cannot read is `unread`, not tested,
-   * and not known since. False where the run stopped.
+   * and not known since. False where the run stopped: then the item whose read was under way and every item not read
+   * yet are not known either, as a side-effect write may have changed them with no notification, and are listed.
    */
   async #reread(run: CommandRun, context: OperationContext, items: readonly Item[], phase: PhaseName): Promise<boolean> {
-    for (const item of items) {
-      if (this.#winding) break;
+    for (const [index, item] of items.entries()) {
+      // After the first Ctrl+C the reads stop and the run writes everything back: the items not read again are marked, and
+      // taken as not known at the end unless the final read or a notification after the mark tells what they hold
+      // (ST-32, ST-35). The mark leaves the write backs as they were: it asks for no write.
+      if (this.#winding) {
+        const at = ++this.#clock;
+        for (const each of items.slice(index)) each.skippedSince = at;
+        break;
+      }
       // A notification that arrives while the read is answered is newer than the read.
       const before = this.#notified;
       const at = ++this.#clock;
       const read = await this.#readBackOf(run, context, phase, item);
-      if (read === null) return false;
+      if (read === null) {
+        this.#notKnown(items.slice(index), at);
+        return false;
+      }
       item.readAt = before;
       item.readSent = this.#sent;
       if (!("value" in read)) {
@@ -892,6 +905,18 @@ class SelfTestCommand {
       this.#observe(item, at, read.value);
     }
     return true;
+  }
+
+  /**
+   * `items` not known since `at` (ST-35): a side-effect write may have changed each with no notification, and the run
+   * stopped before reading it again, so each is listed after the stop.
+   */
+  #notKnown(items: readonly Item[], at: number): void {
+    for (const item of items) {
+      item.verdict ??= "unread";
+      item.unknown = true;
+      item.unknownSince = at;
+    }
   }
 
   /**
@@ -1362,22 +1387,26 @@ class SelfTestCommand {
       // its send boundary, after any read its write makes first.
       context.guardWrites(this.#floorGuard());
       this.#floorArmed = true;
-      // Then each side-effect item's own round trip; then every other test write.
+      // Then each side-effect item's own round trip; then every other test write. A stop once a round trip wrote anything
+      // leaves every item to test not known, as the reads after the round trips would have read it again (ST-35).
+      const stopped = () => {
+        if (sideEffects.some((each) => each.written)) this.#notKnown(plain, ++this.#clock);
+      };
       for (const item of sideEffects) {
         if (this.#winding) break;
         // A CUE setting another CUE write may have cleared is read again first, so its round trip plans from what it holds (ST-36).
-        if (item.unknownSince !== undefined && !this.#latest(item).known && !(await this.#reread(run, context, [item], "side_effects"))) return;
+        if (item.unknownSince !== undefined && !this.#latest(item).known && !(await this.#reread(run, context, [item], "side_effects"))) return stopped();
         item.roundTripFrom = this.#notified;
-        if (!(await this.#phase(run, context, "side_effects", [item], "test"))) return;
+        if (!(await this.#phase(run, context, "side_effects", [item], "test"))) return stopped();
         // A test write the unit refused changed nothing to write back; one sent writes its item back even after a Ctrl+C.
         const back = this.#notified;
-        if (item.written && !(await this.#phase(run, context, "side_effects", [item], "back"))) return;
+        if (item.written && !(await this.#phase(run, context, "side_effects", [item], "back"))) return stopped();
         item.affects = this.#notifiedSince(item);
         item.affectsBack = item.written ? this.#notifiedSince(item, back) : [];
       }
       // A side-effect round trip can change another item natively with no notification (ST-35): once one wrote anything,
       // each item to test is read again, so its test write plans from what it holds.
-      if (this.#traffic.side_effects.writes > 0 && !(await this.#reread(run, context, plain, "test"))) return;
+      if (sideEffects.some((each) => each.written) && !(await this.#reread(run, context, plain, "test"))) return;
       if (!(await this.#phase(run, context, "test", plain, "test"))) return;
       this.#floorArmed = false;
     }
@@ -1648,6 +1677,9 @@ class SelfTestCommand {
    */
   #settle(): void {
     for (const item of this.#items) {
+      // An item a Ctrl+C left not read again is not known from the mark on, unless something later tells it (ST-35). It has
+      // no other mark: only the reads after the side-effect round trips mark one, an item to test, never a CUE setting.
+      if (item.skippedSince !== undefined) item.unknownSince = item.skippedSince;
       if (item.verdict === "uncertain") continue;
       // An item the unit refused to read at the end is unconfirmed, whatever it was found before (ST-33); otherwise a write
       // back read as another value keeps that finding, any other item left changed is not restored, and one whose value is
