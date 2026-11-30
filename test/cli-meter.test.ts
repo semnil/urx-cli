@@ -145,6 +145,24 @@ describe("a meter watch (F10-M-A, M6–M8, O15)", () => {
     expect(at.requests.filter((line) => line.includes("/vd/parameters/"))).toEqual([]);
   });
 
+  it("take a reading that arrives before the registration is answered, and time that side from it (M8)", async () => {
+    // The registration's reply is held while the first reading arrives, so the side has a reading when the watch starts.
+    const at = await unit({ holdRegistrations: true });
+    const interrupt = interrupts();
+    const stdout = output();
+    const pending = urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--json"], at.listPort, { interrupts: interrupt, stdout });
+    await until(() => expect(registered(at, "/vd/meters/115:0")).toEqual(["regist"]));
+    at.notify("<id-a>", "/vd/meters/115:0", -125);
+    at.answerHeld();
+    await until(() => expect(rows(stdout)).toBe(1));
+    at.notify("<id-a>", "/vd/meters/115:0", -100);
+    await until(() => expect(rows(stdout)).toBe(2));
+    interrupt.send();
+    const result = await pending;
+    expect(result.exit).toBe(130);
+    expect(records(result.stdout).map((line) => line.data.reading?.value ?? null)).toEqual([-12.5, -10, null]);
+  });
+
   it("start a stereo point once both sides have a reading, then write a row only once both have a new one, a lone new side omitted at the end", async () => {
     const at = await unit();
     const interrupt = interrupts();
