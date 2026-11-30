@@ -733,6 +733,35 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     expect(result(locked.stdout).data).toMatchObject({ restored: false, restore_lines: [] });
   });
 
+  it("stops at a Console Lock while the levels are written back, with nothing more written", async () => {
+    const silence = keysOf("URX22", SILENCE_SETTINGS);
+    const posts = new Map<string, number>();
+    let held = "";
+    const { peer } = await unit("URX22", fullUnit("URX22"), {
+      // The first level's write back (its second write) is held; the unit locks meanwhile.
+      holdIf: (method, key) => {
+        if (method !== "post" || !silence.has(key)) return false;
+        posts.set(key, (posts.get(key) ?? 0) + 1);
+        if (held !== "" || posts.get(key) !== 2) return false;
+        held = key;
+        setTimeout(() => {
+          peer?.notify("<id-a>", LOCK, 1);
+          setTimeout(() => peer?.answerHeld(), 100);
+        }, 0);
+        return true;
+      },
+    });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(held).not.toBe("");
+    // Writes were accepted before the lock stopped the run: a partial success (E1).
+    expect(run.exit).toBe(6);
+    const record = result(run.stdout);
+    expect(record.error?.code).toBe("precondition_failed");
+    expect(record.data).toMatchObject({ restored: false });
+    // No other level was written back after the held one.
+    expect([...posts.entries()].filter(([key, count]) => key !== held && count > 1)).toEqual([]);
+  });
+
   it("takes an item a second write back changed without a notification as not known where its read after that is refused", async () => {
     const values = fullUnit("URX22");
     const link = keyOf("URX22", "channel.stereo-link", { channel: 1 }) as string;
@@ -1176,6 +1205,29 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     const wet = result((await urx(["self-test", "--json"], peer.listPort)).stdout);
     const reads = (record: ReturnType<typeof result>, phase: string) => (record.data.phases as { phase: string; reads: number }[]).find((each) => each.phase === phase)?.reads;
     for (const phase of ["side_effects", "test"]) expect(reads(dry, phase), phase).toBe(reads(wet, phase));
+  });
+
+  it("round-trips an input's HI-Z and Clip Safe on their own, as each can change the input's gain (ST-37)", async () => {
+    const values = fullUnit("URX44V");
+    const { peer, state, writes } = await unit("URX44V", values);
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(0);
+    const record = result(run.stdout);
+    for (const [setting, target] of [
+      ["input.hi-z", { input: 3 }],
+      ["input.clip-safe", { input: 1 }],
+    ] as const) {
+      expect(itemOf(record, setting, target), setting).toMatchObject({ class: "side_effect", verdict: "round_tripped" });
+      const key = keyOf("URX44V", setting, target) as string;
+      const at = writes.flatMap((write, index) => (write.key === key ? [index] : []));
+      // Its test write and its write back follow each other, with no other write between them; the restore writes it
+      // back once more, as every written item, before the input gains are written back from their lowest value.
+      expect(at, setting).toHaveLength(3);
+      expect(at[1], setting).toBe((at[0] as number) + 1);
+      const gain = keyOf("URX44V", "input.gain", { input: 1 }) as string;
+      expect(at[2], setting).toBeLessThan(writes.map((write) => write.key).lastIndexOf(gain));
+    }
+    expectAsRead(state(), values);
   });
 
   it("round-trips SSMCS Morphing and a REV-X Room Size on their own, before the settings they change are tested (ST-28)", async () => {

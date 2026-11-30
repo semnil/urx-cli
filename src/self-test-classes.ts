@@ -46,6 +46,10 @@ export const SIDE_EFFECT_SETTINGS: ReadonlySet<SettingId> = new Set<SettingId>([
   "channel.cue",
   "bus.cue",
   "cue.mode",
+  // Turning HI-Z on may leave the input gain different, and a Clip Safe write may change it (F02-B); written among the other
+  // test writes, the gain they change was being written back (ST-37).
+  "input.hi-z",
+  "input.clip-safe",
 ]);
 
 /**
