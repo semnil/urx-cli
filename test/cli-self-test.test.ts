@@ -12,7 +12,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_RETURN_RULES, INSERT_FX_PARAMETER_RULES, INSERT_FX_RULES, settingDefinitions, type FxParameterRule, type Model, type SettingId } from "@urx/device-control/catalog";
+import { FX_RETURN_RULES, INSERT_FX_PARAMETER_RULES, INSERT_FX_RULES, KNOB_RULES, settingDefinitions, type FxParameterRule, type Model, type SettingId } from "@urx/device-control/catalog";
 import { deviceDriven, targetsOf } from "@urx/device-control/operations";
 import { afterEach, describe, expect, it } from "vitest";
 import { EXCLUDED_SETTINGS, SIDE_EFFECT_PARAMETERS, SIDE_EFFECT_SETTINGS, SILENCE_SETTINGS } from "../src/self-test-classes.js";
@@ -415,33 +415,36 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     expect(writes.every((key) => silence.has(key))).toBe(true);
   });
 
-  it("stops before its next test write once a floored level is notified above its lowest value", async () => {
-    const values = { ...fullUnit("URX22"), "725:0:0": 50 };
-    const oneKnob = keyOf("URX22", "channel.comp.one-knob.on", { channel: 1 }) as string;
-    const threshold = keyOf("URX22", "channel.comp.threshold", { channel: 1 }) as string;
-    // The 1-knob's reads: the capture, its round trip's two, then the one before the Threshold's test write, while
-    // which the unit raises the phones level to 3 and notifies it.
-    let oneKnobReads = 0;
-    let before = -1;
-    const { peer, writes } = await unit("URX22", values, {
-      onRead: (key, parameters) => {
-        if (key !== oneKnob || ++oneKnobReads !== 4) return;
-        before = writes.length;
-        (parameters as Map<string, number | string>).set("725:0:0", 30);
-        peer?.notify("<id-a>", "/vd/parameters/725:0:0", 30);
-      },
+  for (const [label, model, read, count] of [
+    ["a control's read before the Threshold's test write", "URX22", "comp-one-knob", 4],
+    ["the recorder state's read before a source's test write", "URX44V", "recorder", 2],
+  ] as const) {
+    it(`sends no write once a floored level is notified above its lowest value during ${label}`, async () => {
+      const values = { ...fullUnit(model), "725:0:0": 50 };
+      const key = read === "recorder" ? ([...keysOf(model, ["recorder.state"])][0] as string) : (keyOf(model, "channel.comp.one-knob.on", { channel: 1 }) as string);
+      // That read is held while the unit raises the phones level to 3 and notifies it, and answered once the notification is in.
+      let reads = 0;
+      let before = -1;
+      const { peer, writes } = await unit(model, values, {
+        holdIf: (method, at) => {
+          if (method !== "get" || at !== key || ++reads !== count) return false;
+          before = writes.length;
+          setTimeout(() => {
+            peer?.notify("<id-a>", "/vd/parameters/725:0:0", 30);
+            setTimeout(() => peer?.answerHeld(), 100);
+          }, 0);
+          return true;
+        },
+      });
+      const run = await urx(["self-test", "--json"], peer.listPort);
+      const record = result(run.stdout);
+      expect(before, label).toBeGreaterThan(0);
+      expect(record.error, label).toMatchObject({ code: "precondition_failed" });
+      expect(writes.slice(before).map((write) => write.key), label).toEqual([]);
+      expect(run.exit, label).toBe(6);
+      expect((record.data.restore_lines as string[]).length, label).toBeGreaterThan(0);
     });
-    const run = await urx(["self-test", "--json"], peer.listPort);
-    expect(run.exit).toBe(6);
-    const record = result(run.stdout);
-    expect(record.error).toMatchObject({ code: "precondition_failed" });
-    expect(before).toBeGreaterThan(0);
-    // The notification reaches the run with the read's answer or just after; at most the write then being sent, the
-    // Threshold's, follows it.
-    expect(writes.slice(before).map((write) => write.key).every((key) => key === threshold)).toBe(true);
-    expect(writes.length - before).toBeLessThanOrEqual(1);
-    expect((record.data.restore_lines as string[]).length).toBeGreaterThan(0);
-  });
+  }
 
   it("writes no setting whose write changes others when any setting could not be read", async () => {
     const pan = keyOf("URX22", "channel.pan", { channel: 1 }) as string;
@@ -855,6 +858,39 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     const order = ["channel comp auto-makeup set ", "channel comp one-knob on set ", "channel processing-mode set ", "channel pan set "].map(index);
     expect(order.every((position) => position >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
+    const replay = await urx(["run", commandFile(lines)], peer.listPort);
+    expect(replay.exit).toBe(0);
+    expectAsRead(state(), values);
+  });
+
+  it("orders two side-effect lines that change each other by which one last changed the other", async () => {
+    const values = fullUnit("URX22");
+    const mode = keyOf("URX22", "channel.processing-mode", { channel: 1 }) as string;
+    const preset = keyOf("URX22", "channel.ssmcs.preset", { channel: 1 }) as string;
+    const otherMode = otherRaw("URX22", "channel.processing-mode", { channel: 1 }, values[mode] as number | string);
+    const otherPreset = otherRaw("URX22", "channel.ssmcs.preset", { channel: 1 }, values[preset] as number | string);
+    // Writing another processing mode moves the preset; writing the mode read moves nothing; every preset write moves the mode.
+    const { peer, state } = await unit("URX22", values, {
+      onWrite: (key, value, parameters) => {
+        const held = parameters as Map<string, number | string>;
+        if (key === mode && String(value) !== String(values[mode])) {
+          held.set(preset, otherPreset);
+          peer?.notify("<id-a>", `/vd/parameters/${preset}`, otherPreset);
+        }
+        if (key === preset) {
+          held.set(mode, otherMode);
+          peer?.notify("<id-a>", `/vd/parameters/${mode}`, otherMode);
+        }
+      },
+    });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(6);
+    const record = result(run.stdout);
+    expect(["not_restored", "restore_mismatch"]).toContain(itemOf(record, "channel.processing-mode", { channel: 1 })?.verdict);
+    const lines = record.data.restore_lines as string[];
+    const at = (prefix: string) => lines.findIndex((line) => line.startsWith(prefix));
+    expect(at("channel ssmcs preset set --channel=1 ")).toBeGreaterThanOrEqual(0);
+    expect(at("channel processing-mode set --channel=1 ")).toBeGreaterThan(at("channel ssmcs preset set --channel=1 "));
     const replay = await urx(["run", commandFile(lines)], peer.listPort);
     expect(replay.exit).toBe(0);
     expectAsRead(state(), values);
@@ -1275,6 +1311,69 @@ describe("a stopped self-test (ST-5, ST-6)", { timeout: FULL_RUN_MS }, () => {
     expect(itemOf(record, "channel.pan", { channel: 1 })?.verdict).toBe("unconfirmed");
     expect(record.data.restore_lines).toContain("channel pan set --channel=1 --value=10");
   });
+
+  it("keeps an accepted test write unconfirmed behind a write back of the value read, and lists the item", async () => {
+    const pan = keyOf("URX22", "channel.pan", { channel: 1 }) as string;
+    const values = { ...fullUnit("URX22"), [pan]: 10 };
+    const signal = interrupts();
+    let panWrites = 0;
+    let stopAt = false;
+    const { peer, state } = await unit("URX22", values, {
+      // The pan's test read is a value no read decodes, neither write is notified, and the write back is ignored.
+      readSequences: { [`/vd/parameters/${pan}`]: [10, undecodable("URX22", "channel.pan", { channel: 1 }), 11] },
+      unnotified: [`/vd/parameters/${pan}`],
+      storeWrite: (path) => (path.endsWith(`/${pan}`) && ++panWrites === 2 ? null : undefined),
+      onWrite: (key) => {
+        if (stopAt) signal.send();
+        stopAt = key === pan && panWrites === 2;
+      },
+    });
+    const run = await urx(["self-test", "--json"], peer.listPort, { interrupts: signal, timing: { deadlineMs: 50, windowMs: 5 } });
+    expect(run.exit).toBe(130);
+    expect(String(state().get(pan))).not.toBe("10");
+    const record = result(run.stdout);
+    expect(itemOf(record, "channel.pan", { channel: 1 })?.verdict).toBe("unconfirmed");
+    expect(record.data.restore_lines).toContain("channel pan set --channel=1 --value=10");
+  });
+
+  for (const [refused, line] of [
+    [1, false],
+    [2, true],
+    [3, true],
+  ] as const) {
+    it(`lists a knob assignment whose write the unit refused at component ${refused}${line ? " after taking the ones before it" : ", taking none"}${line ? "" : ", with no line"}`, async () => {
+      const values = fullUnit("URX22");
+      const knob = KNOB_RULES["knob.assignment"];
+      const components = knob.components.map((component) => `${component.paramId}:0:0`);
+      const signal = interrupts();
+      const writeResponses: Record<string, number> = { [`/vd/parameters/${components[refused - 1]}`]: 404 };
+      let taken = false;
+      let stopAt = false;
+      const { peer } = await unit("URX22", values, {
+        writeResponses,
+        // No component's write is notified, so only the run's own account of what the unit took tells the knob changed.
+        unnotified: components.map((component) => `/vd/parameters/${component}`),
+        // Ctrl+C at the write after the knob's test write.
+        onWrite: (key) => {
+          if (stopAt && !components.includes(key)) signal.send();
+          if (components.includes(key)) taken = true;
+          stopAt ||= components.includes(key);
+        },
+        holdIf: (method, key) => {
+          // A refusal of the first component takes nothing: stop at the next write all the same.
+          if (method === "post" && key === components[0] && refused === 1) stopAt = true;
+          return false;
+        },
+      });
+      const run = await urx(["self-test", "--json"], peer.listPort, { interrupts: signal });
+      expect(run.exit).toBe(130);
+      const record = result(run.stdout);
+      const item = itemsOf(record).find((each) => each.setting === "knob.assignment" && JSON.stringify(each.target) === JSON.stringify((targetsOf(settingDefinitions["knob.assignment"].rule, "URX22") as object[])[0]));
+      expect(taken).toBe(refused > 1);
+      expect(item?.verdict).toBe(line ? "unconfirmed" : "rejected");
+      expect((record.data.restore_lines as string[]).some((each) => each.startsWith("knob assignment set --bank=1 --knob=a "))).toBe(line);
+    });
+  }
 
   it("stops at a write whose acceptance is unknown, keeps its uncertain verdict, exits 5 and lists the item among the restore lines", async () => {
     // The unit takes the write to channel 2's switch and never answers it: the transport's response deadline passes.

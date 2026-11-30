@@ -40,6 +40,7 @@ import {
   type StoredValue,
   type TransportNotification,
   type TransportSubscription,
+  type WriteGuard,
   type WriteProgress,
 } from "@urx/device-control/operations";
 import { COMMANDS } from "./cli/commands.js";
@@ -129,8 +130,13 @@ interface Item {
   written: boolean;
   /** The value the run last read it hold, with the event count when that read was sent (the capture's at 0). */
   observation?: { readonly at: number; readonly value: unknown };
-  /** The last write the unit accepted, with the event count when it was sent: until a later read or notification confirms it, what the item holds is not known. */
-  write?: { readonly at: number; readonly value: unknown };
+  /**
+   * The writes the unit accepted, in whole or in part, since its last read,
+   * each with the event count when it was sent: until a later read, or a
+   * notification of each address they change, confirms them, what the item
+   * holds is not known.
+   */
+  writes?: readonly { readonly at: number; readonly value: unknown }[];
   /** The notification count when its last read after the subscriptions was sent: a later notification of its address changed it. */
   readAt?: number;
   /** Whether its last read after a write or a notification failed, so the value the unit holds is not known. */
@@ -382,8 +388,13 @@ class SelfTestCommand {
   #byKey = new Map<string, Item>();
   /** The levels and gains the run writes to their lowest value first. */
   #silence: readonly Item[] = [];
+  /** Whether the floor guard watches the writes (the round trips and test writes), and whether it has latched its stop. */
+  #floorArmed = false;
+  #floorLatched = false;
   /** Whether the recorder has read other than `stopped` since the capture. */
   #recording = false;
+  /** Each setting write sent, with the event count when it was sent, for what made an item's last change. */
+  readonly #sentLog: { readonly at: number; readonly item: Item }[] = [];
   /** The count of setting writes sent, for the controls read again before a setting they may drive is written. */
   #sent = 0;
   /** The count of the run's events after the subscriptions: each read or write sent, and each notification received. */
@@ -659,6 +670,23 @@ class SelfTestCommand {
     return false;
   }
 
+  /**
+   * The guard of the writes between the silence phase and the write backs
+   * (F20-L-A's send boundary): it latches its stop once a floored level or
+   * gain is known to have left its lowest value, and the latch never clears.
+   */
+  #floorGuard(): WriteGuard {
+    const watch = () => {
+      if (!this.#floorLatched && this.#floorArmed && !this.#floored()) this.#floorLatched = true;
+      return this.#floorLatched ? ("precondition_failed" as const) : undefined;
+    };
+    return {
+      get stop() {
+        return watch();
+      },
+    };
+  }
+
   /** Whether every level and gain the run floors holds its lowest value by the newest the run saw of it: a read, or a later notification. */
   #floored(): boolean {
     return this.#silence.every((item) => {
@@ -671,20 +699,24 @@ class SelfTestCommand {
   #observe(item: Item, at: number, read: unknown): void {
     item.current = writeValueOf(item, read);
     item.observation = { at, value: item.current };
+    item.writes = item.writes?.filter((each) => each.at > at);
   }
 
   /**
    * The value the item holds as the run last saw it (ST-19, ST-22): its
    * latest read, or a later notification of its address read with the
-   * setting's own decoder, a knob assignment's component by component. An
-   * accepted write that changes the value is not known to hold until a read
-   * or a notification of each address it changes comes after it, and a
-   * later notification that cannot be read so leaves the value unknown.
+   * setting's own decoder, a knob assignment's component by component.
+   * Where a write accepted since that read changes the value, what it holds
+   * is not known until a notification of each address the writes change
+   * comes after the last of them; a later notification that cannot be read
+   * so leaves the value unknown.
    */
   #latest(item: Item): { readonly known: boolean; readonly value?: unknown } {
     const observation = item.observation;
     if (observation === undefined) return { known: false };
-    const write = item.write !== undefined && item.write.at > observation.at && !same(item.write.value, observation.value) ? item.write : undefined;
+    const since = (item.writes ?? []).filter((each) => each.at > observation.at);
+    const changing = since.filter((each) => !same(each.value, observation.value));
+    const write = changing.length > 0 ? (since.at(-1) as { readonly at: number; readonly value: unknown }) : undefined;
     const base = write ?? observation;
     const newer = (item.keys ?? [])
       .flatMap((key, index) => {
@@ -701,8 +733,9 @@ class SelfTestCommand {
         if (heard.stored.kind !== "text") return { known: false };
         triple[name] = heard.stored.value;
       }
-      // Each component the write changes is confirmed by a notification of it after the write.
-      const confirmed = write === undefined || changedKeys(item, observation.value, write.value).every((key) => newer.some((heard) => heard.key === key));
+      // Each component the writes change is confirmed by a notification of it after the last of them.
+      const changed = new Set(changing.flatMap((each) => changedKeys(item, observation.value, each.value)));
+      const confirmed = write === undefined || [...changed].every((key) => newer.some((heard) => heard.key === key));
       return confirmed ? { known: true, value: triple } : { known: false };
     }
     if (newer.length === 0) return write === undefined ? { known: true, value: observation.value } : { known: false };
@@ -788,11 +821,6 @@ class SelfTestCommand {
     for (const item of batch) {
       // After a lock or a Ctrl+C the next write is refused, and its refusal is the run's stop.
       if (run.first() !== null) return false;
-      // No test write is sent once a floored level or gain is known to have left its lowest value: the run stops there.
-      if (testing && phase !== "silence" && !this.#floored()) {
-        run.stop({ code: "precondition_failed", message: "An output level, a bus master or an input gain was notified above its lowest value, so the run stopped before its next test write; nothing was written back." });
-        return false;
-      }
       // Nothing is written that the unit drives, nor a recorder source once the recorder has left stopped: a test write is
       // then not made, and a write back is left owed.
       const stopped = item.setting === "recorder.source" ? await this.#recorderStopped(run, context, phase) : true;
@@ -807,6 +835,7 @@ class SelfTestCommand {
       this.#count(phase, "writes");
       this.#sent += 1;
       const sentAt = ++this.#clock;
+      this.#sentLog.push({ at: sentAt, item });
       const value = testing ? item.test?.requested : item.restoreValue;
       const write = await run.interruption.race(
         writeSetting(context, item.setting as never, item.target as never, value as never).then(
@@ -817,22 +846,31 @@ class SelfTestCommand {
       // A write the run stopped waiting for may still be taken: it owes a write back, and what the item holds is not known.
       if (write === ABANDONED) {
         if (testing) item.written = true;
-        item.write = { at: sentAt, value };
+        item.writes = [...(item.writes ?? []), { at: sentAt, value }];
         return false;
       }
       if ("planned" in write) {
         if (testing) item.written = true;
         if (!same(write.planned, item.current)) pending.owed.set(item, changedKeys(item, item.current, write.planned));
         item.current = write.planned;
-        item.write = { at: sentAt, value: write.planned };
+        item.writes = [...(item.writes ?? []), { at: sentAt, value: write.planned }];
         pending.sent.push(item);
         continue;
+      }
+      // The floor guard refused the write before it was sent: the run stops there, nothing written back (ST-22).
+      if (this.#floorLatched) {
+        run.stop({ code: "precondition_failed", message: "An output level, a bus master or an input gain was notified above its lowest value, so the run stopped before its next write; nothing was written back." });
+        return false;
       }
       const failure = ownFailureOf(context, write.error);
       const progress = operationFailureOf(write.error)?.progress as Partial<WriteProgress<unknown>> | null | undefined;
       const outcome = progress?.outcome ?? "not_sent";
-      // A write the unit may have taken, or of which it took a component, owes a write back; one it refused does not.
-      if (testing && (outcome === "uncertain" || progress?.steps?.some((step) => step.outcome === "accepted") === true)) item.written = true;
+      // A write the unit may have taken, or of which it took a component, owes a write back, and leaves what the item
+      // holds unknown until it is confirmed; one it refused whole does not.
+      if (outcome === "uncertain" || progress?.steps?.some((step) => step.outcome === "accepted") === true) {
+        if (testing) item.written = true;
+        item.writes = [...(item.writes ?? []), { at: sentAt, value }];
+      }
       if (failure !== undefined && outcome === "rejected") {
         item.verdict ??= "rejected";
         continue;
@@ -1015,6 +1053,10 @@ class SelfTestCommand {
       run.stop({ code: "precondition_failed", message: "An output level, a bus master or an input gain did not read back at its lowest value, so no other setting was written; the levels were written back." });
       return;
     }
+    // From here to the write backs, a floored level or gain known to have left its lowest value stops the next write at
+    // its send boundary, after any read its write makes first.
+    context.guardWrites(this.#floorGuard());
+    this.#floorArmed = true;
     // Then each side-effect item's own round trip; then every other test write.
     for (const item of sideEffects) {
       item.roundTripFrom = this.#notified;
@@ -1024,6 +1066,7 @@ class SelfTestCommand {
       item.affects = this.#notifiedSince(item);
     }
     if (!(await this.#phase(run, context, "test", plain, "test"))) return;
+    this.#floorArmed = false;
     // Every written item back, and every item a write changed natively though the run never wrote it back: the
     // side-effect items first, so the others are written back after what those change and after their controls are
     // read, each in K36 order; silence last.
@@ -1086,13 +1129,15 @@ class SelfTestCommand {
    * each item left other than it was read and, after the line of a
    * side-effect item, each item its own round trip was seen to change,
    * which its line changes again, with what those change in turn. A line
-   * runs after every line that changes its item, in K36 order otherwise, a
-   * cycle taken at its first item in K36 order; the silence items last. A
+   * runs after every line that changes its item, in K36 order otherwise. A
+   * cycle is taken first at an item whose last change no other item in it
+   * caused (`#cause`), then at its first item in K36 order; the silence
+   * items last. A
    * line is left out where the unit would drive its setting once the lines
    * before it have run, or where a control it depends on is not known.
    */
   #restoring(): Item[] {
-    const effects = (item: Item) => (item.cls === "side_effect" ? (item.affects ?? this.#notifiedSince(item)) : []).filter((affected) => affected !== item && this.#lineable(affected));
+    const effects = (item: Item) => (item.cls === "side_effect" ? this.#affected(item).filter((affected) => this.#lineable(affected)) : []);
     const lines = new Set(this.#left());
     for (const item of lines) for (const affected of effects(item)) lines.add(affected);
     const rank = new Map(this.#items.map((item, index) => [item, index]));
@@ -1102,7 +1147,9 @@ class SelfTestCommand {
     const remaining = new Set(lines);
     while (remaining.size > 0) {
       const ready = [...remaining].filter((item) => incoming.get(item) === 0);
-      const next = (ready.length > 0 ? ready : [...remaining]).reduce((a, b) => ((rank.get(a) ?? 0) <= (rank.get(b) ?? 0) ? a : b));
+      // In a cycle, an item no remaining item last changed comes first.
+      const uncaused = [...remaining].filter((item) => !remaining.has(this.#cause(item) as Item));
+      const next = (ready.length > 0 ? ready : uncaused.length > 0 ? uncaused : [...remaining]).reduce((a, b) => ((rank.get(a) ?? 0) <= (rank.get(b) ?? 0) ? a : b));
       remaining.delete(next);
       ordered.push(next);
       for (const affected of effects(next)) if (remaining.has(affected)) incoming.set(affected, (incoming.get(affected) ?? 1) - 1);
@@ -1122,6 +1169,28 @@ class SelfTestCommand {
       written.add(item);
       return true;
     });
+  }
+
+  /** What a side-effect item's round trip was seen to change. */
+  #affected(item: Item): readonly Item[] {
+    return item.affects ?? this.#notifiedSince(item);
+  }
+
+  /**
+   * The side-effect item whose write most likely made the item's last
+   * change: the last write sent before the item's latest notification, back
+   * to the item's own write, of an item whose round trip was seen to change
+   * it; undefined where the item's own write came last.
+   */
+  #cause(item: Item): Item | undefined {
+    const latest = Math.max(...(item.keys ?? []).map((key) => this.#heard.get(key)?.at ?? 0), 0);
+    for (let index = this.#sentLog.length - 1; index >= 0; index -= 1) {
+      const entry = this.#sentLog[index] as { readonly at: number; readonly item: Item };
+      if (entry.at > latest) continue;
+      if (entry.item === item) return undefined;
+      if (entry.item.cls === "side_effect" && this.#affected(entry.item).includes(item)) return entry.item;
+    }
+    return undefined;
   }
 
   /** Whether a restore line can write the item: a value read that its write gives back, of a setting the run writes. */
