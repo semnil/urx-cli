@@ -1150,8 +1150,18 @@ class SelfTestCommand {
     const edges = (item: Item) => effects(item).filter((affected) => lines.has(affected) && affected !== item);
     // Writing the value read is known to change the other item: in the round trip's write back, or as its last change.
     const known = (cause: Item, affected: Item) => cause.affectsBack?.includes(affected) === true || (this.#cause(affected)?.item === cause && this.#cause(affected)?.back === true);
+    const left = new Set(this.#left());
     const ordered = this.#groups([...lines], edges)
-      .map((group) => this.#ordered(group, (item) => edges(item).filter((affected) => group.includes(affected) && known(item, affected)), rank))
+      .map((group) =>
+        this.#ordered(
+          group,
+          (item) => edges(item).filter((affected) => group.includes(affected) && known(item, affected)),
+          // An item whose last change another member's write made, test or write back, comes after that member.
+          (item) => this.#cause(item)?.item,
+          (item) => left.has(item),
+          rank,
+        ),
+      )
       .flat();
     const written = new Set<Item>();
     return this.#lastly(ordered).filter((item) => {
@@ -1223,15 +1233,20 @@ class SelfTestCommand {
 
   /**
    * The items of a group in the order of `edges` within it, each after
-   * every item that changes it, a cycle taken at its first item in K36
-   * order (`rank`).
+   * every item known to change it; where that leaves the order open, an
+   * item after the member that made its last change (`cause`), then an
+   * item left other than it was read (`left`) before one back at the value
+   * read, then K36 order (`rank`).
    */
-  #ordered(group: readonly Item[], edges: (item: Item) => readonly Item[], rank: (item: Item) => number): Item[] {
+  #ordered(group: readonly Item[], edges: (item: Item) => readonly Item[], cause: (item: Item) => Item | undefined, left: (item: Item) => boolean, rank: (item: Item) => number): Item[] {
     const remaining = new Set(group);
     const ordered: Item[] = [];
+    const pick = (items: readonly Item[], prefer: (item: Item) => boolean) => (items.some(prefer) ? items.filter(prefer) : items);
     while (remaining.size > 0) {
       const ready = [...remaining].filter((item) => ![...remaining].some((other) => other !== item && edges(other).includes(item)));
-      const next = (ready.length > 0 ? ready : [...remaining]).reduce((a, b) => (rank(a) <= rank(b) ? a : b));
+      const open = ready.length > 0 ? ready : [...remaining];
+      const uncaused = pick(open, (item) => !remaining.has(cause(item) as Item));
+      const next = pick(uncaused, left).reduce((a, b) => (rank(a) <= rank(b) ? a : b));
       remaining.delete(next);
       ordered.push(next);
     }
