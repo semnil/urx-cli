@@ -145,22 +145,28 @@ describe("a meter watch (F10-M-A, M6–M8, O15)", () => {
     expect(at.requests.filter((line) => line.includes("/vd/parameters/"))).toEqual([]);
   });
 
-  it("take a reading that arrives before the registration is answered, and time that side from it (M8)", async () => {
-    // The registration's reply is held while the first reading arrives, so the side has a reading when the watch starts.
-    const at = await unit({ holdRegistrations: true });
-    const interrupt = interrupts();
+  it("take a reading that arrives before the registration is answered, and time that side from that reading, not from the registration (M8)", async () => {
+    // Only the registration's reply is held, while the first reading arrives; the release is answered as usual.
+    const at = await unit({ holdIf: (operation) => operation === "regist" });
     const stdout = output();
-    const pending = urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--json"], at.listPort, { interrupts: interrupt, stdout });
+    const pending = urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--json"], at.listPort, { stdout, timing: { intervalMs: 5, deadlineMs: 1000 } });
     await until(() => expect(registered(at, "/vd/meters/115:0")).toEqual(["regist"]));
+    const first = performance.now();
     at.notify("<id-a>", "/vd/meters/115:0", -125);
+    // The registration is answered 600 ms after the reading, and the next reading comes 1300 ms after it: within the
+    // deadline counted from the registration, past the one counted from the reading, which ends the watch.
+    await new Promise((resolve) => setTimeout(resolve, 600));
     at.answerHeld();
-    await until(() => expect(rows(stdout)).toBe(1));
+    await new Promise((resolve) => setTimeout(resolve, Math.max(0, first + 1300 - performance.now())));
     at.notify("<id-a>", "/vd/meters/115:0", -100);
-    await until(() => expect(rows(stdout)).toBe(2));
-    interrupt.send();
     const result = await pending;
-    expect(result.exit).toBe(130);
-    expect(records(result.stdout).map((line) => line.data.reading?.value ?? null)).toEqual([-12.5, -10, null]);
+    expect(result.exit).toBe(1);
+    const lines = records(result.stdout);
+    expect(lines.map((line) => line.data.reading?.value ?? null)).toEqual([-12.5, null]);
+    expect(lines.at(-1)).toMatchObject({ type: "result", error: { code: "meter_timeout" } });
+    // The release was answered: nothing is reported beside the timeout.
+    expect(registered(at, "/vd/meters/115:0")).toEqual(["regist", "unregist"]);
+    expect(result.stderr).not.toContain("also:");
   });
 
   it("start a stereo point once both sides have a reading, then write a row only once both have a new one, a lone new side omitted at the end", async () => {
