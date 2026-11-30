@@ -210,6 +210,21 @@ describe("a dry run (O13, W3)", () => {
     expect(lines.at(-2)).toMatch(/^settings apply: (\d+) writes, \1 checked, \d+ not applied; nothing was sent \(dry run\)$/);
   }, 60_000);
 
+  it("name each omitted Recall Safe column by its row and item, one line each", async () => {
+    const params = currentOf("URX44");
+    const bytes = fileBytes(chunkBytes("CURRENT", params));
+    const at = await unit("URX44", deviceValuesOf(params));
+    const [result] = records((await urx(["settings", "apply", file(bytes), "--json", "--dry-run"], at.listPort)).stdout);
+    const omitted = (result?.data.omissions as { setting: string; target: Record<string, string | number>; reason: string }[]).filter((each) => each.setting === "recall-safe.item");
+    // Every column of a channel's row and of a bus's row.
+    expect(omitted.some((each) => each.target.channel !== undefined)).toBe(true);
+    expect(omitted.some((each) => each.target.bus !== undefined)).toBe(true);
+    const labelOf = (each: (typeof omitted)[number]) => `recall-safe.item (${each.target.bus === undefined ? `channel ${each.target.channel}` : `bus ${each.target.bus}`} item ${each.target.item})`;
+    const lines = (await urx(["settings", "apply", file(bytes), "--dry-run"], at.listPort)).stdout.split("\n");
+    for (const each of omitted) expect(lines, labelOf(each)).toContain(`${labelOf(each)}: not applied (${each.reason})`);
+    expect(new Set(omitted.map(labelOf)).size).toBe(omitted.length);
+  }, 60_000);
+
   it("say for a person which writes a stopped preview checked, which one failed and which it did not reach (O13)", async () => {
     const params = currentOf("URX22");
     const human = async (values: Record<string, number | string>) => {
