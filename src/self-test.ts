@@ -59,7 +59,7 @@ import { AddonTransport } from "./native/transport.js";
 import { baseExitCode, EXIT, type ResultError } from "./result.js";
 import { settingLabel, type SettingIo } from "./setting.js";
 import { decimalText, isSupported, quoted, sameValue, targetRuleOf, valueJson, valueText } from "./values.js";
-import { CUE_SETTINGS, EXCLUDED_SETTINGS, SIDE_EFFECT_PARAMETERS, SIDE_EFFECT_SETTINGS, SILENCE_SETTINGS } from "./self-test-classes.js";
+import { CUE_SETTINGS, CUE_SWITCHES, EXCLUDED_SETTINGS, SIDE_EFFECT_PARAMETERS, SIDE_EFFECT_SETTINGS, SILENCE_SETTINGS } from "./self-test-classes.js";
 
 
 /** How many times the controls of one item are read again before its write while their notifications keep coming. */
@@ -168,8 +168,12 @@ interface Item {
   rewriteRead?: unknown;
   /** Whether its last read at the end failed: what it holds since the run's last write is then not known, whatever was notified. */
   finalUnread?: boolean;
-  /** For a CUE setting, the event count of the last write of another CUE setting, which may have cleared it with no notification (ST-36). */
-  clearedAt?: number;
+  /**
+   * The event count since which what the item holds is not known, until it is read or notified: for a CUE switch, the last
+   * write of another CUE setting, which may have cleared it with no notification (ST-36); for an item whose read before its
+   * test write failed, that read (ST-35).
+   */
+  unknownSince?: number;
   /** Whether it is a name the unit held as a preset, which the run never writes and reads again at the end (ST-30). */
   preset?: boolean;
   /**
@@ -895,7 +899,7 @@ class SelfTestCommand {
     const base = write ?? observation;
     // A write of another CUE setting since the item's own last read or write may have cleared it with no notification:
     // it is not known until it is read again or notified after that write (ST-36).
-    const cleared = item.clearedAt;
+    const cleared = item.unknownSince;
     if (cleared !== undefined && cleared > Math.max(observation.at, since.at(-1)?.at ?? 0) && !(item.keys ?? []).every((key) => (this.#heard.get(key)?.at ?? 0) > cleared)) {
       return { known: false };
     }
@@ -1037,7 +1041,8 @@ class SelfTestCommand {
       this.#count(phase, "writes");
       this.#sent += 1;
       const sentAt = ++this.#clock;
-      if (CUE_SETTINGS.has(item.setting)) for (const other of this.#items) if (other !== item && CUE_SETTINGS.has(other.setting)) other.clearedAt = sentAt;
+      // A CUE write can clear the CUE switches but its own with no notification; none changes the CUE Mode (ST-36).
+      if (CUE_SETTINGS.has(item.setting)) for (const other of this.#items) if (other !== item && CUE_SWITCHES.has(other.setting)) other.unknownSince = sentAt;
       this.#sentLog.push({ at: sentAt, item, back: !testing });
       const value = testing ? item.test?.requested : item.restoreValue;
       // A value read that its own write cannot give back is written back as the unit stored it (ST-29).
@@ -1297,7 +1302,7 @@ class SelfTestCommand {
       for (const item of sideEffects) {
         if (this.#winding) break;
         // A CUE setting another CUE write may have cleared is read again first, so its round trip plans from what it holds (ST-36).
-        if (item.clearedAt !== undefined && !this.#latest(item).known && !(await this.#reread(run, context, [item], "side_effects"))) return;
+        if (item.unknownSince !== undefined && !this.#latest(item).known && !(await this.#reread(run, context, [item], "side_effects"))) return;
         item.roundTripFrom = this.#notified;
         if (!(await this.#phase(run, context, "side_effects", [item], "test"))) return;
         // A test write the unit refused changed nothing to write back; one sent writes its item back even after a Ctrl+C.

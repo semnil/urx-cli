@@ -1054,6 +1054,15 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
       expect((await urx(["run", commandFile(lines)], stopped.peer.listPort)).exit, label).toBe(0);
       for (const key of [...input, ...output, mode]) expect(Number(stopped.state().get(key)), `${label} ${key}`).toBe(Number(stopped.values[key] ?? 0));
       await stopped.peer.close();
+      // Stopped once a cued switch is written On again: the CUE Mode, written back already, gets no line, and the lines keep
+      // that switch On.
+      const back = await scenario(cued, cueMode, (key, value) => cued.includes(key) && value === 1);
+      const backLines = ((result((await urx(["self-test", "--json"], back.peer.listPort)).stdout).data.restore_lines as string[]).filter((line) => line.startsWith("channel cue ") || line.startsWith("bus cue ") || line.startsWith("cue mode ")));
+      expect(backLines.some((line) => line.startsWith("cue mode ")), label).toBe(false);
+      (back.peer as Peer).notify("<id-a>", LOCK, 0);
+      expect((await urx(["run", commandFile(backLines)], back.peer.listPort)).exit, label).toBe(0);
+      for (const key of [...input, ...output, mode]) expect(Number(back.state().get(key)), `${label} back ${key}`).toBe(Number(back.values[key] ?? 0));
+      await back.peer.close();
     }
   });
 

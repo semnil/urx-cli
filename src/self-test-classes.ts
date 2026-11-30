@@ -49,10 +49,13 @@ export const SIDE_EFFECT_SETTINGS: ReadonlySet<SettingId> = new Set<SettingId>([
 ]);
 
 /**
- * The CUE settings: a write of one can clear the others with no notification (F08-C-A), so what the run last saw of
- * them is not known after it (ST-36).
+ * The CUE settings: a write of one can clear the CUE switches with no notification (F08-C-A), so what the run last saw
+ * of them is not known after it (ST-36).
  */
 export const CUE_SETTINGS: ReadonlySet<SettingId> = new Set<SettingId>(["channel.cue", "bus.cue", "cue.mode"]);
+
+/** The CUE switches, which a CUE write can clear; the CUE Mode changes only by its own write. */
+export const CUE_SWITCHES: ReadonlySet<SettingId> = new Set<SettingId>(["channel.cue", "bus.cue"]);
 
 /**
  * The effect parameters whose write sets others or decides which the unit
