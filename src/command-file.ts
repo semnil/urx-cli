@@ -91,6 +91,13 @@ export function linesOf(bytes: Uint8Array): CommandText | FileFailure {
 }
 
 /**
+ * An argument as a command-file line writes it, which `tokensOf` reads back
+ * (T1): as it is, or double-quoted with a quote doubled where it is empty or
+ * holds a space, a tab or a quote.
+ */
+export const argumentText = (text: string): string => (text !== "" && !/[ \t"']/.test(text) ? text : `"${text.replaceAll('"', '""')}"`);
+
+/**
  * A line's arguments (T1): spaces and tabs outside quotes separate them; a
  * single or a double quote groups text, a doubled quote inside stands for
  * one, and the other quote and a backslash are ordinary characters. Quoted

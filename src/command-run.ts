@@ -190,6 +190,12 @@ export class CommandRun {
     command: string,
     decide: (error: ResultError | null) => Outcome,
     exitOf: (error: ResultError) => number = (error) => baseExitCode(error.code),
+    /**
+     * The result's own exit code where it has no failure, such as a
+     * self-test's findings (F22-T-A); it goes before a stop found after the
+     * result was decided, as a failure's own code does.
+     */
+    settled: () => number = () => EXIT.success,
   ): Promise<number> {
     const diagnostics = this.#diagnostics;
     const interruption = this.#interruption;
@@ -233,6 +239,8 @@ export class CommandRun {
     // Ctrl+C during the command takes precedence (E1), even once its result is out.
     if (interruption.interrupted || interruption.abandoned) return EXIT.interrupted;
     if (error !== null) return exitOf(error);
+    const own = settled();
+    if (own !== EXIT.success) return own;
     const first = this.first();
     if (first !== null) return baseExitCode(first.code);
     // A diagnostic that could not be written fails a command that otherwise succeeded (U5).

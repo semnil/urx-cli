@@ -253,7 +253,7 @@ export function sameValue(a: unknown, b: unknown): boolean {
 }
 
 /** A number of a rule's public unit, as help writes it: the shortest decimal that is it. */
-const decimalText = (value: number): string => String(Number(value.toPrecision(12)));
+export const decimalText = (value: number): string => String(Number(value.toPrecision(12)));
 
 /** `a, b or c`. */
 const alternatives = (words: readonly string[]): string => (words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} or ${words[words.length - 1]}`);
@@ -480,6 +480,18 @@ export function fxRuleOfSetting(setting: SettingId): FxParameterRule | undefined
 export function insertRuleOfSetting(setting: SettingId): InsertParameterRule | undefined {
   const rule = settingDefinitions[setting].rule as { readonly target?: string };
   return rule.target === "insert-parameter" ? (rule as unknown as InsertParameterRule) : undefined;
+}
+
+/**
+ * The value rule a value at `target` is read and shown with: its effect
+ * parameter's (Insert-FX or FX return), its band's, its bus's or output's, or
+ * the setting's.
+ */
+export function targetRuleOf(setting: SettingId, target: object): Supported | ValueRule | undefined {
+  const named = target as { readonly band?: string; readonly bus?: string; readonly output?: string; readonly effect?: string; readonly parameter?: string };
+  if (named.parameter !== undefined) return effectValueRuleOf(setting, named.effect, named.parameter);
+  if (named.band !== undefined) return valueRuleOf(setting, named.band);
+  return addressRuleOf(setting, named.bus ?? named.output) ?? valueRuleOf(setting);
 }
 
 /** An effect's parameters by name, each with its value rule: an FX return's (F06-F) or an Insert-FX effect's (F06-P-A). */

@@ -22,15 +22,14 @@ import {
   type StepResult,
 } from "@urx/device-control/operations";
 import { readBounded, type BoundedRead } from "./bounded-file.js";
-import { SETTING_BINDINGS } from "./cli/settings.js";
 import { CommandRun, type Outcome } from "./command-run.js";
 import { onConnection, type ConsoleCommand, type VerifiedDevice } from "./connect.js";
 import { ABANDONED } from "./interrupts.js";
 import { failure, laterFailure } from "./messages.js";
 import { AddonTransport } from "./native/transport.js";
 import { baseExitCode, EXIT, type CauseCode, type ResultError } from "./result.js";
-import { targetText, type SettingIo, type SharedRun } from "./setting.js";
-import { addressRuleOf, effectValueRuleOf, isSupported, sameValue, valueJson, valueRuleOf, valueText } from "./values.js";
+import { settingLabel, type SettingIo, type SharedRun } from "./setting.js";
+import { isSupported, sameValue, targetRuleOf, valueJson, valueText } from "./values.js";
 
 /** What a file whose structure is refused shows, by its fault (F18-F-A): never its bytes or offsets. */
 const FAULTS: Readonly<Record<UrxfFault, string>> = {
@@ -53,31 +52,16 @@ function readFailure(read: Exclude<BoundedRead, Uint8Array>): ResultError {
 /** The explanation of a condition a dry run leaves unverified. */
 const UNVERIFIED = "This condition depends on a write that has not been sent.";
 
-/** The command's own words for a person: the bound command's path, or the result-only identity (F18-R-A). */
-const LABELS: ReadonlyMap<string, string> = new Map(SETTING_BINDINGS.map((binding) => [binding.setting, binding.path.join(" ")]));
-const labelOf = (setting: SettingId, target: object): string => {
-  const name = LABELS.get(setting) ?? setting;
-  return Object.keys(target).length === 0 ? name : `${name} (${targetText(target as Parameters<typeof targetText>[0])})`;
-};
-
-/** The value rule a step's values are shown with: its effect parameter's (Insert-FX or FX return), its band's, its bus's or output's, or the setting's. */
-function ruleOf(setting: SettingId, target: object) {
-  const named = target as { readonly band?: string; readonly bus?: string; readonly output?: string; readonly effect?: string; readonly parameter?: string };
-  if (named.parameter !== undefined) return effectValueRuleOf(setting, named.effect, named.parameter);
-  if (named.band !== undefined) return valueRuleOf(setting, named.band);
-  return addressRuleOf(setting, named.bus ?? named.output) ?? valueRuleOf(setting);
-}
-
 /** A value as the result shows it (O6, O10): null where there is none. */
 function present(setting: SettingId, target: object, value: unknown): unknown {
-  const rule = ruleOf(setting, target);
+  const rule = targetRuleOf(setting, target);
   if (value === null || value === undefined) return null;
   return isSupported(rule) ? valueJson(rule, value) : value;
 }
 
 /** A value for a person. */
 function shown(setting: SettingId, target: object, value: unknown): string {
-  const rule = ruleOf(setting, target);
+  const rule = targetRuleOf(setting, target);
   return isSupported(rule) ? valueText(rule, value) : String(value);
 }
 
@@ -245,7 +229,7 @@ export class ApplyCommand {
     // The file does not record the model it came from (F18-M-A).
     yield `settings apply: ${steps.length} writes planned from the file's CURRENT values, read for the connected ${model}; the file does not record which model saved it\n`;
     for (const [index, step] of steps.entries()) {
-      const label = labelOf(step.setting, step.target);
+      const label = settingLabel(step.setting, step.target);
       const asked = step.planned === null || sameValue(step.requested, step.planned) ? "" : ` (requested ${shown(step.setting, step.target, step.requested)})`;
       const value = shown(step.setting, step.target, step.planned ?? step.requested);
       if (this.dryRun && step.error !== null) yield `${label}: the preview of ${value} failed (${step.error})${asked}\n`;
@@ -259,7 +243,7 @@ export class ApplyCommand {
       else if (step.outcome === "uncertain") yield `${label}: whether the device received and accepted ${value} is unknown${asked}\n`;
       else yield `${label}: ${value} not sent${asked}\n`;
     }
-    for (const omission of plan.omissions) yield `${labelOf(omission.setting, omission.target)}: not applied (${omission.reason})\n`;
+    for (const omission of plan.omissions) yield `${settingLabel(omission.setting, omission.target)}: not applied (${omission.reason})\n`;
     const count = (outcome: string) => steps.filter((step) => step.outcome === outcome).length;
     const checked = steps.filter((step, index) => index < reached && step.error === null).length;
     yield this.dryRun
