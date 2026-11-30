@@ -328,6 +328,36 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     }
   });
 
+  it("never writes, and does not take as restored, a MIX 1/2 name not every instance of which was read at the start (ST-38)", async () => {
+    const link = keyOf("URX22", "channel.stereo-link", { channel: 1 }) as string;
+    // The representative's read refused, or the partner's stored read, with a preset at the representative or text at both;
+    // the link's test write changes the partner, or nothing does.
+    for (const [refused, preset] of [
+      ["584:0:0", false],
+      ["584:0:1", true],
+      ["584:0:1", false],
+    ] as const) {
+      for (const change of [false, true]) {
+        const label = `${refused} ${preset ? "preset" : "text"} ${change ? "changed" : "kept"}`;
+        const values: Record<string, number | string> = { ...fullUnit("URX22"), ...(preset ? { "584:0:0": 3 } : {}) };
+        let linkWrites = 0;
+        const made = await unit("URX22", values, {
+          readSequences: { [`/vd/parameters/${refused}`]: [{ code: 404 }, null] },
+          onWrite: (key, _value, parameters) => {
+            if (change && key === link && ++linkWrites === 1) (parameters as Map<string, number | string>).set("584:0:1", "Changed");
+          },
+        });
+        const record = result((await urx(["self-test", "--json"], made.peer.listPort)).stdout);
+        expect(record.error, label).toBeNull();
+        expect(writesOf(made.peer.requests).filter((key) => key === "584:0:0" || key === "584:0:1"), label).toEqual([]);
+        expect(record.data.restored, label).toBe(false);
+        expect((record.data.restore_lines as string[]).filter((line) => line.startsWith("bus name set --bus=mix-1 ")), label).toEqual([]);
+        expect((record.data.left_without_line as { setting: string; target: unknown }[]).filter((each) => each.setting === "bus.name"), label).toEqual([expect.objectContaining({ target: { bus: "mix-1" } })]);
+        await made.peer.close();
+      }
+    }
+  });
+
   it("reads every instance of a MIX 1/2 name and color after each write, so a partner storing another value is found (ST-38)", async () => {
     // The partner of MIX 1's color stores 5 for its test write; of MIX 2's, for its write back.
     for (const [key, write, verdict] of [

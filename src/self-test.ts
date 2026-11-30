@@ -159,6 +159,8 @@ interface Item {
   readAt?: number;
   /** Whether its last read after a write or a notification failed, so the value the unit holds is not known. */
   unknown?: boolean;
+  /** Whether it is a write of more than one required instance not every instance of which was read at the start: never written, and not confirmed at the end (ST-38). */
+  unconfirmable?: boolean;
   /** The count of writes the run had sent when it was last read. */
   readSent?: number;
   /** The read at the end of a run that wrote everything back (ST-19). */
@@ -641,6 +643,7 @@ class SelfTestCommand {
       if ("failure" in read) {
         item.verdict = read.failure.code === "precondition_failed" ? "not_applicable" : read.failure.code === "unsupported_operation" ? "excluded" : "unread";
         item.unknown = item.verdict === "unread";
+        item.unconfirmable = item.verdict === "unread" && this.#instances(item) > 1;
         continue;
       }
       item.captured = read.value;
@@ -725,6 +728,7 @@ class SelfTestCommand {
       if ("failure" in read) {
         item.verdict = "unread";
         item.unknown = true;
+        item.unconfirmable = exact.has(item);
         continue;
       }
       const stored = read.value as Stored;
@@ -1345,7 +1349,8 @@ class SelfTestCommand {
     this.#writing = true;
     // Silence first, each level or gain read back at its lowest value before anything that can make a sound is written.
     if (!(await this.#phase(run, context, "silence", silence, "test"))) return;
-    const owedBack = (item: Item) => item.written || this.#unrestored(item);
+    // A write of more than one required instance not all read at the start is never written, its instances not known (ST-38).
+    const owedBack = (item: Item) => item.unconfirmable !== true && (item.written || this.#unrestored(item));
     this.#silence = silence;
     if (!this.#winding && (!silence.every((item) => item.written && item.verdict === null) || !this.#floored())) {
       if (!(await this.#phase(run, context, "unsilence", silence.filter(owedBack), "back"))) return;
@@ -1447,6 +1452,8 @@ class SelfTestCommand {
     // A read the unit refused at the end leaves the item not known: a notification may have come before the write it follows.
     if (item.finalUnread === true) return "unknown";
     if (item.preset === true) return item.finalRead === undefined || JSON.stringify(item.finalRead) === JSON.stringify(item.stored === undefined ? item.captured : { stored: item.stored }) ? "kept" : "changed";
+    // Every instance of a write of more than one not read at the start: what it holds at the end cannot be compared (ST-38).
+    if (item.unconfirmable === true) return "unknown";
     if (item.restoreValue === undefined || item.observation === undefined) return "kept";
     const latest = this.#latest(item);
     return !latest.known ? "unknown" : same(latest.value, item.restoreValue) ? "kept" : "changed";
@@ -1624,7 +1631,7 @@ class SelfTestCommand {
   /** Whether a restore line can write the item: a value read that its write gives back, of a setting the run writes. */
   #lineable(item: Item): boolean {
     // A name any instance holds as a preset has no line, whatever its verdict became: no write gives a preset back (ST-30, ST-38).
-    return item.restoreValue !== undefined && item.preset !== true && item.cls !== "excluded" && item.verdict !== "excluded" && item.verdict !== "unrestorable";
+    return item.restoreValue !== undefined && item.preset !== true && item.unconfirmable !== true && item.cls !== "excluded" && item.verdict !== "excluded" && item.verdict !== "unrestorable";
   }
 
   /** `items` with the silence items moved last. */
@@ -1732,7 +1739,7 @@ class SelfTestCommand {
       left_without_line: [] as unknown[],
     };
     // No line writes back a value its own write cannot give back, nor a name held as a preset.
-    const unlined = [...restoring.filter((item) => item.unwritable === true), ...left.filter((item) => item.preset === true)];
+    const unlined = [...restoring.filter((item) => item.unwritable === true), ...left.filter((item) => item.preset === true || item.unconfirmable === true)];
     data.left_without_line = unlined.map((item) => ({ setting: item.setting, target: item.target, captured: this.#json(item, item.captured), stored: item.stored ?? null }));
     return { data, human: device === null || !this.#ran ? null : this.#human(device, counts, data.restore_lines, unlined, error) };
   }
