@@ -303,6 +303,31 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     expectAsRead(state(), values);
   });
 
+  it("finds at the end a MIX 1/2 name with a preset at either instance that another write changed, and lists it with no line (ST-30, ST-38)", async () => {
+    const link = keyOf("URX22", "channel.stereo-link", { channel: 1 }) as string;
+    // A preset at the representative or at the partner; the link's test write changes the other instance, with no notification.
+    for (const [preset, changed] of [
+      ["584:0:0", "584:0:1"],
+      ["584:0:1", "584:0:0"],
+    ] as const) {
+      const values: Record<string, number | string> = { ...fullUnit("URX22"), [preset]: 3 };
+      let linkWrites = 0;
+      const made = await unit("URX22", values, {
+        onWrite: (key, _value, parameters) => {
+          if (key === link && ++linkWrites === 1) (parameters as Map<string, number | string>).set(changed, "Changed");
+        },
+      });
+      const run = await urx(["self-test", "--json"], made.peer.listPort);
+      const record = result(run.stdout);
+      expect(writesOf(made.peer.requests).filter((key) => key === "584:0:0" || key === "584:0:1"), preset).toEqual([]);
+      expect(itemOf(record, "bus.name", { bus: "mix-1" })?.verdict, preset).toBe("not_restored");
+      expect(record.data.restored, preset).toBe(false);
+      expect((record.data.restore_lines as string[]).filter((line) => line.startsWith("bus name set --bus=mix-1 ")), preset).toEqual([]);
+      expect((record.data.left_without_line as { setting: string; target: unknown }[]).filter((each) => each.setting === "bus.name"), preset).toEqual([expect.objectContaining({ target: { bus: "mix-1" } })]);
+      await made.peer.close();
+    }
+  });
+
   it("reads every instance of a MIX 1/2 name and color after each write, so a partner storing another value is found (ST-38)", async () => {
     // The partner of MIX 1's color stores 5 for its test write; of MIX 2's, for its write back.
     for (const [key, write, verdict] of [

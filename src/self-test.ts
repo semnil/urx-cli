@@ -695,6 +695,12 @@ class SelfTestCommand {
         continue;
       }
       if (item.rule?.kind === "name" && (item.captured as { readonly kind?: string } | undefined)?.kind === "preset") {
+        // A write of more than one required instance: every instance is read as stored below, kept to compare at the end (ST-38).
+        if (this.#instances(item) > 1) {
+          exact.add(item);
+          unwritable.push(item);
+          continue;
+        }
         item.verdict = "unrestorable";
         item.preset = true;
         continue;
@@ -1617,7 +1623,8 @@ class SelfTestCommand {
 
   /** Whether a restore line can write the item: a value read that its write gives back, of a setting the run writes. */
   #lineable(item: Item): boolean {
-    return item.restoreValue !== undefined && item.cls !== "excluded" && item.verdict !== "excluded" && item.verdict !== "unrestorable";
+    // A name any instance holds as a preset has no line, whatever its verdict became: no write gives a preset back (ST-30, ST-38).
+    return item.restoreValue !== undefined && item.preset !== true && item.cls !== "excluded" && item.verdict !== "excluded" && item.verdict !== "unrestorable";
   }
 
   /** `items` with the silence items moved last. */
