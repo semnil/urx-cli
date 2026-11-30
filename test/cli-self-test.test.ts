@@ -318,8 +318,19 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
 
   it("lists a value to write back as the unit stored it with no restore line, after a stop at once", async () => {
     const values = { ...fullUnit("URX22"), "762:0:0": 0 };
-    // A Console Lock at the selection's test write: its write back is not sent.
-    const locking = { onWrite: (key: string) => key === "762:0:0" && peer?.notify("<id-a>", LOCK, 1) };
+    // A Console Lock once the selection's test write is answered, at the run's next request, which it sends only after that
+    // answer: its write back is not sent.
+    let armed = false;
+    const locking = {
+      onWrite: (key: string) => {
+        if (key === "762:0:0") armed = true;
+      },
+      holdIf: () => {
+        if (armed) peer?.notify("<id-a>", LOCK, 1);
+        armed = false;
+        return false;
+      },
+    };
     const first = await unit("URX22", values, locking);
     const run = await urx(["self-test", "--json"], first.peer.listPort);
     expect(run.exit).toBe(6);
@@ -674,12 +685,19 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
       const values = fullUnit("URX22");
       values[pan] = 10;
       let linkWrites = 0;
+      // The lock comes at the run's next request after that write back, which it sends only once it has its answer.
+      let armed = false;
       const { peer } = await unit("URX22", values, {
         storeWrite: (path) => (path.endsWith(`/${link}`) && ++linkWrites === 3 ? 1 : undefined),
         onWrite: (key, _value, parameters) => {
           if (key !== link || linkWrites !== 4) return;
           (parameters as Map<string, number | string>).set(pan, 0);
-          peer?.notify("<id-a>", LOCK, 1);
+          armed = true;
+        },
+        holdIf: () => {
+          if (armed) peer?.notify("<id-a>", LOCK, 1);
+          armed = false;
+          return false;
         },
       });
       const run = await urx(args, peer.listPort);
