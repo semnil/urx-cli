@@ -5,7 +5,9 @@
 // last, each side-effect round trip before the other test writes, every
 // written value written back in K36 order, the reads after each write's own
 // notification, the verdicts, the exclusions and the settings the unit
-// drives, the refusal of an unrestorable capture before any write, the stops
+// drives, a value its write cannot give back written back as stored, a name
+// held as a preset left unwritten, the second write back of what the final
+// read finds changed, the first Ctrl+C writing everything back, the stops
 // with their restore lines, the dry run and the command file. Needs
 // `pnpm build` and `pnpm build:native`.
 
@@ -70,6 +72,12 @@ const result = (text: string) => records(text).at(-1) as Record<string, any>;
 const writesOf = (requests: readonly string[]) => requests.filter((request) => request.endsWith("?operation=value")).map((request) => (/parameters\/([0-9]+:[0-9]+:[0-9]+)/.exec(request) as RegExpExecArray)[1] as string);
 const readsOf = (requests: readonly string[]) => requests.filter((request) => / get \/vd\/parameters\//.test(request)).map((request) => (/parameters\/([0-9]+:[0-9]+:[0-9]+)/.exec(request) as RegExpExecArray)[1] as string);
 
+/** The keys the run's second write back (ST-31) wrote, in order: its last writes, the rewrite phase's count of them. */
+function rewritten(record: Record<string, any>, writes: readonly { readonly key: string }[]): string[] {
+  const count = (record.data.phases as { phase: string; writes: number }[]).find((phase) => phase.phase === "rewrite")?.writes ?? 0;
+  return count === 0 ? [] : writes.slice(-count).map((write) => write.key);
+}
+
 interface ItemRecord {
   readonly setting: string;
   readonly target: Record<string, string | number>;
@@ -79,6 +87,8 @@ interface ItemRecord {
   readonly test_read: unknown;
   readonly restore_read: unknown;
   readonly final_read: unknown;
+  readonly rewrite_read: unknown;
+  readonly stored: unknown;
   readonly verdict: string | null;
 }
 const itemsOf = (record: Record<string, any>) => record.data.items as ItemRecord[];
@@ -247,16 +257,19 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     expect(itemsOf(record).filter((item) => item.verdict === "unsettled")).toHaveLength(1);
   });
 
-  it("refuses a value read between its write's steps before any write", async () => {
+  it("writes a value read between its write's steps back as the unit stored it (ST-29)", async () => {
     // 0.01 dB: the input gain's write plans 0 dB for it.
     const gain = keyOf("URX22", "input.gain", { input: 1 }) as string;
-    const { peer } = await unit("URX22", { ...fullUnit("URX22"), [gain]: 1 });
+    const values = { ...fullUnit("URX22"), [gain]: 1 };
+    const { peer, state, writes } = await unit("URX22", values);
     const run = await urx(["self-test", "--json"], peer.listPort);
-    expect(run.exit).toBe(1);
+    expect(run.exit).toBe(0);
     const record = result(run.stdout);
-    expect(record.data.refused).toBe(true);
-    expect(itemOf(record, "input.gain", { input: 1 })?.verdict).toBe("unrestorable");
-    expect(writesOf(peer.requests)).toEqual([]);
+    expect(record.data).toMatchObject({ refused: false, restored: true, restore_lines: [], left_without_line: [] });
+    expect(itemOf(record, "input.gain", { input: 1 })).toMatchObject({ verdict: "round_tripped", stored: [{ kind: "numeric", value: "1" }] });
+    // Floored first, then written back last with the raw value read.
+    expect(writes.filter((write) => write.key === gain).map((write) => String(write.value)).at(-1)).toBe("1");
+    expectAsRead(state(), values);
   });
 
   it("floors only settings on a grid, at every target on every model", async () => {
@@ -268,24 +281,119 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     }
   });
 
-  it("refuses an unrestorable value read before any write", async () => {
-    // Raw 0 is no stereo channel and side (F13-L-A): the panel selection reads unmapped, which no write gives.
-    const { peer } = await unit("URX22", { ...fullUnit("URX22"), "762:0:0": 0 });
+  it("tests an LCD selection of no fixed stereo channel, and writes it back as the unit stored it (ST-29)", async () => {
+    // Raw 0 is no stereo channel and side (F13-L-A): the panel selection reads unmapped, which no command writes.
+    const values = { ...fullUnit("URX22"), "762:0:0": 0 };
+    const { peer, state } = await unit("URX22", values);
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(0);
+    const record = result(run.stdout);
+    expect(record.error).toBeNull();
+    expect(record.data).toMatchObject({ refused: false, restored: true, restore_lines: [] });
+    expect(itemOf(record, "panel.stereo-selection", {})).toMatchObject({ captured: "unmapped", verdict: "round_tripped", stored: [{ kind: "numeric", value: "0" }], restore_read: "unmapped", final_read: "unmapped" });
+    expect(writesOf(peer.requests).filter((key) => key === "762:0:0")).toHaveLength(2);
+    expectAsRead(state(), values);
+    const human = await urx(["self-test"], peer.listPort);
+    expect(human.stdout).toMatch(/\ncheck: [0-9]+ items to write, 1 of them to write back as the unit stores them, 0 with side effects not to write, 0 names held as presets not to write\n/);
+    const dry = await urx(["self-test", "--dry-run"], peer.listPort);
+    expect(dry.exit).toBe(0);
+    expect(dry.stdout).toContain("; nothing is written (dry run)");
+    expect(dry.stdout).toMatch(/\ncheck: [0-9]+ items to write, 1 of them to write back as the unit stores them, /);
+  });
+
+  it("writes a value back once more as the unit stored it, when its write back read as another value (ST-29, ST-31)", async () => {
+    const values = { ...fullUnit("URX22"), "762:0:0": 0 };
+    // The selection's write back as stored is taken as channel 3 right, not its test value; its second write back is taken.
+    let writesOfIt = 0;
+    const { peer, state, writes } = await unit("URX22", values, { storeWrite: (path) => (path.endsWith("/762:0:0") && ++writesOfIt === 2 ? 257 : undefined) });
     const run = await urx(["self-test", "--json"], peer.listPort);
     expect(run.exit).toBe(1);
     const record = result(run.stdout);
-    expect(record.error).toMatchObject({ code: "precondition_failed" });
-    expect(record.data).toMatchObject({ refused: true, restored: true, restore_lines: [] });
-    expect(itemOf(record, "panel.stereo-selection", {})?.verdict).toBe("unrestorable");
-    expect(itemsOf(record).filter((item) => item.verdict === "unrestorable")).toHaveLength(1);
-    expect(writesOf(peer.requests)).toEqual([]);
-    const human = await urx(["self-test"], peer.listPort);
-    expect(human.stdout).toContain("check: 1 values read cannot be written back as read; nothing was written");
-    expect(human.stdout).toContain("panel stereo-selection: unrestorable, read unmapped");
-    const dry = await urx(["self-test", "--dry-run"], peer.listPort);
-    expect(dry.exit).toBe(1);
-    expect(dry.stdout).toContain("; nothing is written (dry run)");
-    expect(dry.stdout).toContain("check: 1 values read cannot be written back as read; nothing would be written");
+    expect(itemOf(record, "panel.stereo-selection", {})).toMatchObject({ verdict: "restore_mismatch", rewrite_read: "unmapped" });
+    expect(rewritten(record, writes)).toEqual(["762:0:0"]);
+    expect(String(writes.at(-1)?.value)).toBe("0");
+    expect(record.data).toMatchObject({ restored: true, restore_lines: [], left_without_line: [] });
+    expectAsRead(state(), values);
+  });
+
+  it("lists a value to write back as the unit stored it with no restore line, after a stop at once", async () => {
+    const values = { ...fullUnit("URX22"), "762:0:0": 0 };
+    // A Console Lock at the selection's test write: its write back is not sent.
+    const locking = { onWrite: (key: string) => key === "762:0:0" && peer?.notify("<id-a>", LOCK, 1) };
+    const first = await unit("URX22", values, locking);
+    const run = await urx(["self-test", "--json"], first.peer.listPort);
+    expect(run.exit).toBe(6);
+    const record = result(run.stdout);
+    expect(itemOf(record, "panel.stereo-selection", {})?.verdict).toBe("not_restored");
+    expect((record.data.restore_lines as string[]).some((line) => line.startsWith("panel stereo-selection set"))).toBe(false);
+    expect(record.data.left_without_line).toEqual([{ setting: "panel.stereo-selection", target: {}, stored: [{ kind: "numeric", value: "0" }] }]);
+    // The same, from a unit as first read, in the human output.
+    await first.peer.close();
+    const again = await unit("URX22", values, locking);
+    const human = await urx(["self-test"], again.peer.listPort);
+    expect(human.stdout).toContain("self-test: these were not restored, and no command writes a value back as the unit stored it; each is shown as first read:\npanel stereo-selection: read unmapped\n");
+  });
+
+  it("takes a value its write cannot give back as unread where its read as stored fails, and writes no setting whose write changes others", async () => {
+    // The selection reads unmapped, then the unit refuses its read as stored.
+    const { peer } = await unit("URX22", { ...fullUnit("URX22"), "762:0:0": 0 }, { readSequences: { "/vd/parameters/762:0:0": [0, { code: 404 }] } });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    const record = result(run.stdout);
+    expect(itemOf(record, "panel.stereo-selection", {})).toMatchObject({ verdict: "unread", stored: null });
+    expect(itemOf(record, "channel.stereo-link", { channel: 1 })?.verdict).toBe("unrestorable_effect");
+    expect(writesOf(peer.requests)).not.toContain("762:0:0");
+  });
+
+  it("takes a notification of a value written back as stored after its final read, and writes it back once more", async () => {
+    // After the selection's final read (its capture, its read as stored, its test read, its read after its write back, its final
+    // read), the unit moves it to another value no stereo channel has, and notifies it.
+    let reads = 0;
+    const { peer, state, writes } = await unit("URX22", { ...fullUnit("URX22"), "762:0:0": 0 }, {
+      onRead: (key, parameters) => {
+        if (key !== "762:0:0" || ++reads !== 5) return;
+        queueMicrotask(() => {
+          (parameters as Map<string, number | string>).set("762:0:0", 1);
+          peer?.notify("<id-a>", "/vd/parameters/762:0:0", 1);
+        });
+      },
+    });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(0);
+    const record = result(run.stdout);
+    expect(itemOf(record, "panel.stereo-selection", {})).toMatchObject({ verdict: "round_tripped", final_read: "unmapped", rewrite_read: "unmapped" });
+    expect(rewritten(record, writes)).toEqual(["762:0:0"]);
+    expect(String(state().get("762:0:0"))).toBe("0");
+  });
+
+  it("writes a knob assignment the command does not list back as the unit stored it (ST-29)", async () => {
+    const [named, first, second] = KNOB_RULES["knob.assignment"].components.map((component) => `${component.paramId}:0:0`) as [string, string, string];
+    const values = { ...fullUnit("URX22"), [named]: "No Assign", [first]: "Screen", [second]: "" };
+    const { peer, state } = await unit("URX22", values);
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(0);
+    const record = result(run.stdout);
+    const target = (targetsOf(settingDefinitions["knob.assignment"].rule, "URX22") as Record<string, string | number>[])[0] as Record<string, string | number>;
+    expect(itemOf(record, "knob.assignment", target)).toMatchObject({
+      verdict: "round_tripped",
+      stored: [
+        { kind: "text", value: "No Assign" },
+        { kind: "text", value: "Screen" },
+        { kind: "text", value: "" },
+      ],
+    });
+    expectAsRead(state(), values);
+  });
+
+  it("leaves a name held as a preset unwritten, and writes everything else, side-effect settings included (ST-30)", async () => {
+    const name = keyOf("URX22", "channel.name", { channel: 1 }) as string;
+    const { peer } = await unit("URX22", { ...fullUnit("URX22"), [name]: 3 });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(0);
+    const record = result(run.stdout);
+    expect(itemOf(record, "channel.name", { channel: 1 })).toMatchObject({ verdict: "unrestorable", planned: null, stored: null });
+    expect(writesOf(peer.requests)).not.toContain(name);
+    expect(itemOf(record, "channel.stereo-link", { channel: 1 })?.verdict).toBe("round_tripped");
+    expect(record.data).toMatchObject({ refused: false, restored: true });
   });
 
   it("tests a recorder source only while the recorder is stopped", async () => {
@@ -342,21 +450,49 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     expect(writes).toContain(keyOf("URX22", "channel.comp.threshold", { channel: 2 }));
   });
 
-  it("reports a write back read as another value as restore_mismatch, lists its restore line and exits 6", async () => {
+  it("writes a write back read as another value back once more, alone, and reports it as restore_mismatch (ST-31)", async () => {
     const values = fullUnit("URX22");
     const pan = keyOf("URX22", "channel.pan", { channel: 1 }) as string;
     values[pan] = 10;
-    // The pan takes its test write; its write back stores 5.
+    // The pan takes its test write; its write back stores 5; its second write back is taken.
     let panWrites = 0;
     const storeWrite = (path: string) => (path.endsWith(`/${pan}`) && ++panWrites === 2 ? 5 : undefined);
-    const { peer } = await unit("URX22", values, { storeWrite });
+    const { peer, state, writes } = await unit("URX22", values, { storeWrite });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(1);
+    const record = result(run.stdout);
+    expect(record.error).toBeNull();
+    expect(record.data).toMatchObject({ restored: true, restore_lines: [] });
+    expect(itemOf(record, "channel.pan", { channel: 1 })).toMatchObject({ verdict: "restore_mismatch", restore_read: { value: 5 }, final_read: { value: 5 }, rewrite_read: { value: 10 } });
+    expect(rewritten(record, writes)).toEqual([pan]);
+    expectAsRead(state(), values);
+    const human = await urx(["self-test"], peer.listPort);
+    expect(human.stdout).toContain("\nrewrite: 0 writes, 0 reads\n");
+  });
+
+  it("lists the restore line of a write back read as another value twice, and exits 6", async () => {
+    const values = fullUnit("URX22");
+    const pan = keyOf("URX22", "channel.pan", { channel: 1 }) as string;
+    values[pan] = 10;
+    // The pan's write back and its second write back store 5; a later write is taken.
+    let panWrites = 0;
+    const storeWrite = (path: string) => (path.endsWith(`/${pan}`) && [2, 3].includes(++panWrites) ? 5 : undefined);
+    const { peer, state } = await unit("URX22", values, { storeWrite });
     const run = await urx(["self-test", "--json"], peer.listPort);
     expect(run.exit).toBe(6);
     const record = result(run.stdout);
-    expect(record.error).toBeNull();
     expect(record.data).toMatchObject({ restored: false, restore_lines: ["channel pan set --channel=1 --value=10"] });
-    expect(itemOf(record, "channel.pan", { channel: 1 })?.verdict).toBe("restore_mismatch");
+    expect(itemOf(record, "channel.pan", { channel: 1 })).toMatchObject({ verdict: "restore_mismatch", rewrite_read: { value: 5 } });
     expect(itemsOf(record).filter((item) => item.verdict === "restore_mismatch" || item.verdict === "not_restored")).toHaveLength(1);
+    const replay = await urx(["run", commandFile(record.data.restore_lines as string[])], peer.listPort);
+    expect(replay.exit).toBe(0);
+    expectAsRead(state(), values);
+    // The same, from a unit as first read, in the human output.
+    await peer.close();
+    panWrites = 0;
+    const again = await unit("URX22", values, { storeWrite });
+    const human = await urx(["self-test"], again.peer.listPort);
+    expect(human.stdout).toMatch(/\nchannel pan \(channel 1\): restore_mismatch, read [^,]+, wrote [^,]+, read back [^,]+, after the write back [^,]+, at the end [^,]+, after writing it back again [^,\n]+\n/);
   });
 
   it("refuses a run whose output level, bus master or input gain cannot be read, before any write", async () => {
@@ -369,6 +505,8 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     expect(record.data).toMatchObject({ refused: true, restored: true, restore_lines: [] });
     expect(itemOf(record, "output.level", { output: "phones-1" })?.verdict).toBe("unread");
     expect(writesOf(peer.requests)).toEqual([]);
+    const human = await urx(["self-test"], peer.listPort);
+    expect(human.stdout).toContain("\ncheck: an output level, a bus master or an input gain could not be read; nothing was written\n");
   });
 
   it("writes the levels back and nothing else when one does not read back at its lowest value", async () => {
@@ -510,14 +648,47 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     expect(String(state().get(link))).toBe("0");
   });
 
-  it("lists among the restore lines a setting a side-effect write changed natively, when a stop comes before its write back", async () => {
+  it("round-trips SSMCS Morphing and a REV-X Room Size on their own, before the settings they change are tested (ST-28)", async () => {
+    const values = fullUnit("URX22");
+    const morphing = keyOf("URX22", "channel.ssmcs.morphing", { channel: 1 }) as string;
+    const q = keyOf("URX22", "channel.ssmcs.sidechain.q", { channel: 1 }) as string;
+    const moved = otherRaw("URX22", "channel.ssmcs.sidechain.q", { channel: 1 }, values[q] as number) as number;
+    const fx: FxParameterRule = FX_RETURN_RULES["bus.fx.parameter"];
+    const rev = fx.effects["rev-x-hall"];
+    const room = `${fx.buses["fx-1"]?.array}:0:${rev?.parameters["room-size"]?.slot}`;
+    const time = `${fx.buses["fx-1"]?.array}:0:${rev?.parameters["reverb-time"]?.slot}`;
+    // Every Morphing write moves the sidechain Q, as the unit rewrites what Morphing drives.
+    const { peer, state, writes } = await unit("URX22", values, { writeEffects: { [`/vd/parameters/${morphing}`]: { [q]: moved } } });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    const record = result(run.stdout);
+    expect(itemsOf(record).filter((item) => !["round_tripped", "excluded", "not_applicable", null].includes(item.verdict)).map((item) => `${item.setting} ${JSON.stringify(item.target)} ${item.verdict}`)).toEqual([]);
+    expect(run.exit).toBe(0);
+    for (const [key, setting, target] of [
+      [morphing, "channel.ssmcs.morphing", { channel: 1 }],
+      [room, "bus.fx.parameter", { bus: "fx-1", effect: "rev-x-hall", parameter: "room-size" }],
+    ] as const) {
+      expect(itemOf(record, setting, target)?.class, setting).toBe("side_effect");
+      const at = writes.flatMap((write, index) => (write.key === key ? [index] : []));
+      // Its test write and its write back follow each other.
+      expect(at[1], setting).toBe((at[0] as number) + 1);
+    }
+    const keys = writes.map((write) => write.key);
+    expect(keys.indexOf(q)).toBeGreaterThan(keys.indexOf(morphing) + 1);
+    expect(keys.indexOf(time)).toBeGreaterThan(keys.indexOf(room) + 1);
+    expect(record.data).toMatchObject({ restored: true, restore_lines: [] });
+    expectAsRead(state(), values);
+    expect(SIDE_EFFECT_SETTINGS.has("channel.ssmcs.morphing")).toBe(true);
+    expect(SIDE_EFFECT_PARAMETERS.has("room-size")).toBe(true);
+  });
+
+  it("writes back a setting a side-effect write changed natively, when Ctrl+C comes before its test write (ST-32)", async () => {
     const values = fullUnit("URX22");
     const link = keyOf("URX22", "channel.stereo-link", { channel: 1 }) as string;
     const pan = keyOf("URX22", "channel.pan", { channel: 1 }) as string;
     values[pan] = 10;
     const signal = interrupts();
     let linkWrites = 0;
-    const { peer, state } = await unit("URX22", values, {
+    const { peer, state, writes } = await unit("URX22", values, {
       writeEffects: { [`/vd/parameters/${link}`]: { [pan]: 0 } },
       // Ctrl+C once the link has been written and written back, before the pan's own test write.
       onWrite: (key) => {
@@ -527,27 +698,29 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     const run = await urx(["self-test", "--json"], peer.listPort, { interrupts: signal });
     expect(run.exit).toBe(130);
     const record = result(run.stdout);
-    expect(writesOf(peer.requests)).not.toContain(pan);
-    expect(record.data.restore_lines).toContain("channel pan set --channel=1 --value=10");
-    expect(itemOf(record, "channel.pan", { channel: 1 })?.verdict).toBe("not_restored");
-    const replay = await urx(["run", commandFile(record.data.restore_lines as string[])], peer.listPort);
-    expect(replay.exit).toBe(0);
+    expect(record.error).toMatchObject({ code: "interrupted" });
+    // No test write after the Ctrl+C; the pan's only write is its write back.
+    expect(writes.filter((write) => write.key === pan).map((write) => String(write.value))).toEqual(["10"]);
+    expect(record.data).toMatchObject({ restored: true, restore_lines: [] });
+    expect(itemOf(record, "channel.pan", { channel: 1 })).toMatchObject({ verdict: null, restore_read: { value: 10 } });
     expectAsRead(state(), values);
   });
 
-  it("lists a setting a later write back changed natively, after the run wrote everything back", async () => {
+  it("writes back once more a setting a later write back changed natively, after the run wrote everything back (ST-31)", async () => {
     const pan = keyOf("URX22", "channel.pan", { channel: 1 }) as string;
     const values = { ...fullUnit("URX22"), "725:0:0": 50, [pan]: 10 };
     // Every write of the phones level centres channel 1's pan: its last one comes after the pan's write back.
-    const { peer, state } = await unit("URX22", values, { writeEffects: { "/vd/parameters/725:0:0": { [pan]: 0 } } });
+    const { peer, state, writes } = await unit("URX22", values, { writeEffects: { "/vd/parameters/725:0:0": { [pan]: 0 } } });
     const run = await urx(["self-test", "--json"], peer.listPort);
-    expect(run.exit).toBe(6);
+    expect(run.exit).toBe(0);
     const record = result(run.stdout);
-    expect(record.data).toMatchObject({ restored: false, restore_lines: ["channel pan set --channel=1 --value=10"] });
-    expect(itemOf(record, "channel.pan", { channel: 1 })?.verdict).toBe("not_restored");
-    const replay = await urx(["run", commandFile(record.data.restore_lines as string[])], peer.listPort);
-    expect(replay.exit).toBe(0);
+    expect(record.data).toMatchObject({ restored: true, restore_lines: [] });
+    expect(itemOf(record, "channel.pan", { channel: 1 })).toMatchObject({ verdict: "round_tripped", final_read: { value: 0 }, rewrite_read: { value: 10 } });
+    expect(rewritten(record, writes)).toEqual([pan]);
+    expect((record.data.phases as { phase: string; reads: number; writes: number }[]).find((phase) => phase.phase === "rewrite")).toMatchObject({ writes: 1, reads: 1 });
     expectAsRead(state(), values);
+    const human = await urx(["self-test"], peer.listPort);
+    expect(human.stdout).toContain("\nrewrite: 1 writes, 1 reads\n");
   });
 
   it("takes a setting notified after its write back but read at the end as it was read as written back", async () => {
@@ -578,7 +751,7 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     expectAsRead(state(), values);
   });
 
-  it("takes a notification after an item's final read over that read", async () => {
+  it("takes a notification after an item's final read over that read, and writes the item back once more", async () => {
     const pan = keyOf("URX22", "channel.pan", { channel: 1 }) as string;
     const values = { ...fullUnit("URX22"), [pan]: 10 };
     // The pan's reads: the capture, after its test write, after its write back, then its final read; once that read is
@@ -594,11 +767,12 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
       },
     });
     const run = await urx(["self-test", "--json"], peer.listPort);
-    expect(run.exit).toBe(6);
+    expect(run.exit).toBe(0);
     const record = result(run.stdout);
-    expect(panReads).toBe(4);
-    expect(itemOf(record, "channel.pan", { channel: 1 })).toMatchObject({ verdict: "not_restored", final_read: { value: 10, state: "finite" } });
-    expect(record.data).toMatchObject({ restored: false, restore_lines: ["channel pan set --channel=1 --value=10"] });
+    // The fifth read follows its second write back.
+    expect(panReads).toBe(5);
+    expect(itemOf(record, "channel.pan", { channel: 1 })).toMatchObject({ verdict: "round_tripped", final_read: { value: 10, state: "finite" }, rewrite_read: { value: 10 } });
+    expect(record.data).toMatchObject({ restored: true, restore_lines: [] });
   });
 
   it("takes a notification back to the value first read after an item's final read as written back", async () => {
@@ -683,9 +857,11 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
         });
         const run = await urx(["self-test", "--json"], peer.listPort);
         const record = result(run.stdout);
-        expect(reads, `${label} ${back}`).toBe(4);
-        expect(itemOf(record, setting, target)?.verdict, `${label} ${back}`).toBe(back ? "round_tripped" : "not_restored");
-        expect(run.exit, `${label} ${back}`).toBe(back ? 0 : 6);
+        // Decoded as changed, the item is written back once more and read a fifth time.
+        expect(reads, `${label} ${back}`).toBe(back ? 4 : 5);
+        expect(itemOf(record, setting, target)?.verdict, `${label} ${back}`).toBe("round_tripped");
+        expect(itemOf(record, setting, target)?.rewrite_read === null, `${label} ${back}`).toBe(back);
+        expect(run.exit, `${label} ${back}`).toBe(0);
         await peer.close();
       }
     });
@@ -693,9 +869,9 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
 
   it("tells a name's text from a preset index of the same digits in a notification after its final read", async () => {
     const name = keyOf("URX22", "channel.name", { channel: 1 }) as string;
-    for (const [notified, verdict] of [
-      ["3", "round_tripped"],
-      [3, "not_restored"],
+    for (const [notified, again] of [
+      ["3", false],
+      [3, true],
     ] as const) {
       // The name reads the text "3"; after its final read, the unit notifies the text "3", or the preset index 3.
       let reads = 0;
@@ -706,13 +882,13 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
         },
       });
       const run = await urx(["self-test", "--json"], peer.listPort);
-      expect(reads).toBe(4);
-      expect(itemOf(result(run.stdout), "channel.name", { channel: 1 })?.verdict, `${typeof notified}`).toBe(verdict);
+      expect(reads).toBe(again ? 5 : 4);
+      expect(itemOf(result(run.stdout), "channel.name", { channel: 1 })?.rewrite_read === null, `${typeof notified}`).toBe(!again);
       await peer.close();
     }
   });
 
-  it("finds at the end a setting the unit changed without a notification, and lists it", async () => {
+  it("finds at the end a setting the unit changed without a notification, and writes it back once more", async () => {
     const pan = keyOf("URX22", "channel.pan", { channel: 1 }) as string;
     const values = { ...fullUnit("URX22"), "725:0:0": 50, [pan]: 10 };
     let levelWrites = 0;
@@ -723,15 +899,11 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
       },
     });
     const run = await urx(["self-test", "--json"], peer.listPort);
-    expect(run.exit).toBe(6);
+    expect(run.exit).toBe(0);
     const record = result(run.stdout);
-    expect(itemOf(record, "channel.pan", { channel: 1 })).toMatchObject({ verdict: "not_restored", final_read: { value: 0, state: "finite" } });
-    expect(record.data).toMatchObject({ restored: false, restore_lines: ["channel pan set --channel=1 --value=10"] });
-    const replay = await urx(["run", commandFile(record.data.restore_lines as string[])], peer.listPort);
-    expect(replay.exit).toBe(0);
+    expect(itemOf(record, "channel.pan", { channel: 1 })).toMatchObject({ verdict: "round_tripped", final_read: { value: 0, state: "finite" }, rewrite_read: { value: 10 } });
+    expect(record.data).toMatchObject({ restored: true, restore_lines: [] });
     expect(String(state().get(pan))).toBe("10");
-    const human = await urx(["self-test"], peer.listPort);
-    expect(human.stdout).toMatch(/\nchannel pan \(channel 1\): not_restored, read [^,]+, wrote [^,]+, read back [^,]+, after the write back [^,]+, at the end [^,\n]+\n/);
   });
 
   it("follows a restore line of a side-effect setting with the lines of what its round trip was seen to change", async () => {
@@ -741,17 +913,19 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     values[pan] = 10;
     // Every link write centres the pan; the link's last write back stores On.
     let linkWrites = 0;
-    const { peer, state } = await unit("URX22", values, {
+    const { peer, state, writes } = await unit("URX22", values, {
       writeEffects: { [`/vd/parameters/${link}`]: { [pan]: 0 } },
-      storeWrite: (path) => (path.endsWith(`/${link}`) && ++linkWrites === 3 ? 1 : undefined),
+      // Its second write back stores On too; a later write is taken.
+      storeWrite: (path) => (path.endsWith(`/${link}`) && [3, 4].includes(++linkWrites) ? 1 : undefined),
     });
     const run = await urx(["self-test", "--json"], peer.listPort);
     expect(run.exit).toBe(6);
     const record = result(run.stdout);
     expect(itemOf(record, "channel.stereo-link", { channel: 1 })?.verdict).toBe("restore_mismatch");
-    // The pan was written back after the link and reads as it was read; its line follows the link's.
+    // The pan was written back after the link and reads as it was read; its line follows the link's, as its second write back did.
     expect(itemOf(record, "channel.pan", { channel: 1 })?.verdict).toBe("round_tripped");
     expect(record.data.restore_lines).toEqual(["channel stereo-link set --channel=1 --value=off", "channel pan set --channel=1 --value=10"]);
+    expect(rewritten(record, writes)).toEqual([link, pan]);
     const replay = await urx(["run", commandFile(record.data.restore_lines as string[])], peer.listPort);
     expect(replay.exit).toBe(0);
     expectAsRead(state(), values);
@@ -764,9 +938,10 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     const moved = otherRaw("URX22", "channel.comp.threshold", { channel: 1 }, values[threshold] as number) as number;
     // Every preset write moves the Threshold; the preset's last write back stores another preset.
     let presetWrites = 0;
-    const { peer, state } = await unit("URX22", values, {
+    const { peer, state, writes } = await unit("URX22", values, {
       writeEffects: { [`/vd/parameters/${preset}`]: { [threshold]: moved } },
-      storeWrite: (path, value) => (path.endsWith(`/${preset}`) && ++presetWrites === 3 ? otherRaw("URX22", "channel.ssmcs.preset", { channel: 1 }, value) : undefined),
+      // Its second write back stores another preset too; a later write is taken.
+      storeWrite: (path, value) => (path.endsWith(`/${preset}`) && [3, 4].includes(++presetWrites) ? otherRaw("URX22", "channel.ssmcs.preset", { channel: 1 }, value) : undefined),
     });
     const run = await urx(["self-test", "--json"], peer.listPort);
     expect(run.exit).toBe(6);
@@ -776,6 +951,9 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     expect(at("channel ssmcs preset set --channel=1 ")).toBeGreaterThanOrEqual(0);
     expect(at("channel comp threshold set --channel=1 ")).toBeGreaterThan(at("channel ssmcs preset set --channel=1 "));
     expect(lines.filter((line) => line.startsWith("channel comp threshold set --channel=1 "))).toHaveLength(1);
+    const again = rewritten(record, writes);
+    expect(again.indexOf(threshold)).toBeGreaterThan(again.indexOf(preset));
+    expect(again.filter((key) => key === threshold)).toHaveLength(1);
     const replay = await urx(["run", commandFile(lines)], peer.listPort);
     expect(replay.exit).toBe(0);
     expectAsRead(state(), values);
@@ -791,7 +969,8 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     let linkWrites = 0;
     const { peer, state } = await unit("URX22", values, {
       writeEffects: { [`/vd/parameters/${link}`]: { [oneKnob]: 1 }, [`/vd/parameters/${oneKnob}`]: { [threshold]: moved } },
-      storeWrite: (path) => (path.endsWith(`/${link}`) && ++linkWrites === 3 ? 1 : undefined),
+      // Its second write back stores On too; a later write is taken.
+      storeWrite: (path) => (path.endsWith(`/${link}`) && [3, 4].includes(++linkWrites) ? 1 : undefined),
     });
     const run = await urx(["self-test", "--json"], peer.listPort);
     expect(run.exit).toBe(6);
@@ -815,7 +994,8 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     // Turning Auto Makeup Off moves the Gain; Auto Makeup's last write back stores On, leaving the Gain as it was read.
     let makeupWrites = 0;
     const { peer, state } = await unit("URX22", values, {
-      storeWrite: (path) => (path.endsWith(`/${makeup}`) && ++makeupWrites === 3 ? 1 : undefined),
+      // Its second write back stores On too; a later write is taken.
+      storeWrite: (path) => (path.endsWith(`/${makeup}`) && [3, 4].includes(++makeupWrites) ? 1 : undefined),
       onWrite: (key, value, parameters) => {
         if (key !== makeup || Number(value) !== 0) return;
         (parameters as Map<string, number | string>).set(gain, moved);
@@ -835,14 +1015,14 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     expectAsRead(state(), values);
   });
 
-  it("orders a chain of side-effect lines so each runs before every line of what it changes", async () => {
+  it("orders a chain of side-effect lines so each runs before every line of what it changes, as the second write back runs", async () => {
     const values = fullUnit("URX22");
     const at = (setting: string) => keyOf("URX22", setting, { channel: 1 }) as string;
     const [mode, oneKnob, makeup, level, pan] = ["channel.processing-mode", "channel.comp.one-knob.on", "channel.comp.auto-makeup", "channel.comp.one-knob.level", "channel.pan"].map(at) as string[];
     const other = (setting: string, key: string) => otherRaw("URX22", setting, { channel: 1 }, values[key] as number | string);
     // The 1-knob level's writes change Auto Makeup, Auto Makeup's the 1-knob, the 1-knob's the processing mode, and the
     // mode's the pan: each final write back changes the one written back before it.
-    const { peer, state } = await unit("URX22", values, {
+    const { peer, state, writes } = await unit("URX22", values, {
       writeEffects: {
         [`/vd/parameters/${level}`]: { [makeup]: other("channel.comp.auto-makeup", makeup) },
         [`/vd/parameters/${makeup}`]: { [oneKnob]: other("channel.comp.one-knob.on", oneKnob) },
@@ -851,15 +1031,13 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
       },
     });
     const run = await urx(["self-test", "--json"], peer.listPort);
-    expect(run.exit).toBe(6);
     const record = result(run.stdout);
-    const lines = record.data.restore_lines as string[];
-    const index = (prefix: string) => lines.findIndex((line) => line.startsWith(prefix));
-    const order = ["channel comp auto-makeup set ", "channel comp one-knob on set ", "channel processing-mode set ", "channel pan set "].map(index);
+    // The second write back runs in the order the lines would, each before what it changes, and puts everything back.
+    const again = rewritten(record, writes);
+    const order = [makeup, oneKnob, mode, pan].map((key) => again.indexOf(key));
     expect(order.every((position) => position >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
-    const replay = await urx(["run", commandFile(lines)], peer.listPort);
-    expect(replay.exit).toBe(0);
+    expect(record.data).toMatchObject({ restored: true, restore_lines: [] });
     expectAsRead(state(), values);
   });
 
@@ -870,7 +1048,7 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     const otherMode = otherRaw("URX22", "channel.processing-mode", { channel: 1 }, values[mode] as number | string);
     const otherPreset = otherRaw("URX22", "channel.ssmcs.preset", { channel: 1 }, values[preset] as number | string);
     // Writing another processing mode moves the preset; writing the mode read moves nothing; every preset write moves the mode.
-    const { peer, state } = await unit("URX22", values, {
+    const { peer, state, writes } = await unit("URX22", values, {
       onWrite: (key, value, parameters) => {
         const held = parameters as Map<string, number | string>;
         if (key === mode && String(value) !== String(values[mode])) {
@@ -884,15 +1062,13 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
       },
     });
     const run = await urx(["self-test", "--json"], peer.listPort);
-    expect(run.exit).toBe(6);
     const record = result(run.stdout);
-    expect(["not_restored", "restore_mismatch"]).toContain(itemOf(record, "channel.processing-mode", { channel: 1 })?.verdict);
-    const lines = record.data.restore_lines as string[];
-    const at = (prefix: string) => lines.findIndex((line) => line.startsWith(prefix));
-    expect(at("channel ssmcs preset set --channel=1 ")).toBeGreaterThanOrEqual(0);
-    expect(at("channel processing-mode set --channel=1 ")).toBeGreaterThan(at("channel ssmcs preset set --channel=1 "));
-    const replay = await urx(["run", commandFile(lines)], peer.listPort);
-    expect(replay.exit).toBe(0);
+    expect(itemOf(record, "channel.processing-mode", { channel: 1 })?.final_read).not.toEqual(itemOf(record, "channel.processing-mode", { channel: 1 })?.captured);
+    // The second write back writes the preset before the mode it moves, and puts both back.
+    const again = rewritten(record, writes);
+    expect(again.indexOf(preset)).toBeGreaterThanOrEqual(0);
+    expect(again.indexOf(mode)).toBeGreaterThan(again.indexOf(preset));
+    expect(record.data).toMatchObject({ restored: true, restore_lines: [] });
     expectAsRead(state(), values);
   });
 
@@ -906,7 +1082,7 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     const otherPreset = otherRaw("URX22", "channel.ssmcs.preset", { channel: 1 }, values[preset] as number | string);
     const moved = otherRaw("URX22", "input.clip-safe", { input: 1 }, values[threshold] as number) as number;
     // Another mode moves the preset; every preset write moves the mode and Clip Safe, each notified where it changes.
-    const { peer, state } = await unit("URX22", values, {
+    const { peer, state, writes } = await unit("URX22", values, {
       onWrite: (key, value, parameters) => {
         const held = parameters as Map<string, number | string>;
         const move = (at: string, to: number | string) => {
@@ -922,14 +1098,13 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
       },
     });
     const run = await urx(["self-test", "--json"], peer.listPort);
-    expect(run.exit).toBe(6);
-    const lines = result(run.stdout).data.restore_lines as string[];
-    const at = (prefix: string) => lines.findIndex((line) => line.startsWith(prefix));
-    const group = [at("channel processing-mode set --channel=1 "), at("channel ssmcs preset set --channel=1 ")];
+    const record = result(run.stdout);
+    // The second write back writes the group before Clip Safe, which it changes, and puts all three back.
+    const again = rewritten(record, writes);
+    const group = [again.indexOf(mode), again.indexOf(preset)];
     expect(group.every((index) => index >= 0)).toBe(true);
-    expect(at("input clip-safe set --input=1 ")).toBeGreaterThan(Math.max(...group));
-    const replay = await urx(["run", commandFile(lines)], peer.listPort);
-    expect(replay.exit).toBe(0);
+    expect(again.indexOf(threshold)).toBeGreaterThan(Math.max(...group));
+    expect(record.data).toMatchObject({ restored: true, restore_lines: [] });
     expectAsRead(state(), values);
   });
 
@@ -1173,7 +1348,7 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     expectAsRead(state(), values);
   });
 
-  it("does not write back a setting a write back left the unit driving, and lists it", async () => {
+  it("does not write back a setting a write back left the unit driving, until its control is written back again", async () => {
     const values = fullUnit("URX22");
     const threshold = keyOf("URX22", "channel.comp.threshold", { channel: 1 }) as string;
     const makeup = keyOf("URX22", "channel.comp.auto-makeup", { channel: 1 }) as string;
@@ -1188,12 +1363,13 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
       },
     });
     const run = await urx(["self-test", "--json"], peer.listPort);
-    expect(run.exit).toBe(6);
+    expect(run.exit).toBe(0);
     const record = result(run.stdout);
-    // The Gain's test write only.
-    expect(writes.filter((write) => write.key === gain)).toHaveLength(1);
-    expect(itemOf(record, "channel.comp.gain", { channel: 1 })?.verdict).toBe("not_restored");
-    expect(itemOf(record, "channel.comp.auto-makeup", { channel: 1 })?.verdict).toBe("not_restored");
+    // Before the second write back, the Gain's test write only; Auto Makeup written back Off, the Gain is written back after it.
+    const again = rewritten(record, writes);
+    expect(writes.slice(0, writes.length - again.length).filter((write) => write.key === gain)).toHaveLength(1);
+    expect(again.indexOf(gain)).toBeGreaterThan(again.indexOf(makeup));
+    expect(record.data).toMatchObject({ restored: true, restore_lines: [] });
   });
 
   it("does not write back a setting whose control's write back read as another value", async () => {
@@ -1202,11 +1378,12 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     const gain = keyOf("URX22", "channel.comp.gain", { channel: 1 }) as string;
     // Auto Makeup's last write back stores On: its round trip's two writes, then the final write back.
     let makeupWrites = 0;
-    const { peer, writes } = await unit("URX22", values, { storeWrite: (path) => (path.endsWith(`/${makeup}`) && ++makeupWrites === 3 ? 1 : undefined) });
+    // Its second write back stores On too.
+    const { peer, writes } = await unit("URX22", values, { storeWrite: (path) => (path.endsWith(`/${makeup}`) && [3, 4].includes(++makeupWrites) ? 1 : undefined) });
     const run = await urx(["self-test", "--json"], peer.listPort);
     expect(run.exit).toBe(6);
     const record = result(run.stdout);
-    expect(makeupWrites).toBe(3);
+    expect(makeupWrites).toBe(4);
     expect(writes.filter((write) => write.key === gain)).toHaveLength(1);
     expect(itemOf(record, "channel.comp.auto-makeup", { channel: 1 })?.verdict).toBe("restore_mismatch");
     expect(itemOf(record, "channel.comp.gain", { channel: 1 })?.verdict).toBe("not_restored");
@@ -1352,7 +1529,7 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
   });
 });
 
-describe("a stopped self-test (ST-5, ST-6)", { timeout: FULL_RUN_MS }, () => {
+describe("a stopped self-test (ST-5, ST-6, ST-32)", { timeout: FULL_RUN_MS }, () => {
   it("stops at a Console Lock, writes nothing more, nothing back, and its restore lines put the unit back", async () => {
     const values = { ...fullUnit("URX22"), "725:0:0": 50, "725:0:1": 30 };
     const silence = keysOf("URX22", SILENCE_SETTINGS);
@@ -1390,10 +1567,10 @@ describe("a stopped self-test (ST-5, ST-6)", { timeout: FULL_RUN_MS }, () => {
     expectAsRead(unlocked.state(), values);
   });
 
-  it("stops at Ctrl+C after a test write, writes nothing back, and lists the restore lines in K36 order with the silence items last", async () => {
+  it("writes everything back at the first Ctrl+C after a test write, and ends as interrupted (ST-32)", async () => {
     const values = { ...fullUnit("URX22"), "725:0:0": 50 };
     const silence = keysOf("URX22", SILENCE_SETTINGS);
-    const signal = interrupts();
+    let signal = interrupts();
     let count = 0;
     const { peer, state, writes } = await unit("URX22", values, {
       // At the first side-effect test write, after every silence write.
@@ -1402,11 +1579,64 @@ describe("a stopped self-test (ST-5, ST-6)", { timeout: FULL_RUN_MS }, () => {
         if (count === silence.size + 1) signal.send();
       },
     });
-    const run = await urx(["self-test"], peer.listPort, { interrupts: signal });
+    const run = await urx(["self-test", "--json"], peer.listPort, { interrupts: signal });
+    expect(run.exit).toBe(130);
+    const record = result(run.stdout);
+    expect(record.error).toMatchObject({ code: "interrupted" });
+    expect(record.data).toMatchObject({ restored: true, restore_lines: [] });
+    // The side-effect item's round trip finished with its write back; no other test write followed.
+    const link = writes[silence.size]?.key as string;
+    expect(writes.filter((write) => write.key === link).length).toBeGreaterThanOrEqual(2);
+    expect(itemsOf(record).filter((item) => item.class === "plain" && item.test_read !== null)).toEqual([]);
+    expectAsRead(state(), values);
+    // The same in the human output: it says the run was interrupted after writing everything back.
+    count = 0;
+    signal = interrupts();
+    const human = await urx(["self-test"], peer.listPort, { interrupts: signal });
+    expect(human.exit).toBe(130);
+    expect(human.stdout).toMatch(/; every written item was written back; the run was interrupted after writing everything back\n$/);
+  });
+
+  it("stops at once at a second Ctrl+C while the run writes everything back, writing nothing more and no result", async () => {
+    const values = { ...fullUnit("URX22"), "725:0:0": 50 };
+    const silence = keysOf("URX22", SILENCE_SETTINGS);
+    const signal = interrupts();
+    let count = 0;
+    let after = -1;
+    const { peer, writes } = await unit("URX22", values, {
+      // The first Ctrl+C at the first side-effect test write, the second at the next write after it.
+      onWrite: () => {
+        count += 1;
+        if (count === silence.size + 1) signal.send();
+        else if (count === silence.size + 2) {
+          signal.send();
+          after = writes.length;
+        }
+      },
+    });
+    const run = await urx(["self-test", "--json"], peer.listPort, { interrupts: signal });
+    expect(run.exit).toBe(130);
+    expect(run.stdout).toBe("");
+    expect(after).toBeGreaterThan(0);
+    expect(writes.length).toBe(after);
+  });
+
+  it("stops at a Console Lock after a test write, writes nothing back, and lists the restore lines in K36 order with the silence items last", async () => {
+    const values = { ...fullUnit("URX22"), "725:0:0": 50 };
+    const silence = keysOf("URX22", SILENCE_SETTINGS);
+    let count = 0;
+    const { peer, state, writes } = await unit("URX22", values, {
+      // At the first side-effect test write, after every silence write.
+      onWrite: () => {
+        count += 1;
+        if (count === silence.size + 1) peer?.notify("<id-a>", LOCK, 1);
+      },
+    });
+    const run = await urx(["self-test"], peer.listPort);
     // A level already at its lowest value reads back as it was read, and needs no line.
     const floored = writes.filter((write) => silence.has(write.key) && String(write.value) !== String((values as Record<string, number | string>)[write.key] ?? 0)).length;
     expect(floored).toBeGreaterThan(0);
-    expect(run.exit).toBe(130);
+    expect(run.exit).toBe(6);
     expect(writesOf(peer.requests)).toHaveLength(silence.size + 1);
     const lines = run.stdout.split("\n");
     const at = lines.indexOf("self-test: these lines write back what was not restored, and after a setting whose write changes others what its writes were seen to change; save them to a file and run it with `urx run <file>` once the unit is unlocked or connected again:");
@@ -1415,7 +1645,6 @@ describe("a stopped self-test (ST-5, ST-6)", { timeout: FULL_RUN_MS }, () => {
     expect(restore).toHaveLength(floored + 1);
     expect(restore[0]).toBe("channel stereo-link set --channel=1 --value=off");
     expect(restore.slice(1).every((line) => /^(output level|bus fader|input gain|source gain) set /.test(line))).toBe(true);
-    expect(run.stderr).toContain("interrupted");
     // The restore lines run as a command file put the unit back.
     const replay = await urx(["run", commandFile(restore)], peer.listPort);
     expect(replay.exit).toBe(0);
@@ -1424,15 +1653,14 @@ describe("a stopped self-test (ST-5, ST-6)", { timeout: FULL_RUN_MS }, () => {
 
   it("lists no restore line for a side-effect item written back and unchanged since, when a stop comes later", async () => {
     const threshold = keyOf("URX22", "channel.comp.threshold", { channel: 1 }) as string;
-    const signal = interrupts();
     const { peer } = await unit("URX22", fullUnit("URX22"), {
-      // Ctrl+C at the Threshold's test write, after every side-effect round trip.
+      // A Console Lock at the Threshold's test write, after every side-effect round trip.
       onWrite: (key) => {
-        if (key === threshold) signal.send();
+        if (key === threshold) peer?.notify("<id-a>", LOCK, 1);
       },
     });
-    const run = await urx(["self-test", "--json"], peer.listPort, { interrupts: signal });
-    expect(run.exit).toBe(130);
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(6);
     const record = result(run.stdout);
     const lines = record.data.restore_lines as string[];
     expect(lines.some((line) => line.startsWith("channel comp threshold set --channel=1 "))).toBe(true);
@@ -1443,19 +1671,18 @@ describe("a stopped self-test (ST-5, ST-6)", { timeout: FULL_RUN_MS }, () => {
   it("reports a write back the unit accepted but a stop came before confirming as unconfirmed, and lists it", async () => {
     const pan = keyOf("URX22", "channel.pan", { channel: 1 }) as string;
     const values = { ...fullUnit("URX22"), [pan]: 10 };
-    const signal = interrupts();
     let panWrites = 0;
     let stopAt = false;
     const { peer, state } = await unit("URX22", values, {
-      // The pan's write back is accepted and ignored, with no notification; Ctrl+C at the next write.
+      // The pan's write back is accepted and ignored, with no notification; a Console Lock at the next write.
       storeWrite: (path) => (path.endsWith(`/${pan}`) && ++panWrites === 2 ? null : undefined),
       onWrite: (key) => {
-        if (stopAt) signal.send();
+        if (stopAt) peer?.notify("<id-a>", LOCK, 1);
         stopAt = key === pan && panWrites === 2;
       },
     });
-    const run = await urx(["self-test", "--json"], peer.listPort, { interrupts: signal });
-    expect(run.exit).toBe(130);
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(6);
     const record = result(run.stdout);
     expect(String(state().get(pan))).not.toBe("10");
     expect(itemOf(record, "channel.pan", { channel: 1 })?.verdict).toBe("unconfirmed");
@@ -1465,18 +1692,17 @@ describe("a stopped self-test (ST-5, ST-6)", { timeout: FULL_RUN_MS }, () => {
   it("reports a test write the unit accepted but a stop came before confirming as unconfirmed, and lists it", async () => {
     const pan = keyOf("URX22", "channel.pan", { channel: 1 }) as string;
     const values = { ...fullUnit("URX22"), [pan]: 10 };
-    const signal = interrupts();
     let stopAt = false;
     const { peer } = await unit("URX22", values, {
-      // The pan's test write is accepted and ignored, with no notification; Ctrl+C at the next write.
+      // The pan's test write is accepted and ignored, with no notification; a Console Lock at the next write.
       storeWrite: (path) => (path.endsWith(`/${pan}`) ? null : undefined),
       onWrite: (key) => {
-        if (stopAt) signal.send();
+        if (stopAt) peer?.notify("<id-a>", LOCK, 1);
         stopAt = key === pan;
       },
     });
-    const run = await urx(["self-test", "--json"], peer.listPort, { interrupts: signal });
-    expect(run.exit).toBe(130);
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(6);
     const record = result(run.stdout);
     expect(itemOf(record, "channel.pan", { channel: 1 })?.verdict).toBe("unconfirmed");
     expect(record.data.restore_lines).toContain("channel pan set --channel=1 --value=10");
@@ -1485,7 +1711,6 @@ describe("a stopped self-test (ST-5, ST-6)", { timeout: FULL_RUN_MS }, () => {
   it("keeps an accepted test write unconfirmed behind a write back of the value read, and lists the item", async () => {
     const pan = keyOf("URX22", "channel.pan", { channel: 1 }) as string;
     const values = { ...fullUnit("URX22"), [pan]: 10 };
-    const signal = interrupts();
     let panWrites = 0;
     let stopAt = false;
     const { peer, state } = await unit("URX22", values, {
@@ -1494,12 +1719,12 @@ describe("a stopped self-test (ST-5, ST-6)", { timeout: FULL_RUN_MS }, () => {
       unnotified: [`/vd/parameters/${pan}`],
       storeWrite: (path) => (path.endsWith(`/${pan}`) && ++panWrites === 2 ? null : undefined),
       onWrite: (key) => {
-        if (stopAt) signal.send();
+        if (stopAt) peer?.notify("<id-a>", LOCK, 1);
         stopAt = key === pan && panWrites === 2;
       },
     });
-    const run = await urx(["self-test", "--json"], peer.listPort, { interrupts: signal, timing: { deadlineMs: 50, windowMs: 5 } });
-    expect(run.exit).toBe(130);
+    const run = await urx(["self-test", "--json"], peer.listPort, { timing: { deadlineMs: 50, windowMs: 5 } });
+    expect(run.exit).toBe(6);
     expect(String(state().get(pan))).not.toBe("10");
     const record = result(run.stdout);
     expect(itemOf(record, "channel.pan", { channel: 1 })?.verdict).toBe("unconfirmed");
@@ -1542,7 +1767,6 @@ describe("a stopped self-test (ST-5, ST-6)", { timeout: FULL_RUN_MS }, () => {
       const values = fullUnit("URX22");
       const knob = KNOB_RULES["knob.assignment"];
       const components = knob.components.map((component) => `${component.paramId}:0:0`);
-      const signal = interrupts();
       const writeResponses: Record<string, number> = { [`/vd/parameters/${components[refused - 1]}`]: 404 };
       let taken = false;
       let stopAt = false;
@@ -1550,9 +1774,9 @@ describe("a stopped self-test (ST-5, ST-6)", { timeout: FULL_RUN_MS }, () => {
         writeResponses,
         // No component's write is notified, so only the run's own account of what the unit took tells the knob changed.
         unnotified: components.map((component) => `/vd/parameters/${component}`),
-        // Ctrl+C at the write after the knob's test write.
+        // A Console Lock at the write after the knob's test write.
         onWrite: (key) => {
-          if (stopAt && !components.includes(key)) signal.send();
+          if (stopAt && !components.includes(key)) peer?.notify("<id-a>", LOCK, 1);
           if (components.includes(key)) taken = true;
           stopAt ||= components.includes(key);
         },
@@ -1562,8 +1786,8 @@ describe("a stopped self-test (ST-5, ST-6)", { timeout: FULL_RUN_MS }, () => {
           return false;
         },
       });
-      const run = await urx(["self-test", "--json"], peer.listPort, { interrupts: signal });
-      expect(run.exit).toBe(130);
+      const run = await urx(["self-test", "--json"], peer.listPort);
+      expect(run.exit).toBe(6);
       const record = result(run.stdout);
       const item = itemsOf(record).find((each) => each.setting === "knob.assignment" && JSON.stringify(each.target) === JSON.stringify((targetsOf(settingDefinitions["knob.assignment"].rule, "URX22") as object[])[0]));
       expect(taken).toBe(refused > 1);
@@ -1624,20 +1848,22 @@ describe("a self-test stopped at any point (ST-5, ST-6)", { timeout: 120_000 }, 
     });
   }
 
-  it("exits 130 at Ctrl+C while the run waits for a write's notification", async () => {
+  it("exits 130 at Ctrl+C while the run waits for a write's notification, after writing everything back", async () => {
     const values = { ...fullUnit("URX22"), [pan]: 10 };
     const signal = interrupts();
+    let sent = false;
     const { peer: stopped, state } = await unit("URX22", values, {
       unnotified: [`/vd/parameters/${pan}`],
       onWrite: (key) => {
-        if (key === pan) signal.send();
+        if (key !== pan || sent) return;
+        sent = true;
+        signal.send();
       },
     });
-    const run = await urx(["self-test", "--json"], stopped.listPort, { interrupts: signal, timing: { deadlineMs: 5000, windowMs: 5 } });
+    const run = await urx(["self-test", "--json"], stopped.listPort, { interrupts: signal, timing: { deadlineMs: 300, windowMs: 5 } });
     expect(run.exit).toBe(130);
-    const lines = result(run.stdout).data.restore_lines as string[];
-    expect(lines).toContain("channel pan set --channel=1 --value=10");
-    expect((await urx(["run", commandFile(lines)], stopped.listPort)).exit).toBe(0);
+    const record = result(run.stdout);
+    expect(record.data).toMatchObject({ restored: true, restore_lines: [] });
     expectAsRead(state(), values);
   });
 
