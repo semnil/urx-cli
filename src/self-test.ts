@@ -166,6 +166,13 @@ interface Item {
   stored?: readonly StoredValue[];
   /** The read after its second write back (ST-31). */
   rewriteRead?: unknown;
+  /** Whether it is a name the unit held as a preset, which the run never writes and reads again at the end (ST-30). */
+  preset?: boolean;
+  /**
+   * Whether its own write cannot give back the value first read (ST-29): it is written back only as stored, never where its
+   * stored values are not known, and no line writes it back.
+   */
+  unwritable?: boolean;
   /**
    * For a side-effect item, the notification count before its own round
    * trip, the items notified during it (ST-20), and those notified during
@@ -436,9 +443,16 @@ class SelfTestCommand {
   #floorLatched = false;
   /** Whether the recorder has read other than `stopped` since the capture. */
   #recording = false;
-  /** Whether the writes are under way, and whether the first Ctrl+C since has ended the test writes (ST-32). */
+  /**
+   * Whether the writes are under way, whether the first Ctrl+C since has
+   * ended the test writes (ST-32), whether a later stop (the console's input
+   * or output ending) has stopped the write backs too, and whether the phase
+   * under way writes test values.
+   */
   #writing = false;
   #winding = false;
+  #ended = false;
+  #testing = false;
   /** Each setting write sent, with the event count when it was sent, for what made an item's last change. */
   readonly #sentLog: { readonly at: number; readonly item: Item; readonly back: boolean }[] = [];
   /** The count of setting writes sent, for the controls read again before a setting they may drive is written. */
@@ -488,7 +502,7 @@ class SelfTestCommand {
    */
   #halted(run: CommandRun): boolean {
     const first = run.first();
-    return first !== null && !(this.#winding && first.code === "interrupted" && !run.interruption.abandoned);
+    return first !== null && !(this.#winding && !this.#ended && first.code === "interrupted" && !run.interruption.abandoned);
   }
 
   /** One setting read: its value, or a failure of its own that does not stop the run; null once the run has stopped. */
@@ -645,6 +659,7 @@ class SelfTestCommand {
       }
       if (item.rule?.kind === "name" && (item.captured as { readonly kind?: string } | undefined)?.kind === "preset") {
         item.verdict = "unrestorable";
+        item.preset = true;
         continue;
       }
       const back = await this.#plan(context, item, item.restoreValue);
@@ -655,6 +670,7 @@ class SelfTestCommand {
       else unwritable.push(item);
     }
     for (const item of unwritable) {
+      item.unwritable = true;
       const read = await this.#readStored(run, context, "capture", item);
       if (read === null) return false;
       if ("failure" in read) {
@@ -663,6 +679,13 @@ class SelfTestCommand {
         continue;
       }
       const stored = read.value as Stored;
+      // The value as stored is the value first read only where the setting's own read reads it so: one that changed between
+      // the two reads, or that no write back takes (a name held as a preset), is not known (ST-29).
+      if (!same(writeValueOf(item, this.#shown(item, stored)), readValueOf(item))) {
+        item.verdict = "unread";
+        item.unknown = true;
+        continue;
+      }
       item.stored = stored.stored;
       item.restoreValue = stored;
       item.current = stored;
@@ -792,6 +815,16 @@ class SelfTestCommand {
     return {
       get stop() {
         return watch();
+      },
+    };
+  }
+
+  /** The guard of the test writes after the first Ctrl+C (ST-32): it refuses each at its send boundary, a knob's component included. */
+  #testWriteGuard(): WriteGuard {
+    const stop = () => (this.#winding && this.#testing ? ("interrupted" as const) : undefined);
+    return {
+      get stop() {
+        return stop();
       },
     };
   }
@@ -937,6 +970,7 @@ class SelfTestCommand {
    */
   async #phase(run: CommandRun, context: OperationContext, phase: PhaseName, batch: readonly Item[], kind: "test" | "back"): Promise<boolean> {
     const testing = kind === "test";
+    this.#testing = testing;
     const pending: Pending = { marks: new Map(), owed: new Map(), sent: [] };
     for (const item of batch) {
       // After a lock or a second Ctrl+C the next write is refused, and its refusal is the run's stop.
@@ -1012,6 +1046,9 @@ class SelfTestCommand {
         item.verdict ??= "not_applicable";
         continue;
       }
+      // The first Ctrl+C refused this test write at its send boundary, or a component of it (ST-32): what it sent is kept to
+      // be written back, and no test write follows.
+      if (testing && this.#winding && operationFailureOf(write.error)?.code === "interrupted") break;
       if (outcome === "uncertain") item.verdict = "uncertain";
       run.stopWith(write.error);
       return false;
@@ -1096,6 +1133,16 @@ class SelfTestCommand {
       transport.cancelAll(cause);
       this.#wake?.();
     });
+    // A later stop while the run writes everything back (the console's input or output ending) stops it there.
+    const unsubscribeLater = run.interruption.onLaterStop((cause) => {
+      if (!this.#winding || this.#ended) return;
+      this.#ended = true;
+      context.cancel(cause);
+      transport.cancelAll(cause);
+      this.#wake?.();
+    });
+    // After the first Ctrl+C, no test write, or component of one, is handed over: the send boundary of every write refuses it.
+    context.guardWrites(this.#testWriteGuard());
     const subscriptions: TransportSubscription[] = [];
     try {
       const guard = await run.interruption.race(ConsoleLockGuard.open(context));
@@ -1121,6 +1168,7 @@ class SelfTestCommand {
       run.stopWith(error, since);
     } finally {
       unsubscribe();
+      unsubscribeLater();
       // A second Ctrl+C while the run wrote everything back: what it still awaits is cancelled.
       if (run.interruption.abandoned && this.#winding) {
         context.cancel("interrupted");
@@ -1222,9 +1270,12 @@ class SelfTestCommand {
     await this.#verify(run, context);
     // Each item the final read found other than it was read, written back once more, alone, in the order of the restore
     // lines (ST-31): its own notification awaited and read before the next.
-    for (const item of this.#restoring()) {
+    for (const item of this.#restoring().filter((each) => this.#backable(each))) {
       if (!(await this.#phase(run, context, "rewrite", [item], "back"))) return;
     }
+    // What those writes changed of the other items, a change the unit makes without a notification included, is found by
+    // reading every item once more after them.
+    if (this.#traffic.rewrite.writes > 0) await this.#verify(run, context);
   }
 
   /**
@@ -1236,6 +1287,13 @@ class SelfTestCommand {
    */
   async #verify(run: CommandRun, context: OperationContext): Promise<void> {
     for (const item of this.#items) {
+      // A name held as a preset is read again as it is, never written: a change another write made is found (ST-30).
+      if (item.preset === true) {
+        const read = await this.#read(run, context, "verify", item.setting, item.target);
+        if (read === null) return;
+        if ("value" in read) item.finalRead = read.value;
+        continue;
+      }
       if (!this.#restorable(item)) continue;
       const at = ++this.#clock;
       const read = await this.#readBackOf(run, context, "verify", item);
@@ -1259,6 +1317,7 @@ class SelfTestCommand {
    */
   #state(item: Item): "kept" | "changed" | "unknown" {
     if (item.verdict === "uncertain") return "unknown";
+    if (item.preset === true) return item.finalRead === undefined || JSON.stringify(item.finalRead) === JSON.stringify(item.captured) ? "kept" : "changed";
     if (item.restoreValue === undefined || item.observation === undefined) return "kept";
     const latest = this.#latest(item);
     return !latest.known ? "unknown" : same(latest.value, item.restoreValue) ? "kept" : "changed";
@@ -1288,7 +1347,7 @@ class SelfTestCommand {
    */
   #restoring(): Item[] {
     const effects = (item: Item) => (item.cls === "side_effect" ? this.#affected(item).filter((affected) => this.#lineable(affected)) : []);
-    const lines = new Set(this.#left());
+    const lines = new Set(this.#left().filter((item) => this.#lineable(item)));
     for (const item of lines) for (const affected of effects(item)) lines.add(affected);
     const rank = (item: Item) => this.#items.indexOf(item);
     const edges = (item: Item) => effects(item).filter((affected) => lines.has(affected) && affected !== item);
@@ -1423,6 +1482,11 @@ class SelfTestCommand {
     return undefined;
   }
 
+  /** Whether the run can write the item back: its own write gives back the value first read, or its stored values are known. */
+  #backable(item: Item): boolean {
+    return item.unwritable !== true || isStored(item.restoreValue);
+  }
+
   /** Whether a restore line can write the item: a value read that its write gives back, of a setting the run writes. */
   #lineable(item: Item): boolean {
     return item.restoreValue !== undefined && item.cls !== "excluded" && item.verdict !== "excluded" && item.verdict !== "unrestorable";
@@ -1511,11 +1575,13 @@ class SelfTestCommand {
       subscribed_addresses: this.#subscribed,
       refused: this.#refused,
       restored: left.length === 0,
-      // A value written back as stored has no line: no command writes a value as the unit stored it (ST-29).
-      restore_lines: restoring.filter((item) => !isStored(item.restoreValue)).map((item) => setLine(item.binding, item.target, item.restoreValue)),
-      left_without_line: restoring.filter((item) => isStored(item.restoreValue)).map((item) => ({ setting: item.setting, target: item.target, stored: item.stored ?? null })),
+      // A value its own write cannot give back has no line: no command writes a value as the unit stored it (ST-29).
+      restore_lines: restoring.filter((item) => item.unwritable !== true).map((item) => setLine(item.binding, item.target, item.restoreValue)),
+      left_without_line: [] as unknown[],
     };
-    const unlined = restoring.filter((item) => isStored(item.restoreValue));
+    // No line writes back a value its own write cannot give back, nor a name held as a preset.
+    const unlined = [...restoring.filter((item) => item.unwritable === true), ...left.filter((item) => item.preset === true)];
+    data.left_without_line = unlined.map((item) => ({ setting: item.setting, target: item.target, captured: this.#json(item, item.captured), stored: item.stored ?? null }));
     return { data, human: device === null || !this.#ran ? null : this.#human(device, counts, data.restore_lines, unlined, error) };
   }
 

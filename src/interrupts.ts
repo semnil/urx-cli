@@ -47,6 +47,7 @@ export class CommandInterruption {
   #abandoned = false;
   #stopped: StopCause | null = null;
   readonly #handlers: ((cause: StopCause) => void)[] = [];
+  readonly #laterHandlers: ((cause: StopCause) => void)[] = [];
   /**
    * The waits under way, each ended by the second interruption. A wait leaves
    * once its work settles, so what is kept grows with the waits at one time,
@@ -82,9 +83,16 @@ export class CommandInterruption {
     return this.#stopped;
   }
 
-  /** Asks the command to stop with `cause`: only the first ask reaches its handlers. */
+  /**
+   * Asks the command to stop with `cause`: the first ask reaches its
+   * handlers, and each later one the handlers of a command that keeps
+   * working after the first (`onLaterStop`).
+   */
   stop(cause: StopCause): void {
-    if (this.#stopped !== null) return;
+    if (this.#stopped !== null) {
+      for (const handler of [...this.#laterHandlers]) handler(cause);
+      return;
+    }
     this.#stopped = cause;
     for (const handler of [...this.#handlers]) handler(cause);
   }
@@ -100,6 +108,21 @@ export class CommandInterruption {
     return () => {
       const index = this.#handlers.indexOf(handler);
       if (index >= 0) this.#handlers.splice(index, 1);
+    };
+  }
+
+  /**
+   * Calls `handler` at each ask to stop after the first, as a command that
+   * keeps working after its first stop (the self-test writing everything
+   * back after a Ctrl+C) stops at a later one, such as the console's input
+   * ending; the first cause stays the command's. The function returned
+   * removes it.
+   */
+  onLaterStop(handler: (cause: StopCause) => void): () => void {
+    this.#laterHandlers.push(handler);
+    return () => {
+      const index = this.#laterHandlers.indexOf(handler);
+      if (index >= 0) this.#laterHandlers.splice(index, 1);
     };
   }
 
