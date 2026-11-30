@@ -1036,6 +1036,33 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     expect(onWrites).toBe(0);
   });
 
+  it("writes a level at its lowest value though notified there already, and writes it back last (ST-35)", async () => {
+    // The phones level reads 5, then, once its notifications are registered, is set to 0 and notified, before the run's
+    // silence write.
+    const values = { ...fullUnit("URX22"), "725:0:0": 50 };
+    let held: Map<string, number | string> | undefined;
+    const { peer, state, writes } = await unit("URX22", values, {
+      onRead: (_key, parameters) => {
+        held ??= parameters as Map<string, number | string>;
+      },
+      holdIf: (method, key) => {
+        if (method === "regist" && key === "725:0:0") {
+          setTimeout(() => {
+            held?.set("725:0:0", 0);
+            peer?.notify("<id-a>", "/vd/parameters/725:0:0", 0);
+          }, 0);
+        }
+        return false;
+      },
+    });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(0);
+    // Its silence write is its lowest value, which it holds, and only its write back is the 5 first read.
+    expect(writes.filter((write) => write.key === "725:0:0").map((write) => Number(write.value))).toEqual([0, 50]);
+    expect(itemOf(result(run.stdout), "output.level", { output: "phones-1" })).toMatchObject({ verdict: "round_tripped", test_read: { value: 0 } });
+    expectAsRead(state(), values);
+  });
+
   it("reads a CUE setting another CUE write may have cleared again first, and lists every CUE setting not known after a stop (ST-36)", async () => {
     const input = [...keysOf("URX22", ["channel.cue"]), keyOf("URX22", "bus.cue", { bus: "fx-1" }) as string, keyOf("URX22", "bus.cue", { bus: "fx-2" }) as string];
     const output = ["stereo", "mix-1", "mix-2", "stream"].map((bus) => keyOf("URX22", "bus.cue", { bus }) as string);

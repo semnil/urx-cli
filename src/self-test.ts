@@ -1039,8 +1039,9 @@ class SelfTestCommand {
       const held = this.#latest(item);
       const before = held.known ? held.value : item.current;
       // An item already at its test value, which another write left there, is written back to the value first read as its
-      // test write, so its round trip still sees its own write change it (ST-35).
-      if (testing && item.test !== undefined && held.known && same(item.test.planned, held.value) && !same(held.value, item.restoreValue)) {
+      // test write, so its round trip still sees its own write change it (ST-35); never a level or gain, whose write is its
+      // lowest value whatever it holds.
+      if (testing && item.cls !== "silence" && item.test !== undefined && held.known && same(item.test.planned, held.value) && !same(held.value, item.restoreValue)) {
         item.test = { requested: item.restoreValue, planned: item.restoreValue };
       }
       this.#count(phase, "writes");
