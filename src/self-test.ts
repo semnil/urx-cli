@@ -1268,6 +1268,10 @@ class SelfTestCommand {
       const before = plain.reduce((count, item) => count + (item.setting === "recorder.source" ? 1 : this.#rule(item).controls.length), 0);
       this.#count("test", "reads", before);
       this.#count("restore", "reads", before);
+      // Once a side-effect item is written, each item to test is read again (ST-35), and each CUE round trip after the
+      // first reads its item again first (ST-36).
+      if (sideEffects.length > 0) this.#count("test", "reads", plain.length);
+      this.#count("side_effects", "reads", Math.max(0, sideEffects.filter((item) => CUE_SETTINGS.has(item.setting)).length - 1));
       this.#count("verify", "reads", ordered.filter((item) => this.#restorable(item)).length);
       return;
     }

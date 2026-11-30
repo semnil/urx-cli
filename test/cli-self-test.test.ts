@@ -1057,6 +1057,14 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     }
   });
 
+  it("counts in a dry run the reads made before the test writes and before each CUE round trip but the first", async () => {
+    const { peer } = await unit("URX22", fullUnit("URX22"));
+    const dry = result((await urx(["self-test", "--dry-run", "--json"], peer.listPort)).stdout);
+    const wet = result((await urx(["self-test", "--json"], peer.listPort)).stdout);
+    const reads = (record: ReturnType<typeof result>, phase: string) => (record.data.phases as { phase: string; reads: number }[]).find((each) => each.phase === phase)?.reads;
+    for (const phase of ["side_effects", "test"]) expect(reads(dry, phase), phase).toBe(reads(wet, phase));
+  });
+
   it("round-trips SSMCS Morphing and a REV-X Room Size on their own, before the settings they change are tested (ST-28)", async () => {
     const values = fullUnit("URX22");
     const morphing = keyOf("URX22", "channel.ssmcs.morphing", { channel: 1 }) as string;
