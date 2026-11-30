@@ -228,6 +228,15 @@ export class AddonTransport implements Transport {
     this.#notifications = notifications;
   }
 
+  /**
+   * Resolves after `ms` milliseconds on Node's timer, sending nothing: the
+   * bound of a settings application's wait for the unit's announcement of a
+   * prerequisite it wrote (K36-9). The timer runs on a monotonic clock.
+   */
+  delay(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
   createOperation(): TransportOperation {
     const operation = new AdapterOperation(this.#connection.createOperation(), (finished) => this.#open.delete(finished));
     this.#operations.add(operation);
