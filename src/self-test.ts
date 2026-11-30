@@ -875,7 +875,12 @@ class SelfTestCommand {
    */
   async #reread(run: CommandRun, context: OperationContext, items: readonly Item[], phase: PhaseName): Promise<boolean> {
     for (const [index, item] of items.entries()) {
-      if (this.#winding) break;
+      // After the first Ctrl+C the reads stop and the run writes everything back: what the items not read again hold is
+      // not known since, until the final read or a notification tells it (ST-32, ST-35).
+      if (this.#winding) {
+        for (const each of items.slice(index)) each.unknownSince = ++this.#clock;
+        break;
+      }
       // A notification that arrives while the read is answered is newer than the read.
       const before = this.#notified;
       const at = ++this.#clock;
@@ -1381,7 +1386,7 @@ class SelfTestCommand {
       // Then each side-effect item's own round trip; then every other test write. A stop once a round trip wrote anything
       // leaves every item to test not known, as the reads after the round trips would have read it again (ST-35).
       const stopped = () => {
-        if (this.#traffic.side_effects.writes > 0) this.#notKnown(plain, ++this.#clock);
+        if (sideEffects.some((each) => each.written)) this.#notKnown(plain, ++this.#clock);
       };
       for (const item of sideEffects) {
         if (this.#winding) break;
@@ -1397,7 +1402,7 @@ class SelfTestCommand {
       }
       // A side-effect round trip can change another item natively with no notification (ST-35): once one wrote anything,
       // each item to test is read again, so its test write plans from what it holds.
-      if (this.#traffic.side_effects.writes > 0 && !(await this.#reread(run, context, plain, "test"))) return;
+      if (sideEffects.some((each) => each.written) && !(await this.#reread(run, context, plain, "test"))) return;
       if (!(await this.#phase(run, context, "test", plain, "test"))) return;
       this.#floorArmed = false;
     }

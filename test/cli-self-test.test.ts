@@ -1225,6 +1225,63 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     expect(lines).toContain("bus peq band on set --bus=stereo --band=low --value=off");
   });
 
+  it("lists an item not read again after a Ctrl+C when a Console Lock stops the write backs, and none when they finish (ST-32, ST-35)", async () => {
+    const type = keyOf("URX22", "bus.eq.type", { bus: "stereo" }) as string;
+    const band = keyOf("URX22", "bus.peq.band.on", { bus: "stereo", band: "low" }) as string;
+    const line = "bus peq band on set --bus=stereo --band=low --value=off";
+    for (const lock of [true, false]) {
+      const values = { ...fullUnit("URX22"), [band]: 0 };
+      // The STEREO EQ type's round trip turns its low band on with no notification; Ctrl+C at its write back, and a Console
+      // Lock at the next write.
+      const signal = interrupts();
+      let typeWrites = 0;
+      let after = -1;
+      const box: { peer?: Peer } = {};
+      const made = await unit("URX22", values, {
+        onWrite: (key, _value, parameters) => {
+          if (after >= 0 && ++after === 2 && lock) queueMicrotask(() => box.peer?.notify("<id-a>", LOCK, 1));
+          if (key !== type) return;
+          (parameters as Map<string, number | string>).set(band, 1);
+          if (++typeWrites === 2) {
+            after = 0;
+            signal.send();
+          }
+        },
+      });
+      box.peer = made.peer;
+      const record = result((await urx(["self-test", "--json"], made.peer.listPort, { interrupts: signal })).stdout);
+      const lines = record.data.restore_lines as string[];
+      if (lock) {
+        expect(Number(made.state().get(band)), "lock").toBe(1);
+        expect(lines, "lock").toContain(line);
+      } else {
+        expect(Number(made.state().get(band)), "no lock").toBe(0);
+        expect(lines, "no lock").toEqual([]);
+      }
+      await made.peer.close();
+    }
+  });
+
+  it("keeps what it knew of the items to test when the first side-effect write is refused whole and a stop comes then (ST-35)", async () => {
+    const link = keyOf("URX22", "channel.stereo-link", { channel: 1 }) as string;
+    const values = fullUnit("URX22");
+    const box: { peer?: Peer } = {};
+    const made = await unit("URX22", values, {
+      writeResponses: { [`/vd/parameters/${link}`]: 400 },
+      holdIf: (method, key) => {
+        if (method === "post" && key === link) box.peer?.notify("<id-a>", LOCK, 1);
+        return false;
+      },
+    });
+    box.peer = made.peer;
+    const record = result((await urx(["self-test", "--json"], made.peer.listPort)).stdout);
+    const lines = record.data.restore_lines as string[];
+    // Only the floored levels and gains: nothing the refused write could have changed.
+    expect(lines.length).toBeGreaterThan(0);
+    expect(lines.every((each) => /^(output level|bus fader|input gain|source gain) set /.test(each))).toBe(true);
+    await made.peer.close();
+  });
+
   it("writes a level at its lowest value though notified there already, and writes it back last (ST-35)", async () => {
     // The phones level reads 5, then, once its notifications are registered, is set to 0 and notified, before the run's
     // silence write.
