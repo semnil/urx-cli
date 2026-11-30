@@ -45,8 +45,35 @@ export interface MeterIo {
   readonly interruption: CommandInterruption;
   readonly listPort?: number;
   /** The row interval and reception deadline, for tests; M7's and M8's otherwise. */
-  readonly meterTiming?: { readonly intervalMs: number; readonly deadlineMs: number };
+  readonly meterTiming?: MeterTiming;
 }
+
+/**
+ * The clock of the reception deadlines (M8): the time a registration ends, a reading's receipt and the moment a
+ * deadline's timer runs, all on one time base, and those timers. The system's, or a test's that sets the time and
+ * runs the timers when it chooses.
+ */
+export interface MeterClock {
+  now(): number;
+  /** The time on this clock of a reading the connection received at `connectionMs`, its own receipt time. */
+  receipt(connectionMs: number): number;
+  setTimeout(run: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
+}
+
+/** The row interval and reception deadline for tests, with the deadlines' clock; M7's and M8's with the system's otherwise. */
+export interface MeterTiming {
+  readonly intervalMs: number;
+  readonly deadlineMs: number;
+  readonly clock?: MeterClock;
+}
+
+const SYSTEM_CLOCK: MeterClock = {
+  now: () => Date.now(),
+  receipt: (connectionMs) => connectionMs,
+  setTimeout: (run, ms) => setTimeout(run, ms),
+  clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout> | undefined),
+};
 
 export type MeterKind = "level" | "reduction";
 
@@ -75,8 +102,8 @@ interface Side {
   /** Whether `latest` came after the reading the last row showed. */
   fresh: boolean;
   omitted: number;
-  timer: ReturnType<typeof setTimeout> | undefined;
-  /** When the side last received a reading, or the registration completed, in ms since the epoch (M8). */
+  timer: unknown;
+  /** When the side last received a reading, or the registration completed, in ms on the deadlines' clock (M8). */
   since: number;
 }
 
@@ -261,6 +288,7 @@ async function watch(
   stopped: (error: unknown, registering?: boolean) => void,
   started: () => void,
 ): Promise<void> {
+  const clock = io.meterTiming?.clock ?? SYSTEM_CLOCK;
   let ending = false;
   let end: () => void = () => {};
   const ended = new Promise<void>((resolve) => (end = resolve));
@@ -272,7 +300,7 @@ async function watch(
     if (error !== null) run.stop(error);
     if (ending) return;
     ending = true;
-    for (const each of sides) clearTimeout(each.timer);
+    for (const each of sides) clock.clearTimeout(each.timer);
     clearTimeout(rowTimer);
     end();
   };
@@ -324,12 +352,12 @@ async function watch(
   // batches it comes in (K12); the verdict then compares the side's last receipt with the moment the timer ran, and a
   // side that received one in time is rescheduled.
   const arm = (each: Side) => {
-    clearTimeout(each.timer);
-    each.timer = setTimeout(due, Math.max(0, each.since + deadlineMs - Date.now()));
+    clock.clearTimeout(each.timer);
+    each.timer = clock.setTimeout(due, Math.max(0, each.since + deadlineMs - clock.now()));
   };
   const due = () => {
     if (ending) return;
-    const ran = Date.now();
+    const ran = clock.now();
     void transport.notificationsAdopted().then(() => {
       if (ending) return;
       if (sides.some((each) => ran - each.since >= deadlineMs)) gap();
@@ -345,7 +373,7 @@ async function watch(
     if (at === undefined) return;
     // A reading that arrives after a side's deadline passed is not adopted: that side's gap ended the watch, even
     // where its timer has not run yet (M8).
-    const received = Number(routed.receivedAtMs);
+    const received = clock.receipt(Number(routed.receivedAtMs));
     if (sides.some((each) => each.since > 0 && received - each.since >= deadlineMs)) {
       gap();
       return;
@@ -384,7 +412,7 @@ async function watch(
         started();
         // The first readings have 3 seconds from the end of the registration (M8).
         // A side that already has a reading counts from that reading.
-        const registered = Date.now();
+        const registered = clock.now();
         for (const each of sides) {
           if (each.latest !== null) continue;
           each.since = registered;
