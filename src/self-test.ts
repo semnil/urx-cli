@@ -806,20 +806,29 @@ class SelfTestCommand {
     return false;
   }
 
-  /** Each item to test read once more before the test writes (ST-35); false where the run stopped. */
-  async #reread(run: CommandRun, context: OperationContext, items: readonly Item[]): Promise<boolean> {
+  /**
+   * Each item to test read once more before its test write (ST-35, ST-36): one it cannot read is `unread` and not tested,
+   * and one already at its test value, which another write left there, is written back to the value first read as its test
+   * write, so its round trip still sees its own write change it. False where the run stopped.
+   */
+  async #reread(run: CommandRun, context: OperationContext, items: readonly Item[], phase: PhaseName): Promise<boolean> {
     for (const item of items) {
       if (this.#winding) break;
       if (item.test === undefined || item.verdict !== null) continue;
       // A notification that arrives while the read is answered is newer than the read.
       const before = this.#notified;
       const at = ++this.#clock;
-      const read = await this.#readBackOf(run, context, "test", item);
+      const read = await this.#readBackOf(run, context, phase, item);
       if (read === null) return false;
-      if (!("value" in read)) continue;
       item.readAt = before;
       item.readSent = this.#sent;
+      if (!("value" in read)) {
+        item.verdict = "unread";
+        item.unknown = true;
+        continue;
+      }
       this.#observe(item, at, read.value);
+      if (same(item.test.planned, item.current) && !same(item.current, item.restoreValue)) item.test = { requested: item.restoreValue, planned: item.restoreValue };
     }
     return true;
   }
@@ -997,6 +1006,8 @@ class SelfTestCommand {
     for (const item of batch) {
       // After a lock or a second Ctrl+C the next write is refused, and its refusal is the run's stop.
       if (this.#halted(run)) return false;
+      // An item its read before the test writes could not read is not tested (ST-35).
+      if (testing && item.verdict !== null) continue;
       // After the first Ctrl+C no test write is sent; what was sent is read, and everything is written back (ST-32).
       if (testing && this.#winding) break;
       // Nothing is written that the unit drives, nor a recorder source once the recorder has left stopped: a test write is
@@ -1282,7 +1293,7 @@ class SelfTestCommand {
       }
       // A side-effect round trip can change another item natively with no notification (ST-35): once one wrote anything,
       // each item to test is read again, so its test write plans from what it holds.
-      if (this.#traffic.side_effects.writes > 0 && !(await this.#reread(run, context, plain))) return;
+      if (this.#traffic.side_effects.writes > 0 && !(await this.#reread(run, context, plain, "test"))) return;
       if (!(await this.#phase(run, context, "test", plain, "test"))) return;
       this.#floorArmed = false;
     }

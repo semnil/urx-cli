@@ -939,18 +939,33 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     const type = keyOf("URX22", "bus.eq.type", { bus: "stereo" }) as string;
     const on = keyOf("URX22", "bus.eq.on", { bus: "stereo" }) as string;
     values[on] = 0;
-    const { peer, state } = await unit("URX22", values, {
+    const { peer, state, writes } = await unit("URX22", values, {
       onWrite: (key, _value, parameters) => {
         if (key === type) (parameters as Map<string, number | string>).set(on, 1);
       },
     });
-    const run = await urx(["self-test", "--json"], peer.listPort);
+    const run = await urx(["self-test", "--json"], peer.listPort, { timing: { deadlineMs: 300, windowMs: 5 } });
     const record = result(run.stdout);
-    // Its test write of On is planned from the On it holds: it waits for no notification, and its write back puts Off back.
-    expect(itemOf(record, "bus.eq.on", { bus: "stereo" })).toMatchObject({ verdict: "round_tripped", test_read: true, restore_read: false });
+    // Read On after the round trips, already its test value: its test write is the Off first read, which it changes, then
+    // its write back writes Off again.
+    expect(itemOf(record, "bus.eq.on", { bus: "stereo" })).toMatchObject({ verdict: "round_tripped", planned: false, test_read: false, restore_read: false });
+    expect(writes.filter((write) => write.key === on).map((write) => Number(write.value))).toEqual([0, 0]);
     expect(record.data).toMatchObject({ restored: true, restore_lines: [] });
     expect(run.exit).toBe(0);
     expectAsRead(state(), values);
+    await peer.close();
+    // Its read after the round trips refused: unread and not tested; read On at the end, it is written back once more, alone.
+    const refused = await unit("URX22", values, {
+      onWrite: (key, _value, parameters) => {
+        if (key === type) (parameters as Map<string, number | string>).set(on, 1);
+      },
+      readSequences: { [`/vd/parameters/${on}`]: [null, { code: 404 }, null] },
+    });
+    const again = result((await urx(["self-test", "--json"], refused.peer.listPort, { timing: { deadlineMs: 300, windowMs: 5 } })).stdout);
+    // Its final read, after the second write back, reads the Off that write back wrote.
+    expect(itemOf(again, "bus.eq.on", { bus: "stereo" })).toMatchObject({ verdict: "unread", test_read: null, rewrite_read: false, final_read: false });
+    expect(refused.writes.filter((write) => write.key === on).map((write) => Number(write.value))).toEqual([0]);
+    expect(again.data).toMatchObject({ restored: true, restore_lines: [] });
   });
 
   it("round-trips each CUE flag and the CUE Mode on their own, as a CUE turned on clears others (ST-34)", async () => {
