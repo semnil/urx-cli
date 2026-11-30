@@ -1178,6 +1178,25 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     for (const phase of ["side_effects", "test"]) expect(reads(dry, phase), phase).toBe(reads(wet, phase));
   });
 
+  it("round-trips an input's HI-Z and Clip Safe on their own, as each can change the input's gain (ST-37)", async () => {
+    const values = fullUnit("URX44V");
+    const { peer, state, writes } = await unit("URX44V", values);
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(0);
+    const record = result(run.stdout);
+    for (const [setting, target] of [
+      ["input.hi-z", { input: 3 }],
+      ["input.clip-safe", { input: 1 }],
+    ] as const) {
+      expect(itemOf(record, setting, target), setting).toMatchObject({ class: "side_effect", verdict: "round_tripped" });
+      const key = keyOf("URX44V", setting, target) as string;
+      const at = writes.flatMap((write, index) => (write.key === key ? [index] : []));
+      // Its test write and its write back follow each other, before the plain test writes.
+      expect(at[1], setting).toBe((at[0] as number) + 1);
+    }
+    expectAsRead(state(), values);
+  });
+
   it("round-trips SSMCS Morphing and a REV-X Room Size on their own, before the settings they change are tested (ST-28)", async () => {
     const values = fullUnit("URX22");
     const morphing = keyOf("URX22", "channel.ssmcs.morphing", { channel: 1 }) as string;
