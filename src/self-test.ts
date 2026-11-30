@@ -159,6 +159,8 @@ interface Item {
   readAt?: number;
   /** Whether its last read after a write or a notification failed, so the value the unit holds is not known. */
   unknown?: boolean;
+  /** The event count at which a Ctrl+C ended the reads after the side-effect round trips before this item was read again (ST-32, ST-35). */
+  skippedSince?: number;
   /** Whether it is a write of more than one required instance not every instance of which was read at the start: never written, and not confirmed at the end (ST-38). */
   unconfirmable?: boolean;
   /** The count of writes the run had sent when it was last read. */
@@ -875,10 +877,12 @@ class SelfTestCommand {
    */
   async #reread(run: CommandRun, context: OperationContext, items: readonly Item[], phase: PhaseName): Promise<boolean> {
     for (const [index, item] of items.entries()) {
-      // After the first Ctrl+C the reads stop and the run writes everything back: what the items not read again hold is
-      // not known since, until the final read or a notification tells it (ST-32, ST-35).
+      // After the first Ctrl+C the reads stop and the run writes everything back: the items not read again are marked, and
+      // taken as not known at the end unless the final read or a notification after the mark tells what they hold
+      // (ST-32, ST-35). The mark leaves the write backs as they were: it asks for no write.
       if (this.#winding) {
-        for (const each of items.slice(index)) each.unknownSince = ++this.#clock;
+        const at = ++this.#clock;
+        for (const each of items.slice(index)) each.skippedSince = at;
         break;
       }
       // A notification that arrives while the read is answered is newer than the read.
@@ -1673,6 +1677,8 @@ class SelfTestCommand {
    */
   #settle(): void {
     for (const item of this.#items) {
+      // An item a Ctrl+C left not read again is not known from the mark on, unless something later tells it (ST-35).
+      if (item.skippedSince !== undefined && (item.unknownSince === undefined || item.unknownSince < item.skippedSince)) item.unknownSince = item.skippedSince;
       if (item.verdict === "uncertain") continue;
       // An item the unit refused to read at the end is unconfirmed, whatever it was found before (ST-33); otherwise a write
       // back read as another value keeps that finding, any other item left changed is not restored, and one whose value is

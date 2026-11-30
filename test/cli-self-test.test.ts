@@ -1251,6 +1251,9 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
       box.peer = made.peer;
       const record = result((await urx(["self-test", "--json"], made.peer.listPort, { interrupts: signal })).stdout);
       const lines = record.data.restore_lines as string[];
+      // A band neither tested nor changed is never written: the mark of a Ctrl+C asks for no write back.
+      const high = keyOf("URX22", "bus.peq.band.on", { bus: "stereo", band: "high" }) as string;
+      expect(made.writes.filter((write) => write.key === high), String(lock)).toEqual([]);
       if (lock) {
         expect(Number(made.state().get(band)), "lock").toBe(1);
         expect(lines, "lock").toContain(line);
