@@ -6,6 +6,7 @@
 // the subscription. Needs `pnpm build` and `pnpm build:native`.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { MeterClock } from "../src/meter.js";
 import { startPeer, type Peer, type PeerUnit } from "./device-center-peer.js";
 
 const dist = new URL("../dist/", import.meta.url);
@@ -64,7 +65,41 @@ interface Options {
   /** Called with each standard-error line before it is written; an error fails that write. */
   readonly stderr?: (chunk: string) => Error | null;
   /** The row interval and reception deadline; 5 ms and 300 ms unless a test measures the real ones. */
-  readonly timing?: { readonly intervalMs: number; readonly deadlineMs: number } | null;
+  readonly timing?: { readonly intervalMs: number; readonly deadlineMs: number; readonly clock?: MeterClock } | null;
+}
+
+/**
+ * A clock for the reception deadlines whose time the test sets, which gives every receipt the time it is set to when
+ * the reading is handled, and whose timers run only when the test runs them.
+ */
+function deadlineClock(start: number) {
+  let time = start;
+  let reads = 0;
+  let next = 0;
+  const timers = new Map<number, { readonly at: number; readonly run: () => void }>();
+  return {
+    set: (ms: number) => void (time = ms),
+    /** How many times the watch has read the time. */
+    reads: () => reads,
+    /** Runs every timer due by the time set. */
+    runDue: () => {
+      for (const [id, timer] of [...timers]) {
+        if (timer.at > time) continue;
+        timers.delete(id);
+        timer.run();
+      }
+    },
+    clock: {
+      now: () => ((reads += 1), time),
+      receipt: () => time,
+      setTimeout: (run: () => void, ms: number) => {
+        next += 1;
+        timers.set(next, { at: time + ms, run });
+        return next;
+      },
+      clearTimeout: (handle: unknown) => void timers.delete(handle as number),
+    } satisfies MeterClock,
+  };
 }
 
 async function urx(args: string[], listPort: number, options: Options = {}) {
@@ -146,19 +181,31 @@ describe("a meter watch (F10-M-A, M6–M8, O15)", () => {
   });
 
   it("take a reading that arrives before the registration is answered, and time that side from that reading, not from the registration (M8)", async () => {
-    // Only the registration's reply is held, while the first reading arrives; the release is answered as usual.
+    // Only the registration's reply is held, while the first reading arrives; the release is answered as usual. The
+    // deadlines run on a clock the test sets, so how long each step takes on the machine does not matter.
     const at = await unit({ holdIf: (operation) => operation === "regist" });
     const stdout = output();
-    const pending = urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--json"], at.listPort, { stdout, timing: { intervalMs: 5, deadlineMs: 1000 } });
+    const time = deadlineClock(1_000_000);
+    const pending = urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--json"], at.listPort, { stdout, timing: { intervalMs: 5, deadlineMs: 1000, clock: time.clock } });
+    let settled = false;
+    void pending.then(() => (settled = true));
     await until(() => expect(registered(at, "/vd/meters/115:0")).toEqual(["regist"]));
-    const first = performance.now();
+    // The first reading, received at 0 ms, is handled (its row is written) before the registration is answered.
     at.notify("<id-a>", "/vd/meters/115:0", -125);
-    // The registration is answered 600 ms after the reading, and the next reading comes 1300 ms after it: within the
-    // deadline counted from the registration, past the one counted from the reading, which ends the watch.
-    await new Promise((resolve) => setTimeout(resolve, 600));
+    await until(() => expect(rows(stdout)).toBe(1));
+    // The registration is answered at 600 ms; the watch reads the time once for it.
+    time.set(1_000_600);
+    const reads = time.reads();
     at.answerHeld();
-    await new Promise((resolve) => setTimeout(resolve, Math.max(0, first + 1300 - performance.now())));
+    await until(() => expect(time.reads()).toBeGreaterThan(reads));
+    // The next reading, received at 1300 ms: within the deadline counted from the registration, past the one counted
+    // from the first reading, which ends the watch without taking it.
+    time.set(1_001_300);
     at.notify("<id-a>", "/vd/meters/115:0", -100);
+    await until(() => expect(settled || rows(stdout) === 2).toBe(true));
+    // A watch that took it ends at the deadlines' timers, so the run ends either way.
+    time.set(1_010_000);
+    time.runDue();
     const result = await pending;
     expect(result.exit).toBe(1);
     const lines = records(result.stdout);

@@ -23,6 +23,7 @@ import { escapeForDisplay } from "../escape.js";
 import { CommandInterruption, type InterruptHandler, type Interrupts, type StopCause } from "../interrupts.js";
 import { addonFailure, failure, failureLine } from "../messages.js";
 import type { AddonCheck } from "../native/addon.js";
+import type { MeterTiming } from "../meter.js";
 import { writeWithDeadline, type OutputFailure, type OutputStream } from "../output.js";
 import { baseExitCode, EXIT, jsonLine, type CauseCode, type ResultError } from "../result.js";
 import type { SettingIo } from "../setting.js";
@@ -65,7 +66,7 @@ export interface ConsoleIo {
   readonly now: () => number;
   readonly listPort?: number;
   readonly watchIntervalMs?: number;
-  readonly meterTiming?: { readonly intervalMs: number; readonly deadlineMs: number };
+  readonly meterTiming?: MeterTiming;
   /** A self-test's notification deadline and no-change window, for tests. */
   readonly selfTestTiming?: { readonly deadlineMs: number; readonly windowMs: number };
 }
