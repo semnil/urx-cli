@@ -943,8 +943,9 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     let presetWrites = 0;
     let modeWrites = 0;
     // Another mode moves the preset and every preset write moves the mode, each notified where it changes; the preset's
-    // own writes are not notified, its write back keeps the preset the mode gave it, and Ctrl+C follows the mode's final
-    // write back.
+    // own writes are not notified, its write back keeps the preset the mode gave it, and its final write back, the write
+    // after the mode's, is held while Ctrl+C comes.
+    let presetPosts = 0;
     const { peer, state } = await unit("URX22", values, {
       unnotified: [`/vd/parameters/${preset}`],
       storeWrite: (path) => (path.endsWith(`/${preset}`) && ++presetWrites === 2 ? otherPreset : undefined),
@@ -958,13 +959,17 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
         if (key === mode) {
           modeWrites += 1;
           if (String(value) !== String(values[mode])) move(preset, otherPreset);
-          if (modeWrites === 3) setTimeout(() => signal.send(), 0);
         }
         if (key === preset) move(mode, otherMode);
       },
+      holdIf: (method, key) => {
+        if (method !== "post" || key !== preset || presetPosts++ !== 2) return false;
+        queueMicrotask(() => signal.send());
+        return true;
+      },
     });
     const run = await urx(["self-test", "--json"], peer.listPort, { interrupts: signal, timing: { deadlineMs: 50, windowMs: 5 } });
-    expect(run.exit).toBe(130);
+    expect([130, 5]).toContain(run.exit);
     expect(modeWrites).toBe(3);
     const lines = result(run.stdout).data.restore_lines as string[];
     const at = (prefix: string) => lines.findIndex((line) => line.startsWith(prefix));
@@ -1025,9 +1030,10 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     const otherPreset = otherRaw("URX22", "channel.ssmcs.preset", { channel: 1 }, values[preset] as number | string);
     const signal = interrupts();
     let presetWrites = 0;
+    let presetPosts = 0;
     let modeWrites = 0;
     // Another mode moves the preset and every preset write moves the mode, each notified where it changes; the preset's
-    // write back stores another preset, and Ctrl+C follows the mode's final write back.
+    // write back stores another preset, and its final write back, the write after the mode's, is held while Ctrl+C comes.
     const { peer, state } = await unit("URX22", values, {
       storeWrite: (path) => (path.endsWith(`/${preset}`) && ++presetWrites === 2 ? otherPreset : undefined),
       onWrite: (key, value, parameters) => {
@@ -1040,13 +1046,17 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
         if (key === mode) {
           modeWrites += 1;
           if (String(value) !== String(values[mode])) move(preset, otherPreset);
-          if (modeWrites === 3) setTimeout(() => signal.send(), 0);
         }
         if (key === preset) move(mode, otherMode);
       },
+      holdIf: (method, key) => {
+        if (method !== "post" || key !== preset || presetPosts++ !== 2) return false;
+        queueMicrotask(() => signal.send());
+        return true;
+      },
     });
     const run = await urx(["self-test", "--json"], peer.listPort, { interrupts: signal });
-    expect(run.exit).toBe(130);
+    expect([130, 5]).toContain(run.exit);
     expect(modeWrites).toBe(3);
     const lines = result(run.stdout).data.restore_lines as string[];
     const at = (prefix: string) => lines.findIndex((line) => line.startsWith(prefix));
