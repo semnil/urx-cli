@@ -881,11 +881,7 @@ class SelfTestCommand {
       const at = ++this.#clock;
       const read = await this.#readBackOf(run, context, phase, item);
       if (read === null) {
-        for (const each of items.slice(index)) {
-          each.verdict = "unread";
-          each.unknown = true;
-          each.unknownSince = at;
-        }
+        this.#notKnown(items.slice(index), at);
         return false;
       }
       item.readAt = before;
@@ -900,6 +896,18 @@ class SelfTestCommand {
       this.#observe(item, at, read.value);
     }
     return true;
+  }
+
+  /**
+   * `items` not known since `at` (ST-35): a side-effect write may have changed each with no notification, and the run
+   * stopped before reading it again, so each is listed after the stop.
+   */
+  #notKnown(items: readonly Item[], at: number): void {
+    for (const item of items) {
+      item.verdict ??= "unread";
+      item.unknown = true;
+      item.unknownSince = at;
+    }
   }
 
   /**
@@ -1370,16 +1378,20 @@ class SelfTestCommand {
       // its send boundary, after any read its write makes first.
       context.guardWrites(this.#floorGuard());
       this.#floorArmed = true;
-      // Then each side-effect item's own round trip; then every other test write.
+      // Then each side-effect item's own round trip; then every other test write. A stop once a round trip wrote anything
+      // leaves every item to test not known, as the reads after the round trips would have read it again (ST-35).
+      const stopped = () => {
+        if (this.#traffic.side_effects.writes > 0) this.#notKnown(plain, ++this.#clock);
+      };
       for (const item of sideEffects) {
         if (this.#winding) break;
         // A CUE setting another CUE write may have cleared is read again first, so its round trip plans from what it holds (ST-36).
-        if (item.unknownSince !== undefined && !this.#latest(item).known && !(await this.#reread(run, context, [item], "side_effects"))) return;
+        if (item.unknownSince !== undefined && !this.#latest(item).known && !(await this.#reread(run, context, [item], "side_effects"))) return stopped();
         item.roundTripFrom = this.#notified;
-        if (!(await this.#phase(run, context, "side_effects", [item], "test"))) return;
+        if (!(await this.#phase(run, context, "side_effects", [item], "test"))) return stopped();
         // A test write the unit refused changed nothing to write back; one sent writes its item back even after a Ctrl+C.
         const back = this.#notified;
-        if (item.written && !(await this.#phase(run, context, "side_effects", [item], "back"))) return;
+        if (item.written && !(await this.#phase(run, context, "side_effects", [item], "back"))) return stopped();
         item.affects = this.#notifiedSince(item);
         item.affectsBack = item.written ? this.#notifiedSince(item, back) : [];
       }

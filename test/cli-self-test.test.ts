@@ -1200,6 +1200,31 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     expect(writesOf(made.peer.requests).filter((key) => key === keyOf("URX22", "bus.peq.band.on", { bus: "stereo", band: "low" }))).toEqual([]);
   });
 
+  it("lists every item to test when a stop comes during the side-effect round trips, after one wrote anything (ST-35)", async () => {
+    const values = fullUnit("URX22");
+    const type = keyOf("URX22", "bus.eq.type", { bus: "stereo" }) as string;
+    const on = keyOf("URX22", "bus.eq.on", { bus: "stereo" }) as string;
+    values[on] = 0;
+    // The STEREO EQ type's round trip turns its EQ on with no notification; the Console Lock is notified once it is written back.
+    let typeWrites = 0;
+    const box: { peer?: Peer } = {};
+    const made = await unit("URX22", values, {
+      onWrite: (key, _value, parameters) => {
+        if (key !== type) return;
+        (parameters as Map<string, number | string>).set(on, 1);
+        if (++typeWrites === 2) queueMicrotask(() => box.peer?.notify("<id-a>", LOCK, 1));
+      },
+    });
+    box.peer = made.peer;
+    const record = result((await urx(["self-test", "--json"], made.peer.listPort)).stdout);
+    expect(typeWrites).toBe(2);
+    expect(Number(made.state().get(on))).toBe(1);
+    expect(record.data.restored).toBe(false);
+    const lines = record.data.restore_lines as string[];
+    expect(lines).toContain("bus eq on set --bus=stereo --value=off");
+    expect(lines).toContain("bus peq band on set --bus=stereo --band=low --value=off");
+  });
+
   it("writes a level at its lowest value though notified there already, and writes it back last (ST-35)", async () => {
     // The phones level reads 5, then, once its notifications are registered, is set to 0 and notified, before the run's
     // silence write.
@@ -2452,9 +2477,13 @@ describe("a stopped self-test (ST-5, ST-6, ST-32)", { timeout: FULL_RUN_MS }, ()
     const at = lines.indexOf("self-test: these lines write back what was not restored, and after a setting whose write changes others what its writes were seen to change; save them to a file and run it with `urx run <file>` once the unit is unlocked or connected again:");
     expect(at).toBeGreaterThan(0);
     const restore = lines.slice(at + 1).filter((line) => line !== "" && !line.startsWith("self-test:"));
-    expect(restore).toHaveLength(floored + 1);
+    // The side-effect write leaves every item to test not known (ST-35), so each has its line as first read; the silence
+    // items come last.
     expect(restore[0]).toBe("channel stereo-link set --channel=1 --value=off");
-    expect(restore.slice(1).every((line) => /^(output level|bus fader|input gain|source gain) set /.test(line))).toBe(true);
+    expect(restore.length).toBeGreaterThan(floored + 1);
+    const level = /^(output level|bus fader|input gain|source gain) set /;
+    expect(restore.slice(-floored).every((line) => level.test(line))).toBe(true);
+    expect(restore.slice(0, -floored).some((line) => level.test(line))).toBe(false);
     // The restore lines run as a command file put the unit back.
     const replay = await urx(["run", commandFile(restore)], peer.listPort);
     expect(replay.exit).toBe(0);
