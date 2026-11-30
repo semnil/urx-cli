@@ -15,6 +15,7 @@ import { Diagnostics } from "./diagnostics.js";
 import { ABANDONED, CommandInterruption, processInterrupts, type Interrupts } from "./interrupts.js";
 import type { ConsoleTerminal } from "./console/session.js";
 import type { AddonCheck } from "./native/addon.js";
+import type { MeterTiming } from "./meter.js";
 import { processOutput, stdoutFailureLine, writeWithDeadline, type OutputStream } from "./output.js";
 import { EXIT, jsonLine } from "./result.js";
 
@@ -29,7 +30,7 @@ export interface DeviceIo {
   /** The wait between a watch's reads, for tests; 1 second when absent (M4). */
   readonly watchIntervalMs?: number;
   /** A meter watch's row interval and reception deadline, for tests; 100 ms and 3 seconds when absent (M7, M8). */
-  readonly meterTiming?: { readonly intervalMs: number; readonly deadlineMs: number };
+  readonly meterTiming?: MeterTiming;
   /** A self-test's notification deadline and no-change window, for tests; 5 seconds and 600 ms when absent (F22-T-A). */
   readonly selfTestTiming?: { readonly deadlineMs: number; readonly windowMs: number };
   /** The console's terminal, for tests; the process's standard input and standard error when absent (U5). */
