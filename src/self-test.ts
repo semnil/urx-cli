@@ -1529,10 +1529,11 @@ class SelfTestCommand {
   #settle(): void {
     for (const item of this.#items) {
       if (item.verdict === "uncertain") continue;
-      // A write back read as another value keeps that finding; any other item left changed is not restored, and one whose
-      // value is not known since its last accepted write is unconfirmed.
+      // An item the unit refused to read at the end is unconfirmed, whatever it was found before (ST-33); otherwise a write
+      // back read as another value keeps that finding, any other item left changed is not restored, and one whose value is
+      // not known since its last accepted write is unconfirmed.
       const state = this.#state(item);
-      if (state !== "kept") item.verdict = item.verdict === "restore_mismatch" ? "restore_mismatch" : state === "unknown" ? "unconfirmed" : "not_restored";
+      if (state !== "kept") item.verdict = item.finalUnread === true ? "unconfirmed" : item.verdict === "restore_mismatch" ? "restore_mismatch" : state === "unknown" ? "unconfirmed" : "not_restored";
       else if (item.written && item.unsettled && (item.verdict === null || item.verdict === "mismatch" || item.verdict === "restore_mismatch")) item.verdict = "unsettled";
       else if (item.written && item.verdict === null) item.verdict = "round_tripped";
     }

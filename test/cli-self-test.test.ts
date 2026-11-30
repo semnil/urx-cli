@@ -576,6 +576,36 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     expect(human.stdout).toMatch(/\nchannel pan \(channel 1\): unconfirmed, read [^\n]*, not read at the end\n/);
   });
 
+  it("takes an item whose read at the end the unit refuses as unconfirmed, though its first write back read as another value", async () => {
+    const pan = keyOf("URX22", "channel.pan", { channel: 1 }) as string;
+    for (const [label, key, setting, target, value, stored, reads] of [
+      // Its capture, test read, read after its write back (5), read at the end (5), and read after its second write back
+      // (10), then refused; or refused from its read after its second write back on.
+      ["a pan read back after its second write back", pan, "channel.pan", { channel: 1 }, 10, 5, 5],
+      ["a pan refused after its second write back", pan, "channel.pan", { channel: 1 }, 10, 5, 4],
+      // A selection written back as stored, its first write back stored as raw 257 (a stereo channel's right side): its
+      // capture and its read as stored come first.
+      ["a value written back as stored", "762:0:0", "panel.stereo-selection", {}, 0, 257, 6],
+    ] as const) {
+      // Its first write back stores another value; its second is taken as written.
+      let writes = 0;
+      const { peer } = await unit("URX22", { ...fullUnit("URX22"), [key]: value }, {
+        storeWrite: (path) => (path.endsWith(`/${key}`) && ++writes === 2 ? stored : undefined),
+        readSequences: { [`/vd/parameters/${key}`]: [...Array.from({ length: reads }, () => null), { code: 404 }] },
+      });
+      const run = await urx(["self-test", "--json"], peer.listPort);
+      expect(run.exit, label).toBe(6);
+      const record = result(run.stdout);
+      const item = itemOf(record, setting, target);
+      expect(item, label).toMatchObject({ verdict: "unconfirmed", final_read: null });
+      // The first write back's other value stays in its read after it.
+      expect(JSON.stringify(item?.restore_read), label).not.toBe(JSON.stringify(item?.captured));
+      expect((record.data.counts as Record<string, number>).unconfirmed, label).toBe(1);
+      expect(record.data.restored, label).toBe(false);
+      await peer.close();
+    }
+  });
+
   it("takes an item whose read at the end the unit refuses as not known, even where the unit notified its value first read after that", async () => {
     const pan = keyOf("URX22", "channel.pan", { channel: 1 }) as string;
     // Its capture, test read and read after its write back; its read at the end refused, as the unit notifies its value first read.
