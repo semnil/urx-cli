@@ -1149,6 +1149,15 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
       expect((await urx(["run", commandFile(lines)], stopped.peer.listPort)).exit, label).toBe(0);
       for (const key of [...input, ...output, mode]) expect(Number(stopped.state().get(key)), `${label} ${key}`).toBe(Number(stopped.values[key] ?? 0));
       await stopped.peer.close();
+      // Stopped once the CUE Mode's write back is answered, before the first switch's read: the mode, read after its write
+      // back, gets no line, and every switch, cleared by it, gets one that puts it back.
+      const early = await scenario(cued, cueMode, (key, value) => key === mode && value === cueMode);
+      const earlyLines = ((result((await urx(["self-test", "--json"], early.peer.listPort)).stdout).data.restore_lines as string[]).filter((line) => line.startsWith("channel cue ") || line.startsWith("bus cue ") || line.startsWith("cue mode ")));
+      expect(earlyLines.length, label).toBe(input.length + output.length);
+      (early.peer as Peer).notify("<id-a>", LOCK, 0);
+      expect((await urx(["run", commandFile(earlyLines)], early.peer.listPort)).exit, label).toBe(0);
+      for (const key of [...input, ...output, mode]) expect(Number(early.state().get(key)), `${label} early ${key}`).toBe(Number(early.values[key] ?? 0));
+      await early.peer.close();
       // Stopped once a cued switch is written On again: the CUE Mode, written back already, gets no line, and the lines keep
       // that switch On.
       const back = await scenario(cued, cueMode, (key, value) => cued.includes(key) && value === 1);
@@ -1297,6 +1306,43 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     expect(panReads).toBe(7);
     expect(itemOf(record, "channel.pan", { channel: 1 })).toMatchObject({ verdict: "round_tripped", final_read: { value: 10, state: "finite" }, rewrite_read: { value: 10 } });
     expect(record.data).toMatchObject({ restored: true, restore_lines: [] });
+  });
+
+  it("stops between two second write backs at a Console Lock, and reports the run not restored", async () => {
+    const first = keyOf("URX22", "channel.pan", { channel: 1 }) as string;
+    const second = keyOf("URX22", "channel.pan", { channel: 2 }) as string;
+    const values = { ...fullUnit("URX22"), [first]: 10, [second]: 10 };
+    // After each pan's final read, the unit centres it and notifies it; a Console Lock once the first pan's second write
+    // back is answered, at the run's next request.
+    const reads = new Map<string, number>();
+    let armed = false;
+    let writesBack = 0;
+    const { peer } = await unit("URX22", values, {
+      onRead: (key, parameters) => {
+        if (key !== first && key !== second) return;
+        reads.set(key, (reads.get(key) ?? 0) + 1);
+        if (reads.get(key) !== 5) return;
+        queueMicrotask(() => {
+          (parameters as Map<string, number | string>).set(key, 0);
+          peer?.notify("<id-a>", `/vd/parameters/${key}`, 0);
+        });
+      },
+      onWrite: (key, value) => {
+        if ((key === first || key === second) && Number(value) === 10 && ++writesBack === 3) armed = true;
+      },
+      holdIf: () => {
+        if (armed) peer?.notify("<id-a>", LOCK, 1);
+        armed = false;
+        return false;
+      },
+    });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    const record = result(run.stdout);
+    expect(record.error).toMatchObject({ code: "precondition_failed" });
+    expect(record.data.restored).toBe(false);
+    // The first pan is written back once more; the second is not, and keeps its line.
+    expect(itemOf(record, "channel.pan", { channel: 1 })?.rewrite_read).toEqual({ value: 10, state: "finite", unit: null });
+    expect(record.data.restore_lines).toContain("channel pan set --channel=2 --value=10");
   });
 
   it("takes a notification back to the value first read after an item's final read as written back", async () => {
