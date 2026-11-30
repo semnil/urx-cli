@@ -806,6 +806,24 @@ class SelfTestCommand {
     return false;
   }
 
+  /** Each item to test read once more before the test writes (ST-35); false where the run stopped. */
+  async #reread(run: CommandRun, context: OperationContext, items: readonly Item[]): Promise<boolean> {
+    for (const item of items) {
+      if (this.#winding) break;
+      if (item.test === undefined || item.verdict !== null) continue;
+      // A notification that arrives while the read is answered is newer than the read.
+      const before = this.#notified;
+      const at = ++this.#clock;
+      const read = await this.#readBackOf(run, context, "test", item);
+      if (read === null) return false;
+      if (!("value" in read)) continue;
+      item.readAt = before;
+      item.readSent = this.#sent;
+      this.#observe(item, at, read.value);
+    }
+    return true;
+  }
+
   /**
    * The guard of the writes between the silence phase and the write backs
    * (F20-L-A's send boundary): it latches its stop once a floored level or
@@ -1262,6 +1280,9 @@ class SelfTestCommand {
         item.affects = this.#notifiedSince(item);
         item.affectsBack = item.written ? this.#notifiedSince(item, back) : [];
       }
+      // A side-effect round trip can change another item natively with no notification (ST-35): once one wrote anything,
+      // each item to test is read again, so its test write plans from what it holds.
+      if (this.#traffic.side_effects.writes > 0 && !(await this.#reread(run, context, plain))) return;
       if (!(await this.#phase(run, context, "test", plain, "test"))) return;
       this.#floorArmed = false;
     }

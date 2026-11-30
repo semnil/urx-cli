@@ -356,12 +356,13 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
   });
 
   it("takes a notification of a value written back as stored after its final read, and writes it back once more", async () => {
-    // After the selection's final read (its capture, its read as stored, its test read, its read after its write back, its final
-    // read), the unit moves it to another value no stereo channel has, and notifies it.
+    // After the selection's final read (its capture, its read as stored, its read after the side-effect round trips, its test
+    // read, its read after its write back, its final read), the unit moves it to another value no stereo channel has, and
+    // notifies it.
     let reads = 0;
     const { peer, state, writes } = await unit("URX22", { ...fullUnit("URX22"), "762:0:0": 0 }, {
       onRead: (key, parameters) => {
-        if (key !== "762:0:0" || ++reads !== 5) return;
+        if (key !== "762:0:0" || ++reads !== 6) return;
         queueMicrotask(() => {
           (parameters as Map<string, number | string>).set("762:0:0", 1);
           peer?.notify("<id-a>", "/vd/parameters/762:0:0", 1);
@@ -560,12 +561,14 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     const pan = keyOf("URX22", "channel.pan", { channel: 1 }) as string;
     const name = keyOf("URX22", "channel.name", { channel: 1 }) as string;
     for (const [label, model, key, setting, target, value, from, line, again] of [
-      // Its capture, test read and read after its write back, then every read refused: at the end, after its second write back, and after that.
-      ["a pan", "URX22", pan, "channel.pan", { channel: 1 }, 10, 3, "channel pan set --channel=1 --value=10", 1],
+      // Its capture, read after the side-effect round trips, test read and read after its write back, then every read refused:
+      // at the end, after its second write back, and after that.
+      ["a pan", "URX22", pan, "channel.pan", { channel: 1 }, 10, 4, "channel pan set --channel=1 --value=10", 1],
       // A name held as a preset, never written: its capture, then its read at the end refused.
       ["a name held as a preset", "URX22", name, "channel.name", { channel: 1 }, 3, 1, null, 0],
-      // A selection written back as stored: its capture, its read as stored, its test read and its read after its write back.
-      ["a value written back as stored", "URX22", "762:0:0", "panel.stereo-selection", {}, 0, 4, null, 1],
+      // A selection written back as stored: its capture, its read as stored, its read after the side-effect round trips, its
+      // test read and its read after its write back.
+      ["a value written back as stored", "URX22", "762:0:0", "panel.stereo-selection", {}, 0, 5, null, 1],
     ] as const) {
       const sequence = [...Array.from({ length: from }, () => null), { code: 404 }];
       const { peer } = await unit(model, { ...fullUnit(model), [key]: value }, { readSequences: { [`/vd/parameters/${key}`]: sequence } });
@@ -581,7 +584,7 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
       await peer.close();
     }
     // The human output says the item was not read at the end.
-    const sequence = [null, null, null, { code: 404 }];
+    const sequence = [null, null, null, null, { code: 404 }];
     const { peer } = await unit("URX22", { ...fullUnit("URX22"), [pan]: 10 }, { readSequences: { [`/vd/parameters/${pan}`]: sequence } });
     const human = await urx(["self-test"], peer.listPort);
     expect(human.stdout).toMatch(/\nchannel pan \(channel 1\): unconfirmed, read [^\n]*, not read at the end\n/);
@@ -590,13 +593,13 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
   it("takes an item whose read at the end the unit refuses as unconfirmed, though its first write back read as another value", async () => {
     const pan = keyOf("URX22", "channel.pan", { channel: 1 }) as string;
     for (const [label, key, setting, target, value, stored, reads] of [
-      // Its capture, test read, read after its write back (5), read at the end (5), and read after its second write back
-      // (10), then refused; or refused from its read after its second write back on.
-      ["a pan read back after its second write back", pan, "channel.pan", { channel: 1 }, 10, 5, 5],
-      ["a pan refused after its second write back", pan, "channel.pan", { channel: 1 }, 10, 5, 4],
+      // Its capture, read after the side-effect round trips, test read, read after its write back (5), read at the end (5), and
+      // read after its second write back (10), then refused; or refused from its read after its second write back on.
+      ["a pan read back after its second write back", pan, "channel.pan", { channel: 1 }, 10, 5, 6],
+      ["a pan refused after its second write back", pan, "channel.pan", { channel: 1 }, 10, 5, 5],
       // A selection written back as stored, its first write back stored as raw 257 (a stereo channel's right side): its
-      // capture and its read as stored come first.
-      ["a value written back as stored", "762:0:0", "panel.stereo-selection", {}, 0, 257, 6],
+      // capture, its read as stored and its read after the side-effect round trips come first.
+      ["a value written back as stored", "762:0:0", "panel.stereo-selection", {}, 0, 257, 7],
     ] as const) {
       // Its first write back stores another value; its second is taken as written.
       let writes = 0;
@@ -619,12 +622,13 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
 
   it("takes an item whose read at the end the unit refuses as not known, even where the unit notified its value first read after that", async () => {
     const pan = keyOf("URX22", "channel.pan", { channel: 1 }) as string;
-    // Its capture, test read and read after its write back; its read at the end refused, as the unit notifies its value first read.
+    // Its capture, read after the side-effect round trips, test read and read after its write back; its read at the end
+    // refused, as the unit notifies its value first read.
     let reads = 0;
     const { peer } = await unit("URX22", { ...fullUnit("URX22"), [pan]: 10 }, {
-      readSequences: { [`/vd/parameters/${pan}`]: [null, null, null, { code: 404 }] },
+      readSequences: { [`/vd/parameters/${pan}`]: [null, null, null, null, { code: 404 }] },
       onRead: (key) => {
-        if (key === pan && ++reads === 4) queueMicrotask(() => peer?.notify("<id-a>", `/vd/parameters/${pan}`, 10));
+        if (key === pan && ++reads === 5) queueMicrotask(() => peer?.notify("<id-a>", `/vd/parameters/${pan}`, 10));
       },
     });
     const run = await urx(["self-test", "--json"], peer.listPort);
@@ -648,7 +652,7 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
       let before = -1;
       const { peer, state } = await unit("URX22", values, {
         unnotified: [`/vd/parameters/${time}`],
-        readSequences: { [`/vd/parameters/${time}`]: [null, null, { code: 404 }] },
+        readSequences: { [`/vd/parameters/${time}`]: [null, null, null, { code: 404 }] },
         storeWrite: (path) => (path.endsWith(`/${time}`) && ++timeWrites === 3 ? captured + 1 : undefined),
         onWrite: (key) => {
           if (key === time && timeWrites === 3) before = typeReads;
@@ -715,7 +719,7 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     let reads = 0;
     const { peer } = await unit("URX22", { ...fullUnit("URX22"), [pan]: 10 }, {
       holdIf: (method, key) => {
-        if (method !== "get" || key !== pan || ++reads !== 4) return false;
+        if (method !== "get" || key !== pan || ++reads !== 5) return false;
         setTimeout(() => {
           peer?.notify("<id-a>", LOCK, 1);
           setTimeout(() => peer?.answerHeld(), 100);
@@ -724,7 +728,7 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
       },
     });
     const locked = await urx(["self-test", "--json"], peer.listPort);
-    expect(reads).toBe(4);
+    expect(reads).toBe(5);
     expect(locked.exit).toBe(1);
     expect(result(locked.stdout).data).toMatchObject({ restored: false, restore_lines: [] });
   });
@@ -741,7 +745,7 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
       onWrite: (key, _value, parameters) => {
         if (key === link && linkWrites === 4) (parameters as Map<string, number | string>).set(pan, 0);
       },
-      readSequences: { [`/vd/parameters/${pan}`]: [null, null, null, null, { code: 404 }] },
+      readSequences: { [`/vd/parameters/${pan}`]: [null, null, null, null, null, { code: 404 }] },
     });
     const run = await urx(["self-test", "--json"], peer.listPort);
     expect(run.exit).toBe(6);
@@ -929,6 +933,26 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     expect(String(state().get(link))).toBe("0");
   });
 
+  it("reads each item to test again after the side-effect round trips, which can change one with no notification (ST-35)", async () => {
+    const values = fullUnit("URX22");
+    // STEREO's EQ type round trip turns its EQ on, with no notification, as the unit was measured to do.
+    const type = keyOf("URX22", "bus.eq.type", { bus: "stereo" }) as string;
+    const on = keyOf("URX22", "bus.eq.on", { bus: "stereo" }) as string;
+    values[on] = 0;
+    const { peer, state } = await unit("URX22", values, {
+      onWrite: (key, _value, parameters) => {
+        if (key === type) (parameters as Map<string, number | string>).set(on, 1);
+      },
+    });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    const record = result(run.stdout);
+    // Its test write of On is planned from the On it holds: it waits for no notification, and its write back puts Off back.
+    expect(itemOf(record, "bus.eq.on", { bus: "stereo" })).toMatchObject({ verdict: "round_tripped", test_read: true, restore_read: false });
+    expect(record.data).toMatchObject({ restored: true, restore_lines: [] });
+    expect(run.exit).toBe(0);
+    expectAsRead(state(), values);
+  });
+
   it("round-trips each CUE flag and the CUE Mode on their own, as a CUE turned on clears others (ST-34)", async () => {
     const values = fullUnit("URX22");
     // The unit's CUE rules, with no notification of a cleared flag: a CUE turned on clears the other group's cues, under
@@ -1065,12 +1089,12 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
   it("takes a notification after an item's final read over that read, and writes the item back once more", async () => {
     const pan = keyOf("URX22", "channel.pan", { channel: 1 }) as string;
     const values = { ...fullUnit("URX22"), [pan]: 10 };
-    // The pan's reads: the capture, after its test write, after its write back, then its final read; once that read is
-    // answered, the unit centres the pan and notifies it.
+    // The pan's reads: the capture, after the side-effect round trips, after its test write, after its write back, then its
+    // final read; once that read is answered, the unit centres the pan and notifies it.
     let panReads = 0;
     const { peer } = await unit("URX22", values, {
       onRead: (key, parameters) => {
-        if (key !== pan || ++panReads !== 4) return;
+        if (key !== pan || ++panReads !== 5) return;
         queueMicrotask(() => {
           (parameters as Map<string, number | string>).set(pan, 0);
           peer?.notify("<id-a>", `/vd/parameters/${pan}`, 0);
@@ -1080,8 +1104,8 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     const run = await urx(["self-test", "--json"], peer.listPort);
     expect(run.exit).toBe(0);
     const record = result(run.stdout);
-    // The fifth read follows its second write back, and the sixth is the read of every item after it.
-    expect(panReads).toBe(6);
+    // The sixth read follows its second write back, and the seventh is the read of every item after it.
+    expect(panReads).toBe(7);
     expect(itemOf(record, "channel.pan", { channel: 1 })).toMatchObject({ verdict: "round_tripped", final_read: { value: 10, state: "finite" }, rewrite_read: { value: 10 } });
     expect(record.data).toMatchObject({ restored: true, restore_lines: [] });
   });
@@ -1098,7 +1122,7 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
         if (key === "725:0:0" && ++levelWrites === 2) (parameters as Map<string, number | string>).set(pan, 0);
       },
       onRead: (key, parameters) => {
-        if (key !== pan || ++panReads !== 4) return;
+        if (key !== pan || ++panReads !== 5) return;
         queueMicrotask(() => {
           (parameters as Map<string, number | string>).set(pan, 10);
           peer?.notify("<id-a>", `/vd/parameters/${pan}`, 10);
@@ -1155,7 +1179,7 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
         let reads = 0;
         const { peer } = await unit("URX22", values, {
           onRead: (read, parameters) => {
-            if (read !== key || ++reads !== 4) return;
+            if (read !== key || ++reads !== 5) return;
             queueMicrotask(() => {
               const held = parameters as Map<string, number | string>;
               held.set(key, captured + 1);
@@ -1168,8 +1192,8 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
         });
         const run = await urx(["self-test", "--json"], peer.listPort);
         const record = result(run.stdout);
-        // Decoded as changed, the item is written back once more, read a fifth time, and a sixth with every item after it.
-        expect(reads, `${label} ${back}`).toBe(back ? 4 : 6);
+        // Decoded as changed, the item is written back once more, read a sixth time, and a seventh with every item after it.
+        expect(reads, `${label} ${back}`).toBe(back ? 5 : 7);
         expect(itemOf(record, setting, target)?.verdict, `${label} ${back}`).toBe("round_tripped");
         expect(itemOf(record, setting, target)?.rewrite_read === null, `${label} ${back}`).toBe(back);
         expect(run.exit, `${label} ${back}`).toBe(0);
@@ -1188,12 +1212,12 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
       let reads = 0;
       const { peer } = await unit("URX22", { ...fullUnit("URX22"), [name]: "3" }, {
         onRead: (read) => {
-          if (read !== name || ++reads !== 4) return;
+          if (read !== name || ++reads !== 5) return;
           queueMicrotask(() => peer?.notify("<id-a>", `/vd/parameters/${name}`, notified));
         },
       });
       const run = await urx(["self-test", "--json"], peer.listPort);
-      expect(reads).toBe(again ? 6 : 4);
+      expect(reads).toBe(again ? 7 : 5);
       expect(itemOf(result(run.stdout), "channel.name", { channel: 1 })?.rewrite_read === null, `${typeof notified}`).toBe(!again);
       await peer.close();
     }
@@ -2079,7 +2103,7 @@ describe("a stopped self-test (ST-5, ST-6, ST-32)", { timeout: FULL_RUN_MS }, ()
     let stopAt = false;
     const { peer, state } = await unit("URX22", values, {
       // The pan's test read is a value no read decodes, neither write is notified, and the write back is ignored.
-      readSequences: { [`/vd/parameters/${pan}`]: [10, undecodable("URX22", "channel.pan", { channel: 1 }), 11] },
+      readSequences: { [`/vd/parameters/${pan}`]: [10, null, undecodable("URX22", "channel.pan", { channel: 1 }), 11] },
       unnotified: [`/vd/parameters/${pan}`],
       storeWrite: (path) => (path.endsWith(`/${pan}`) && ++panWrites === 2 ? null : undefined),
       onWrite: (key) => {
