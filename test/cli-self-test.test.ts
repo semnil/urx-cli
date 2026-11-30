@@ -576,7 +576,7 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     expect(human.stdout).toMatch(/\nchannel pan \(channel 1\): unconfirmed, read [^\n]*, not read at the end\n/);
   });
 
-  it("takes an item whose read at the end the unit refuses as it was first read where the unit notified that value after the run's last write", async () => {
+  it("takes an item whose read at the end the unit refuses as not known, even where the unit notified its value first read after that", async () => {
     const pan = keyOf("URX22", "channel.pan", { channel: 1 }) as string;
     // Its capture, test read and read after its write back; its read at the end refused, as the unit notifies its value first read.
     let reads = 0;
@@ -587,10 +587,98 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
       },
     });
     const run = await urx(["self-test", "--json"], peer.listPort);
-    expect(run.exit).toBe(0);
+    expect(run.exit).toBe(6);
     const record = result(run.stdout);
-    expect(itemOf(record, "channel.pan", { channel: 1 })).toMatchObject({ verdict: "round_tripped", final_read: null });
-    expect(record.data).toMatchObject({ restored: true, restore_lines: [] });
+    expect(itemOf(record, "channel.pan", { channel: 1 })).toMatchObject({ verdict: "unconfirmed", final_read: null });
+    expect(record.data).toMatchObject({ restored: false, restore_lines: ["channel pan set --channel=1 --value=10"] });
+  });
+
+  it("takes a notification during the prerequisite read of a second write back as not standing for a read the unit refuses", async () => {
+    // The REV-X Hall Reverb Time of FX 1: its writes not notified, its reads after its test read refused, and its second
+    // write back stored as another value. Its value first read is notified while the effect selection read before that
+    // second write back is held, the first pass finding which read that is.
+    const time = "681:0:7";
+    const type = keyOf("URX22", "bus.fx.type", { bus: "fx-1" }) as string;
+    const values = fullUnit("URX22");
+    const captured = values[time] as number;
+    const scenario = async (holdAt: number) => {
+      let typeReads = 0;
+      let timeWrites = 0;
+      let before = -1;
+      const { peer, state } = await unit("URX22", values, {
+        unnotified: [`/vd/parameters/${time}`],
+        readSequences: { [`/vd/parameters/${time}`]: [null, null, { code: 404 }] },
+        storeWrite: (path) => (path.endsWith(`/${time}`) && ++timeWrites === 3 ? captured + 1 : undefined),
+        onWrite: (key) => {
+          if (key === time && timeWrites === 3) before = typeReads;
+        },
+        holdIf: (method, key) => {
+          if (method !== "get" || key !== type || ++typeReads !== holdAt) return false;
+          setTimeout(() => {
+            peer?.notify("<id-a>", `/vd/parameters/${time}`, captured);
+            setTimeout(() => peer?.answerHeld(), 100);
+          }, 0);
+          return true;
+        },
+      });
+      const run = await urx(["self-test", "--json"], peer.listPort);
+      const held = state().get(time);
+      await peer.close();
+      return { before, timeWrites, held, run };
+    };
+    const first = await scenario(-1);
+    expect(first.timeWrites).toBe(3);
+    const second = await scenario(first.before);
+    expect([second.before, second.timeWrites, second.held]).toEqual([first.before, 3, captured + 1]);
+    expect(second.run.exit).toBe(6);
+    const record = result(second.run.stdout);
+    expect(itemOf(record, "bus.fx.parameter", { bus: "fx-1", effect: "rev-x-hall", parameter: "reverb-time" })?.verdict).toBe("unconfirmed");
+    expect(record.data).toMatchObject({ restored: false, restore_lines: ["bus fx parameter set --bus=fx-1 --effect=rev-x-hall --parameter=reverb-time --value=0.103"] });
+  }, 60_000);
+
+  it("reports a run that stops before it reads every item back at the end as not restored, in the result and the human output", async () => {
+    // The link's second write back centres the pan with no notification and the unit locks: no item is read after it.
+    const link = keyOf("URX22", "channel.stereo-link", { channel: 1 }) as string;
+    const pan = keyOf("URX22", "channel.pan", { channel: 1 }) as string;
+    const scenario = async (args: string[]) => {
+      const values = fullUnit("URX22");
+      values[pan] = 10;
+      let linkWrites = 0;
+      const { peer } = await unit("URX22", values, {
+        storeWrite: (path) => (path.endsWith(`/${link}`) && ++linkWrites === 3 ? 1 : undefined),
+        onWrite: (key, _value, parameters) => {
+          if (key !== link || linkWrites !== 4) return;
+          (parameters as Map<string, number | string>).set(pan, 0);
+          peer?.notify("<id-a>", LOCK, 1);
+        },
+      });
+      const run = await urx(args, peer.listPort);
+      await peer.close();
+      return run;
+    };
+    const run = await scenario(["self-test", "--json"]);
+    expect(run.exit).toBe(1);
+    const record = result(run.stdout);
+    expect(record.error).toMatchObject({ code: "precondition_failed" });
+    expect(record.data).toMatchObject({ restored: false });
+    const human = await scenario(["self-test"]);
+    expect(human.stdout).toMatch(/; it stopped before it read every item back at the end; the run stopped\n$/);
+    // The unit locks while the pan is read at the end, before the second write backs: the items after it are not read.
+    let reads = 0;
+    const { peer } = await unit("URX22", { ...fullUnit("URX22"), [pan]: 10 }, {
+      holdIf: (method, key) => {
+        if (method !== "get" || key !== pan || ++reads !== 4) return false;
+        setTimeout(() => {
+          peer?.notify("<id-a>", LOCK, 1);
+          setTimeout(() => peer?.answerHeld(), 100);
+        }, 0);
+        return true;
+      },
+    });
+    const locked = await urx(["self-test", "--json"], peer.listPort);
+    expect(reads).toBe(4);
+    expect(locked.exit).toBe(1);
+    expect(result(locked.stdout).data).toMatchObject({ restored: false, restore_lines: [] });
   });
 
   it("takes an item a second write back changed without a notification as not known where its read after that is refused", async () => {
@@ -662,7 +750,8 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     expect(run.exit).toBe(1);
     const record = result(run.stdout);
     expect(record.error).toMatchObject({ code: "precondition_failed" });
-    expect(record.data).toMatchObject({ refused: false, restored: true, restore_lines: [] });
+    // The levels are written back and read back, but the run stops with no read of every item at the end: not reported restored.
+    expect(record.data).toMatchObject({ refused: false, restored: false, restore_lines: [] });
     // No notification follows a write the unit does not take, so the mismatch reads as unsettled (ST-10).
     expect(itemOf(record, "output.level", { output: "phones-1" })).toMatchObject({ verdict: "unsettled", test_read: { value: 5, state: "finite" } });
     // Each level written to its lowest value and back, and no other setting written.
