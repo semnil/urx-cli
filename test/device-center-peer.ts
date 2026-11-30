@@ -46,11 +46,11 @@ export interface PeerUnit {
   /**
    * Replies to successive parameter GETs by path, as a watch's reads see a
    * value change: the nth GET is answered with the nth entry, a number or
-   * string as the value and `{ code }` as that response code, and every GET
-   * after the last entry with the last. In place of `parameters` and
-   * `readResponses` for that path.
+   * string as the value, `{ code }` as that response code and `null` as
+   * `parameters` holds it, and every GET after the last entry with the
+   * last. In place of `parameters` and `readResponses` for that path.
    */
-  readonly readSequences?: Readonly<Record<string, readonly (number | string | { readonly code: number })[]>>;
+  readonly readSequences?: Readonly<Record<string, readonly (number | string | { readonly code: number } | null)[]>>;
   /** Parameter write paths, such as `/vd/parameters/771:0:6`, whose replies are held until `Peer.answerHeld`. */
   readonly holdWrites?: readonly string[];
   /**
@@ -235,9 +235,10 @@ function unitServer(unit: PeerUnit, requests: string[], held: (() => void)[], ow
       if (vdp.method === "get") {
         unit.onRead?.(key, parameters);
         const sequence = unit.readSequences?.[path];
-        const step = sequence === undefined ? undefined : sequence[Math.min((reads.get(path) ?? 0), sequence.length - 1)];
+        const entry = sequence === undefined ? undefined : sequence[Math.min((reads.get(path) ?? 0), sequence.length - 1)];
+        const step = entry === null ? undefined : entry;
         reads.set(path, (reads.get(path) ?? 0) + 1);
-        const code = typeof step === "object" ? step.code : step === undefined ? unit.readResponses?.[path] : undefined;
+        const code = typeof step === "object" ? step.code : step === undefined && entry !== null ? unit.readResponses?.[path] : undefined;
         if (code === undefined && step === undefined && !parameters.has(key) && unit.defaultValue === undefined) return;
         const data = code !== undefined ? { response_code: code } : { current_value: step ?? parameters.get(key) ?? unit.defaultValue };
         const answer = () => socket.write(line({ vdp: { method: "get", uri: vdp.uri, data } }));

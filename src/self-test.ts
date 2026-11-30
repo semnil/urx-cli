@@ -166,6 +166,8 @@ interface Item {
   stored?: readonly StoredValue[];
   /** The read after its second write back (ST-31). */
   rewriteRead?: unknown;
+  /** Whether its last read at the end failed: what it holds since the run's last write is then not known, unless notified since. */
+  finalUnread?: boolean;
   /** Whether it is a name the unit held as a preset, which the run never writes and reads again at the end (ST-30). */
   preset?: boolean;
   /**
@@ -1291,14 +1293,20 @@ class SelfTestCommand {
       if (item.preset === true) {
         const read = await this.#read(run, context, "verify", item.setting, item.target);
         if (read === null) return;
-        if ("value" in read) item.finalRead = read.value;
+        item.finalRead = "value" in read ? read.value : undefined;
+        item.finalUnread = !("value" in read);
         continue;
       }
       if (!this.#restorable(item)) continue;
       const at = ++this.#clock;
       const read = await this.#readBackOf(run, context, "verify", item);
       if (read === null) return;
-      if ("failure" in read) continue;
+      // A read refused at the end leaves what the item holds since the last write not known: an earlier read does not stand for it.
+      item.finalUnread = "failure" in read;
+      if ("failure" in read) {
+        item.finalRead = undefined;
+        continue;
+      }
       item.finalRead = read.value;
       this.#observe(item, at, read.value);
     }
@@ -1317,10 +1325,17 @@ class SelfTestCommand {
    */
   #state(item: Item): "kept" | "changed" | "unknown" {
     if (item.verdict === "uncertain") return "unknown";
+    if (item.finalUnread === true && !this.#heardSinceLastWrite(item)) return "unknown";
     if (item.preset === true) return item.finalRead === undefined || JSON.stringify(item.finalRead) === JSON.stringify(item.captured) ? "kept" : "changed";
     if (item.restoreValue === undefined || item.observation === undefined) return "kept";
     const latest = this.#latest(item);
     return !latest.known ? "unknown" : same(latest.value, item.restoreValue) ? "kept" : "changed";
+  }
+
+  /** Whether every address of the item was notified after the run's last write: what it holds since is then known. */
+  #heardSinceLastWrite(item: Item): boolean {
+    const last = this.#sentLog.at(-1)?.at ?? 0;
+    return item.keys !== undefined && item.keys.length > 0 && item.keys.every((key) => (this.#heard.get(key)?.at ?? 0) > last);
   }
 
   /** Whether the run left the item other than it was read, or does not know that it did not. */
@@ -1611,6 +1626,7 @@ class SelfTestCommand {
       if (item.restoreRead !== undefined) parts.push(`after the write back ${this.#text(item, item.restoreRead)}`);
       if (item.finalRead !== undefined && !same(writeValueOf(item, item.finalRead), item.restoreValue)) parts.push(`at the end ${this.#text(item, item.finalRead)}`);
       if (item.rewriteRead !== undefined) parts.push(`after writing it back again ${this.#text(item, item.rewriteRead)}`);
+      if (item.finalUnread === true) parts.push("not read at the end");
       yield `${label(item)}: ${parts.join(", ")}\n`;
     }
     if (restoreLines.length > 0) {
@@ -1618,7 +1634,7 @@ class SelfTestCommand {
       for (const line of restoreLines) yield `${line}\n`;
     }
     if (unlined.length > 0) {
-      yield "self-test: these were not restored, and no command writes a value back as the unit stored it; each is shown as first read:\n";
+      yield "self-test: these were not restored, or are not known to be, and no command writes back their value first read; each is shown as first read:\n";
       for (const item of unlined) yield `${label(item)}: read ${this.#text(item, item.captured)}\n`;
     }
     if (!this.dryRun && !this.#refused) {
