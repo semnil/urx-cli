@@ -445,10 +445,11 @@ describe("the output EQ, delay, MONITOR, PHONES and CUE settings (F07, F08)", ()
 describe("the routing sources and GEQ gain (F07-R, F08-M, F07-G)", () => {
   it("write each output's and bus's source help, a read's tokens by model and a write's list", () => {
     const output = settingValueHelp("output.source").value;
-    expect(output).toMatch(/^On main, one of none, stereo-left, .* on every model; channel-3-left and channel-3-right on URX22; channel-3, channel-4, channel-11-left and channel-11-right on URX44 and URX44V\. A write takes only none, stereo-left, .*monitor-2-right on every model; another of these is refused as unsupported; on line, /);
+    expect(output).toMatch(/^On main, usb-main-a, usb-main-b, usb-main-c and usb-sub, one of none, stereo-left, .* on every model; channel-3-left and channel-3-right on URX22; channel-3, channel-4, channel-11-left and channel-11-right on URX44 and URX44V\. A write takes only none, stereo-left, .*channel-9-right on every model; channel-3-left and channel-3-right on URX22; channel-3, channel-4, channel-11-left and channel-11-right on URX44 and URX44V; another of these is refused as unsupported; on line, /);
     // LINE is on URX44 and URX44V only, so its reads and writes name only those models.
     expect(output).toMatch(/; on line, one of none, [^.]* on URX44 and URX44V\. A write takes only [^;]* on URX44 and URX44V; another/);
-    expect(settingValueHelp("bus.source").value).toMatch(/^On stream, one of none, .*; on monitor-1 and monitor-2, one of none, /);
+    // Each MONITOR's write list leaves out its own lanes, so the two are given apart.
+    expect(settingValueHelp("bus.source").value).toMatch(/^On stream, one of none, .*; on monitor-1, one of none, .* A write takes only none, [^;]*monitor-2-right, channel-1, [^;]*; .*; on monitor-2, one of none, .* A write takes only none, [^;]*monitor-1-right, channel-1, /);
     expect(renderHelp(["output", "source", "get"], "one-shot")).toContain("main, usb-main-a, usb-main-b, usb-main-c and usb-sub on every model; line on URX44 and URX44V;");
   });
 
