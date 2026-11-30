@@ -518,6 +518,40 @@ describe("device commands on the session's connection", () => {
     expect(await console_.exit).toBe(0);
   });
 
+  it("stop a self-test's write backs after its Ctrl+C once the input ends, sending no write after it (I4, ST-32)", { timeout: 30_000 }, async () => {
+    let console_: Awaited<ReturnType<typeof session>> | undefined;
+    // Ctrl+C at the first write; the third write is held while the input ends, then answered.
+    let writes = 0;
+    let heldAt = -1;
+    const at = await unit({
+      defaultValue: 0,
+      notifyWrites: true,
+      parameters: { ...fullUnit("URX44"), "139:0:0": -600, "140:0:0": 1 },
+      holdIf: (method) => {
+        if (method !== "post") return false;
+        writes += 1;
+        if (writes === 1) setTimeout(() => console_?.type("\x03"), 0);
+        if (writes !== 3) return false;
+        heldAt = at.requests.length;
+        setTimeout(() => {
+          console_?.end();
+          setTimeout(() => at.answerHeld(), 300);
+        }, 0);
+        return true;
+      },
+    });
+    console_ = await session(at.listPort);
+    await console_.prompts(1);
+    console_.type("self-test --json\r");
+    const exit = await console_.exit;
+    expect(heldAt).toBeGreaterThan(0);
+    // No write is sent after the held one: only the subscriptions are ended.
+    expect(at.requests.slice(heldAt).filter((request) => request.includes("operation=value"))).toEqual([]);
+    // The run keeps its first cause, and the session ends as an input that closed while a command ran does.
+    expect(JSON.parse(console_.stdout().trim().split("\n").at(-1) as string)).toMatchObject({ command: "self-test", error: { code: "interrupted" } });
+    expect(exit).toBe(1);
+  });
+
   it("end the session at a response deadline (N1)", async () => {
     const at = await unit({ silent: ["/vd/parameters/139:0:0"] });
     const console_ = await session(at.listPort);

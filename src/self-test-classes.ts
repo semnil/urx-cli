@@ -23,6 +23,8 @@ export const SIDE_EFFECT_SETTINGS: ReadonlySet<SettingId> = new Set<SettingId>([
   "channel.pan-mode",
   "channel.processing-mode",
   "channel.ssmcs.preset",
+  // A Morphing change rewrites the SSMCS values it drives, after its write is answered (ST-28).
+  "channel.ssmcs.morphing",
   "channel.comp.one-knob.on",
   "channel.comp.auto-makeup",
   "channel.comp.one-knob.level",
@@ -44,6 +46,8 @@ export const SIDE_EFFECT_SETTINGS: ReadonlySet<SettingId> = new Set<SettingId>([
 /**
  * The effect parameters whose write sets others or decides which the unit
  * drives: the Multi-band compressor's 1-knob, a Delay's Sync, Pitch Fix's
- * MIDI Enable and Scale.
+ * MIDI Enable and Scale, and a REV-X effect's Room Size, which changes what
+ * its Reverb Time's stops mean and is read before a Reverb Time write
+ * (ST-28).
  */
-export const SIDE_EFFECT_PARAMETERS: ReadonlySet<string> = new Set(["one-knob-on", "one-knob-level", "sync", "midi-enable", "scale"]);
+export const SIDE_EFFECT_PARAMETERS: ReadonlySet<string> = new Set(["one-knob-on", "one-knob-level", "sync", "midi-enable", "scale", "room-size"]);

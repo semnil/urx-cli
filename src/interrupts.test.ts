@@ -77,3 +77,28 @@ describe("a command's Ctrl+C handlers", () => {
     expect(called).toEqual(["self", "other", "late"]);
   });
 });
+
+describe("a command's later stops", () => {
+  it("call the later-stop handlers at each ask to stop after the first, keep the first cause, and leave a second Ctrl+C to abandon", () => {
+    let handler: InterruptHandler = () => {};
+    const interruption = new CommandInterruption({ subscribe: (each) => ((handler = each), () => {}) });
+    const later: string[] = [];
+    const first: string[] = [];
+    interruption.onInterrupt((cause) => first.push(cause));
+    const remove = interruption.onLaterStop((cause) => later.push(cause));
+    // Before the first stop no later-stop handler is called, and the first stop reaches only the first handlers.
+    handler(1);
+    expect([first, later]).toEqual([["interrupted"], []]);
+    interruption.stop("input_closed");
+    interruption.stop("output_error");
+    expect([interruption.stopped, later]).toEqual(["interrupted", ["input_closed", "output_error"]]);
+    // A second Ctrl+C abandons the waits; it is not a later stop.
+    handler(2);
+    expect([interruption.abandoned, later]).toEqual([true, ["input_closed", "output_error"]]);
+    // A removed handler is not called again, and removing it twice is harmless.
+    remove();
+    remove();
+    interruption.stop("input_error");
+    expect(later).toEqual(["input_closed", "output_error"]);
+  });
+});
