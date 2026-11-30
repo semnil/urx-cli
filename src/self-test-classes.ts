@@ -49,6 +49,12 @@ export const SIDE_EFFECT_SETTINGS: ReadonlySet<SettingId> = new Set<SettingId>([
 ]);
 
 /**
+ * The CUE settings: a write of one can clear the others with no notification (F08-C-A), so what the run last saw of
+ * them is not known after it (ST-36).
+ */
+export const CUE_SETTINGS: ReadonlySet<SettingId> = new Set<SettingId>(["channel.cue", "bus.cue", "cue.mode"]);
+
+/**
  * The effect parameters whose write sets others or decides which the unit
  * drives: the Multi-band compressor's 1-knob, a Delay's Sync, Pitch Fix's
  * MIDI Enable and Scale, and a REV-X effect's Room Size, which changes what

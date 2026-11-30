@@ -995,6 +995,68 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     expectAsRead(state(), values);
   });
 
+  it("reads a CUE setting another CUE write may have cleared again first, and lists every CUE setting not known after a stop (ST-36)", async () => {
+    const input = [...keysOf("URX22", ["channel.cue"]), keyOf("URX22", "bus.cue", { bus: "fx-1" }) as string, keyOf("URX22", "bus.cue", { bus: "fx-2" }) as string];
+    const output = ["stereo", "mix-1", "mix-2", "stream"].map((bus) => keyOf("URX22", "bus.cue", { bus }) as string);
+    const mode = keyOf("URX22", "cue.mode", {}) as string;
+    const second = keyOf("URX22", "channel.cue", { channel: 2 }) as string;
+    const mix = keyOf("URX22", "bus.cue", { bus: "mix-1" }) as string;
+    // The unit's CUE rules, with no notification of a cleared flag, as in the test above; a Console Lock at the run's next
+    // request once the write `lockAfter` names is answered.
+    const scenario = async (cued: readonly string[], cueMode: number, lockAfter?: (key: string, value: number) => boolean) => {
+      const values = fullUnit("URX22");
+      for (const key of cued) values[key] = 1;
+      values[mode] = cueMode;
+      let armed = false;
+      let locked = false;
+      const { peer, state } = await unit("URX22", values, {
+        onWrite: (key, value, parameters) => {
+          const held = parameters as Map<string, number | string>;
+          if (key === mode) for (const each of [...input, ...output]) held.set(each, 0);
+          const group = input.includes(key) ? input : output.includes(key) ? output : undefined;
+          if (group !== undefined && Number(value) === 1) {
+            const last = Number(held.get(mode) ?? 0) === 1;
+            for (const each of [...(group === input ? output : input), ...(last ? group.filter((other) => other !== key) : [])]) held.set(each, 0);
+          }
+          // Once: the restore lines run later are not stopped.
+          if (!locked && lockAfter?.(key, Number(value)) === true) armed = locked = true;
+        },
+        holdIf: () => {
+          if (armed) peer?.notify("<id-a>", LOCK, 1);
+          armed = false;
+          return false;
+        },
+      });
+      return { values, peer, state };
+    };
+    for (const [label, cued, cueMode] of [
+      ["channel 2 cued, Mix CUE", [second], 0],
+      ["channel 2 cued, Last CUE", [second], 1],
+      ["MIX 1 cued, Mix CUE", [mix], 0],
+    ] as const) {
+      // Run through: no finding, and the cues as first read.
+      const through = await scenario(cued, cueMode);
+      const run = await urx(["self-test", "--json"], through.peer.listPort);
+      const record = result(run.stdout);
+      const cues = itemsOf(record).filter((item) => ["channel.cue", "bus.cue", "cue.mode"].includes(item.setting));
+      expect(cues.filter((item) => item.verdict !== "round_tripped").map((item) => `${item.setting} ${JSON.stringify(item.target)} ${item.verdict}`), label).toEqual([]);
+      expect(run.exit, label).toBe(0);
+      expectAsRead(through.state(), through.values);
+      await through.peer.close();
+      // Stopped once the CUE Mode's test write is answered, which clears every cue: its lines, run in order once unlocked,
+      // put the mode and the cues back.
+      const stopped = await scenario(cued, cueMode, (key) => key === mode);
+      const locked = result((await urx(["self-test", "--json"], stopped.peer.listPort)).stdout);
+      const lines = (locked.data.restore_lines as string[]).filter((line) => line.startsWith("channel cue ") || line.startsWith("bus cue ") || line.startsWith("cue mode "));
+      expect(lines[0], label).toMatch(/^cue mode set /);
+      expect(lines.length, label).toBe(input.length + output.length + 1);
+      (stopped.peer as Peer).notify("<id-a>", LOCK, 0);
+      expect((await urx(["run", commandFile(lines)], stopped.peer.listPort)).exit, label).toBe(0);
+      for (const key of [...input, ...output, mode]) expect(Number(stopped.state().get(key)), `${label} ${key}`).toBe(Number(stopped.values[key] ?? 0));
+      await stopped.peer.close();
+    }
+  });
+
   it("round-trips SSMCS Morphing and a REV-X Room Size on their own, before the settings they change are tested (ST-28)", async () => {
     const values = fullUnit("URX22");
     const morphing = keyOf("URX22", "channel.ssmcs.morphing", { channel: 1 }) as string;
