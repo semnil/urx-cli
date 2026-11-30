@@ -896,6 +896,43 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     expectAsRead(state(), values);
   });
 
+  it("puts the line of a setting a group of side-effect settings changes after the whole group", async () => {
+    const values = fullUnit("URX22");
+    const mode = keyOf("URX22", "channel.processing-mode", { channel: 1 }) as string;
+    const preset = keyOf("URX22", "channel.ssmcs.preset", { channel: 1 }) as string;
+    // Input 1's Clip Safe comes before the group in K36 order.
+    const threshold = keyOf("URX22", "input.clip-safe", { input: 1 }) as string;
+    const otherMode = otherRaw("URX22", "channel.processing-mode", { channel: 1 }, values[mode] as number | string);
+    const otherPreset = otherRaw("URX22", "channel.ssmcs.preset", { channel: 1 }, values[preset] as number | string);
+    const moved = otherRaw("URX22", "input.clip-safe", { input: 1 }, values[threshold] as number) as number;
+    // Another mode moves the preset; every preset write moves the mode and Clip Safe, each notified where it changes.
+    const { peer, state } = await unit("URX22", values, {
+      onWrite: (key, value, parameters) => {
+        const held = parameters as Map<string, number | string>;
+        const move = (at: string, to: number | string) => {
+          if (String(held.get(at)) === String(to)) return;
+          held.set(at, to);
+          peer?.notify("<id-a>", `/vd/parameters/${at}`, to);
+        };
+        if (key === mode && String(value) !== String(values[mode])) move(preset, otherPreset);
+        if (key === preset) {
+          move(mode, otherMode);
+          move(threshold, moved);
+        }
+      },
+    });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(6);
+    const lines = result(run.stdout).data.restore_lines as string[];
+    const at = (prefix: string) => lines.findIndex((line) => line.startsWith(prefix));
+    const group = [at("channel processing-mode set --channel=1 "), at("channel ssmcs preset set --channel=1 ")];
+    expect(group.every((index) => index >= 0)).toBe(true);
+    expect(at("input clip-safe set --input=1 ")).toBeGreaterThan(Math.max(...group));
+    const replay = await urx(["run", commandFile(lines)], peer.listPort);
+    expect(replay.exit).toBe(0);
+    expectAsRead(state(), values);
+  });
+
   it("does not test a setting a side-effect write left the unit driving, and writes the controller back", async () => {
     const values = fullUnit("URX22");
     const preset = keyOf("URX22", "channel.ssmcs.preset", { channel: 2 }) as string;
@@ -1334,6 +1371,33 @@ describe("a stopped self-test (ST-5, ST-6)", { timeout: FULL_RUN_MS }, () => {
     const record = result(run.stdout);
     expect(itemOf(record, "channel.pan", { channel: 1 })?.verdict).toBe("unconfirmed");
     expect(record.data.restore_lines).toContain("channel pan set --channel=1 --value=10");
+  });
+
+  it("lists a knob assignment the floor guard stopped after the unit took its first component", async () => {
+    const values = { ...fullUnit("URX22"), "725:0:0": 50 };
+    const components = KNOB_RULES["knob.assignment"].components.map((component) => `${component.paramId}:0:0`);
+    let held = false;
+    const { peer, writes } = await unit("URX22", values, {
+      unnotified: components.map((component) => `/vd/parameters/${component}`),
+      // The knob's first component's write is held while the phones level is notified above its lowest value, then taken.
+      holdIf: (method, key) => {
+        if (held || method !== "post" || key !== components[0]) return false;
+        held = true;
+        setTimeout(() => {
+          peer?.notify("<id-a>", "/vd/parameters/725:0:0", 30);
+          setTimeout(() => peer?.answerHeld(), 100);
+        }, 0);
+        return true;
+      },
+    });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    const record = result(run.stdout);
+    expect(held).toBe(true);
+    expect(record.error).toMatchObject({ code: "precondition_failed" });
+    expect(writes.map((write) => write.key).filter((key) => components.includes(key))).toEqual([components[0]]);
+    const item = itemsOf(record).find((each) => each.setting === "knob.assignment" && JSON.stringify(each.target) === JSON.stringify((targetsOf(settingDefinitions["knob.assignment"].rule, "URX22") as object[])[0]));
+    expect(item?.verdict).toBe("unconfirmed");
+    expect((record.data.restore_lines as string[]).some((each) => each.startsWith("knob assignment set --bank=1 --knob=a "))).toBe(true);
   });
 
   for (const [refused, line] of [

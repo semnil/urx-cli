@@ -145,9 +145,14 @@ interface Item {
   readSent?: number;
   /** The read at the end of a run that wrote everything back (ST-19). */
   finalRead?: unknown;
-  /** For a side-effect item, the notification count before its own round trip, and the items notified during it (ST-20). */
+  /**
+   * For a side-effect item, the notification count before its own round
+   * trip, the items notified during it (ST-20), and those notified during
+   * its write back, which writing the value read is known to change.
+   */
   roundTripFrom?: number;
   affects?: readonly Item[];
+  affectsBack?: readonly Item[];
   /** Whether a read after one of its writes found no notification of that write by the deadline. */
   unsettled: boolean;
   verdict: Verdict | null;
@@ -394,7 +399,7 @@ class SelfTestCommand {
   /** Whether the recorder has read other than `stopped` since the capture. */
   #recording = false;
   /** Each setting write sent, with the event count when it was sent, for what made an item's last change. */
-  readonly #sentLog: { readonly at: number; readonly item: Item }[] = [];
+  readonly #sentLog: { readonly at: number; readonly item: Item; readonly back: boolean }[] = [];
   /** The count of setting writes sent, for the controls read again before a setting they may drive is written. */
   #sent = 0;
   /** The count of the run's events after the subscriptions: each read or write sent, and each notification received. */
@@ -835,7 +840,7 @@ class SelfTestCommand {
       this.#count(phase, "writes");
       this.#sent += 1;
       const sentAt = ++this.#clock;
-      this.#sentLog.push({ at: sentAt, item });
+      this.#sentLog.push({ at: sentAt, item, back: !testing });
       const value = testing ? item.test?.requested : item.restoreValue;
       const write = await run.interruption.race(
         writeSetting(context, item.setting as never, item.target as never, value as never).then(
@@ -857,19 +862,19 @@ class SelfTestCommand {
         pending.sent.push(item);
         continue;
       }
-      // The floor guard refused the write before it was sent: the run stops there, nothing written back (ST-22).
-      if (this.#floorLatched) {
-        run.stop({ code: "precondition_failed", message: "An output level, a bus master or an input gain was notified above its lowest value, so the run stopped before its next write; nothing was written back." });
-        return false;
-      }
       const failure = ownFailureOf(context, write.error);
       const progress = operationFailureOf(write.error)?.progress as Partial<WriteProgress<unknown>> | null | undefined;
       const outcome = progress?.outcome ?? "not_sent";
       // A write the unit may have taken, or of which it took a component, owes a write back, and leaves what the item
-      // holds unknown until it is confirmed; one it refused whole does not.
+      // holds unknown until it is confirmed; one it refused whole does not. This holds whatever stopped the write.
       if (outcome === "uncertain" || progress?.steps?.some((step) => step.outcome === "accepted") === true) {
         if (testing) item.written = true;
         item.writes = [...(item.writes ?? []), { at: sentAt, value }];
+      }
+      // The floor guard refused the write, or a component of it, before it was sent: the run stops there, nothing written back (ST-25).
+      if (this.#floorLatched) {
+        run.stop({ code: "precondition_failed", message: "An output level, a bus master or an input gain was notified above its lowest value, so the run stopped before its next write; nothing was written back." });
+        return false;
       }
       if (failure !== undefined && outcome === "rejected") {
         item.verdict ??= "rejected";
@@ -1062,8 +1067,10 @@ class SelfTestCommand {
       item.roundTripFrom = this.#notified;
       if (!(await this.#phase(run, context, "side_effects", [item], "test"))) return;
       // A test write the unit refused changed nothing to write back.
+      const back = this.#notified;
       if (item.written && !(await this.#phase(run, context, "side_effects", [item], "back"))) return;
       item.affects = this.#notifiedSince(item);
+      item.affectsBack = item.written ? this.#notifiedSince(item, back) : [];
     }
     if (!(await this.#phase(run, context, "test", plain, "test"))) return;
     this.#floorArmed = false;
@@ -1095,9 +1102,8 @@ class SelfTestCommand {
     }
   }
 
-  /** The other items with an address notified since a side-effect item's round trip began: what its writes were seen to change. */
-  #notifiedSince(effect: Item): Item[] {
-    const from = effect.roundTripFrom ?? Number.POSITIVE_INFINITY;
+  /** The other items with an address notified since `from`, by default since a side-effect item's round trip began: what its writes were seen to change. */
+  #notifiedSince(effect: Item, from = effect.roundTripFrom ?? Number.POSITIVE_INFINITY): Item[] {
     return this.#items.filter((item) => item !== effect && item.keys !== undefined && item.keys.some((key) => (this.#seen.get(key) ?? 0) > from));
   }
 
@@ -1140,20 +1146,13 @@ class SelfTestCommand {
     const effects = (item: Item) => (item.cls === "side_effect" ? this.#affected(item).filter((affected) => this.#lineable(affected)) : []);
     const lines = new Set(this.#left());
     for (const item of lines) for (const affected of effects(item)) lines.add(affected);
-    const rank = new Map(this.#items.map((item, index) => [item, index]));
-    const incoming = new Map([...lines].map((item) => [item, 0]));
-    for (const cause of lines) for (const affected of effects(cause)) if (lines.has(affected)) incoming.set(affected, (incoming.get(affected) ?? 0) + 1);
-    const ordered: Item[] = [];
-    const remaining = new Set(lines);
-    while (remaining.size > 0) {
-      const ready = [...remaining].filter((item) => incoming.get(item) === 0);
-      // In a cycle, an item no remaining item last changed comes first.
-      const uncaused = [...remaining].filter((item) => !remaining.has(this.#cause(item) as Item));
-      const next = (ready.length > 0 ? ready : uncaused.length > 0 ? uncaused : [...remaining]).reduce((a, b) => ((rank.get(a) ?? 0) <= (rank.get(b) ?? 0) ? a : b));
-      remaining.delete(next);
-      ordered.push(next);
-      for (const affected of effects(next)) if (remaining.has(affected)) incoming.set(affected, (incoming.get(affected) ?? 1) - 1);
-    }
+    const rank = (item: Item) => this.#items.indexOf(item);
+    const edges = (item: Item) => effects(item).filter((affected) => lines.has(affected) && affected !== item);
+    // Writing the value read is known to change the other item: in the round trip's write back, or as its last change.
+    const known = (cause: Item, affected: Item) => cause.affectsBack?.includes(affected) === true || (this.#cause(affected)?.item === cause && this.#cause(affected)?.back === true);
+    const ordered = this.#groups([...lines], edges)
+      .map((group) => this.#ordered(group, (item) => edges(item).filter((affected) => group.includes(affected) && known(item, affected)), rank))
+      .flat();
     const written = new Set<Item>();
     return this.#lastly(ordered).filter((item) => {
       let unknown = false;
@@ -1171,24 +1170,92 @@ class SelfTestCommand {
     });
   }
 
+  /**
+   * `items` in groups, each a set of items that change one another in a
+   * cycle (a strongly connected component of `edges`), or one item; a group
+   * comes after every group with an item that changes one of its own, and
+   * otherwise in the K36 order of its first item.
+   */
+  #groups(items: readonly Item[], edges: (item: Item) => readonly Item[]): Item[][] {
+    const rank = (item: Item) => this.#items.indexOf(item);
+    const number = new Map<Item, number>();
+    const low = new Map<Item, number>();
+    const stack: Item[] = [];
+    const groups: Item[][] = [];
+    const groupOf = new Map<Item, number>();
+    const visit = (item: Item) => {
+      number.set(item, number.size);
+      low.set(item, number.get(item) as number);
+      stack.push(item);
+      for (const next of edges(item)) {
+        if (!number.has(next)) {
+          visit(next);
+          low.set(item, Math.min(low.get(item) as number, low.get(next) as number));
+        } else if (stack.includes(next)) low.set(item, Math.min(low.get(item) as number, number.get(next) as number));
+      }
+      if (low.get(item) !== number.get(item)) return;
+      const group: Item[] = [];
+      for (;;) {
+        const member = stack.pop() as Item;
+        groupOf.set(member, groups.length);
+        group.push(member);
+        if (member === item) break;
+      }
+      groups.push(group);
+    };
+    for (const item of [...items].sort((a, b) => rank(a) - rank(b))) if (!number.has(item)) visit(item);
+    // The groups in the order of what changes what, the K36 order of their first items otherwise.
+    const first = (group: readonly Item[]) => Math.min(...group.map(rank));
+    const incoming = groups.map(() => new Set<number>());
+    groups.forEach((group, index) => {
+      for (const item of group) for (const next of edges(item)) if (groupOf.get(next) !== index) incoming[groupOf.get(next) as number]?.add(index);
+    });
+    const ordered: Item[][] = [];
+    const remaining = new Set(groups.map((_, index) => index));
+    while (remaining.size > 0) {
+      const ready = [...remaining].filter((index) => [...(incoming[index] ?? [])].every((other) => !remaining.has(other)));
+      const next = ready.reduce((a, b) => (first(groups[a] as Item[]) <= first(groups[b] as Item[]) ? a : b));
+      remaining.delete(next);
+      ordered.push(groups[next] as Item[]);
+    }
+    return ordered;
+  }
+
+  /**
+   * The items of a group in the order of `edges` within it, each after
+   * every item that changes it, a cycle taken at its first item in K36
+   * order (`rank`).
+   */
+  #ordered(group: readonly Item[], edges: (item: Item) => readonly Item[], rank: (item: Item) => number): Item[] {
+    const remaining = new Set(group);
+    const ordered: Item[] = [];
+    while (remaining.size > 0) {
+      const ready = [...remaining].filter((item) => ![...remaining].some((other) => other !== item && edges(other).includes(item)));
+      const next = (ready.length > 0 ? ready : [...remaining]).reduce((a, b) => (rank(a) <= rank(b) ? a : b));
+      remaining.delete(next);
+      ordered.push(next);
+    }
+    return ordered;
+  }
+
   /** What a side-effect item's round trip was seen to change. */
   #affected(item: Item): readonly Item[] {
     return item.affects ?? this.#notifiedSince(item);
   }
 
   /**
-   * The side-effect item whose write most likely made the item's last
-   * change: the last write sent before the item's latest notification, back
-   * to the item's own write, of an item whose round trip was seen to change
-   * it; undefined where the item's own write came last.
+   * The write that most likely made the item's last change: the last write
+   * sent before the item's latest notification, back to the item's own
+   * write, of a side-effect item whose round trip was seen to change it;
+   * undefined where the item's own write came last.
    */
-  #cause(item: Item): Item | undefined {
+  #cause(item: Item): { readonly item: Item; readonly back: boolean } | undefined {
     const latest = Math.max(...(item.keys ?? []).map((key) => this.#heard.get(key)?.at ?? 0), 0);
     for (let index = this.#sentLog.length - 1; index >= 0; index -= 1) {
-      const entry = this.#sentLog[index] as { readonly at: number; readonly item: Item };
+      const entry = this.#sentLog[index] as { readonly at: number; readonly item: Item; readonly back: boolean };
       if (entry.at > latest) continue;
       if (entry.item === item) return undefined;
-      if (entry.item.cls === "side_effect" && this.#affected(entry.item).includes(item)) return entry.item;
+      if (entry.item.cls === "side_effect" && this.#affected(entry.item).includes(item)) return entry;
     }
     return undefined;
   }
