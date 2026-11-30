@@ -897,10 +897,11 @@ class SelfTestCommand {
     const changing = since.filter((each) => !same(each.value, observation.value));
     const write = changing.length > 0 ? (since.at(-1) as { readonly at: number; readonly value: unknown }) : undefined;
     const base = write ?? observation;
-    // A write of another CUE setting since the item's own last read or write may have cleared it with no notification:
-    // it is not known until it is read again or notified after that write (ST-36).
+    // A write of another CUE setting since the item's last read may have cleared it with no notification, and a read before
+    // its test write may have failed: it is not known until it is read again or notified after that, whatever it was sent
+    // since, as an accepted write is not a value read (ST-35, ST-36).
     const cleared = item.unknownSince;
-    if (cleared !== undefined && cleared > Math.max(observation.at, since.at(-1)?.at ?? 0) && !(item.keys ?? []).every((key) => (this.#heard.get(key)?.at ?? 0) > cleared)) {
+    if (cleared !== undefined && cleared > observation.at && !(item.keys ?? []).every((key) => (this.#heard.get(key)?.at ?? 0) > cleared)) {
       return { known: false };
     }
     const newer = (item.keys ?? [])

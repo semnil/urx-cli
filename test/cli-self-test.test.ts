@@ -1063,6 +1063,33 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     expectAsRead(state(), values);
   });
 
+  it("keeps an item whose reread was refused not known through a write back the unit takes but does not apply", async () => {
+    const values = fullUnit("URX22");
+    const type = keyOf("URX22", "bus.eq.type", { bus: "stereo" }) as string;
+    const on = keyOf("URX22", "bus.eq.on", { bus: "stereo" }) as string;
+    values[on] = 0;
+    // Its type's round trip turns it On, its reread is refused, its write back of Off is accepted and ignored, and a
+    // Console Lock comes at the run's next request.
+    let armed = false;
+    const { peer, state } = await unit("URX22", values, {
+      onWrite: (key, _value, parameters) => {
+        if (key === type) (parameters as Map<string, number | string>).set(on, 1);
+        if (key === on) armed = true;
+      },
+      storeWrite: (path) => (path.endsWith(`/${on}`) ? null : undefined),
+      readSequences: { [`/vd/parameters/${on}`]: [null, { code: 404 }, null] },
+      holdIf: () => {
+        if (armed) peer?.notify("<id-a>", LOCK, 1);
+        armed = false;
+        return false;
+      },
+    });
+    const record = result((await urx(["self-test", "--json"], peer.listPort)).stdout);
+    expect(Number(state().get(on))).toBe(1);
+    expect(itemOf(record, "bus.eq.on", { bus: "stereo" })?.verdict).toBe("unconfirmed");
+    expect((record.data.restore_lines as string[]).filter((line) => line.startsWith("bus eq on set --bus=stereo "))).toEqual(["bus eq on set --bus=stereo --value=off"]);
+  });
+
   it("reads a CUE setting another CUE write may have cleared again first, and lists every CUE setting not known after a stop (ST-36)", async () => {
     const input = [...keysOf("URX22", ["channel.cue"]), keyOf("URX22", "bus.cue", { bus: "fx-1" }) as string, keyOf("URX22", "bus.cue", { bus: "fx-2" }) as string];
     const output = ["stereo", "mix-1", "mix-2", "stream"].map((bus) => keyOf("URX22", "bus.cue", { bus }) as string);
