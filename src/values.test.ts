@@ -301,7 +301,7 @@ describe("the sends and buses (F05-S, F05-B)", () => {
       "--bus <bus>           The bus, one this setting has: stereo, mix-1, mix-2, fx-1, fx-2, monitor-1 or monitor-2; another bus is refused as unsupported\n",
     );
     expect(renderHelp(["bus", "name", "set"], "one-shot")).toContain(
-      "The bus, one this setting has: stereo, mix-1, mix-2, fx-1, fx-2 or stream; another bus is refused as unsupported. A write is defined for stereo, fx-1, fx-2 and stream on every model; a write to another bus, or on another model, is refused as unsupported\n",
+      "The bus, one this setting has: stereo, mix-1, mix-2, fx-1, fx-2 or stream; another bus is refused as unsupported. A write is defined for stereo, mix-1, mix-2, fx-1, fx-2 and stream on every model; a write to another bus, or on another model, is refused as unsupported\n",
     );
     expect(renderHelp(["bus", "pan-link", "get"], "one-shot")).toContain("one this setting has: mix-1 or mix-2;");
   });
@@ -504,7 +504,8 @@ describe("the oscillator, device, integration, panel, scene and recorder setting
     expect(renderHelp(["device", "sample-rate", "set"], "one-shot")).toContain(
       "A write, and its dry run, first reads `device follow-usb`, which must be off; then on URX44 and URX44V, `recorder state`, which must be stopped; otherwise it is refused (precondition_failed). A rate change can interrupt audio and USB",
     );
-    expect(renderHelp(["device", "follow-usb", "set"], "one-shot")).toContain("first reads on URX44 and URX44V, `recorder state`, which must be stopped;");
+    // Follow USB is written with no recorder prerequisite (F11-C-A): its write reads nothing first.
+    expect(renderHelp(["device", "follow-usb", "set"], "one-shot")).not.toContain("first reads");
     expect(renderHelp(["device", "sample-rate", "get"], "one-shot")).not.toContain("first reads");
     expect(renderHelp(["device", "hdmi-hdcp", "get"], "one-shot")).toContain("Read the HDCP of the HDMI input on or off (URX44V only).");
     expect(renderHelp(["device", "date-format", "get"], "one-shot")).toContain("(URX44 and URX44V only).");

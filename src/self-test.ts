@@ -39,6 +39,7 @@ import {
   targetsOf,
   validateSetting,
   writeAddressesOf,
+  writeComponentsOf,
   writeSetting,
   writeStoredValues,
   type OperationFailure,
@@ -409,13 +410,19 @@ function componentsOf(value: unknown): readonly unknown[] | undefined {
 
 /**
  * The keys of the addresses a write from `from` to `to` changes: a knob's
- * components that take another string (from its strings or as stored), or
- * every address of the item.
+ * components that take another string (from its strings or as stored), the
+ * instances of a write of more than one (O11) whose value as stored, read
+ * through `instance`, is not the other side's value (ST-38), or every
+ * address of the item.
  */
-function changedKeys(item: Item, from: unknown, to: unknown): readonly string[] {
+function changedKeys(item: Item, from: unknown, to: unknown, instance?: (stored: StoredValue) => unknown): readonly string[] {
   const keys = item.keys as readonly string[];
   const before = componentsOf(from);
   const after = componentsOf(to);
+  if (instance !== undefined && keys.length > 1 && isStored(from) !== isStored(to)) {
+    const [stored, plain] = isStored(from) ? [from, to] : [to as Stored, from];
+    if (stored.stored.length === keys.length) return keys.filter((_, index) => !same(instance(stored.stored[index] as StoredValue), plain));
+  }
   if (before === undefined || after === undefined || before.length !== keys.length || after.length !== keys.length) return keys;
   return keys.filter((_, index) => before[index] !== after[index]);
 }
@@ -661,6 +668,8 @@ class SelfTestCommand {
   async #check(run: CommandRun, context: OperationContext, items: readonly Item[]): Promise<boolean> {
     this.#byKey = new Map(items.map((item) => [`${item.setting} ${JSON.stringify(item.target)}`, item]));
     const unwritable: Item[] = [];
+    // Those read as stored only for their instances: their own write gives back the value read (ST-38).
+    const exact = new Set<Item>();
     for (const item of items) {
       if (item.verdict !== null) continue;
       if (this.#held(item)) {
@@ -674,7 +683,13 @@ class SelfTestCommand {
       }
       const back = await this.#plan(context, item, item.restoreValue);
       if ("planned" in back) {
+        // A write of more than one required instance (a MIX 1/2 name or color, O11) sends the value read at the
+        // representative to every instance: the others are read as stored too, as one may hold another value (ST-38).
         if (!same(back.planned, item.restoreValue)) unwritable.push(item);
+        else if (this.#instances(item) > 1) {
+          exact.add(item);
+          unwritable.push(item);
+        }
       } else if (back.code === "precondition_failed") item.verdict = "not_applicable";
       else if (back.code === "unsupported_operation" && !(await this.#writable(context, item))) item.verdict = "excluded";
       else unwritable.push(item);
@@ -689,6 +704,11 @@ class SelfTestCommand {
         continue;
       }
       const stored = read.value as Stored;
+      // Every instance holding the value first read, which its own write gives back to each: an item like any other (ST-38).
+      if (exact.has(item) && stored.stored.every((each) => same(writeValueOf(item, this.#decode(item, each)), readValueOf(item)))) {
+        item.unwritable = false;
+        continue;
+      }
       // The value as stored is the value first read only where the setting's own read reads it so: one that changed between
       // the two reads, or that no write back takes (a name held as a preset), is not known (ST-29).
       if (!same(writeValueOf(item, this.#shown(item, stored)), readValueOf(item))) {
@@ -916,7 +936,7 @@ class SelfTestCommand {
         if (heard.index >= stored.length) return { known: false };
         stored[heard.index] = heard.stored;
       }
-      const changed = new Set(changing.flatMap((each) => changedKeys(item, observation.value, each.value)));
+      const changed = new Set(changing.flatMap((each) => changedKeys(item, observation.value, each.value, this.#instanceValue(item))));
       const confirmed = write === undefined || [...changed].every((key) => newer.some((heard) => heard.key === key));
       return confirmed ? { known: true, value: { stored } } : { known: false };
     }
@@ -930,7 +950,7 @@ class SelfTestCommand {
         triple[name] = heard.stored.value;
       }
       // Each component the writes change is confirmed by a notification of it after the last of them.
-      const changed = new Set(changing.flatMap((each) => changedKeys(item, observation.value, each.value)));
+      const changed = new Set(changing.flatMap((each) => changedKeys(item, observation.value, each.value, this.#instanceValue(item))));
       const confirmed = write === undefined || [...changed].every((key) => newer.some((heard) => heard.key === key));
       return confirmed ? { known: true, value: triple } : { known: false };
     }
@@ -1068,7 +1088,7 @@ class SelfTestCommand {
       if ("planned" in write) {
         if (testing) item.written = true;
         if (!same(write.planned, before)) {
-          const keys = changedKeys(item, before, write.planned);
+          const keys = changedKeys(item, before, write.planned, this.#instanceValue(item));
           // A write back as stored that changes none of the strings the item holds changes nothing to hear from.
           if (keys.length > 0 || componentsOf(before) === undefined) pending.owed.set(item, keys);
         }
@@ -1605,8 +1625,23 @@ class SelfTestCommand {
   #shown(item: Item, value: unknown): unknown {
     if (!isStored(value)) return value;
     if (item.setting === "knob.assignment") return Object.fromEntries(KNOB.components.map((component, index) => [component.name, value.stored[index]?.value]));
+    // A write of more than one required instance shows the representative's value, the one its read reads (ST-38).
     const first = value.stored[0];
-    return value.stored.length === 1 && first !== undefined ? this.#decode(item, first) : undefined;
+    return first !== undefined && (value.stored.length === 1 || this.#instances(item) === value.stored.length) ? this.#decode(item, first) : undefined;
+  }
+
+  /** An instance's value as stored, in the form its write takes, for a write of more than one required instance (ST-38). */
+  #instanceValue(item: Item): ((stored: StoredValue) => unknown) | undefined {
+    return this.#instances(item) > 1 ? (stored) => writeValueOf(item, this.#decode(item, stored)) : undefined;
+  }
+
+  /** The number of required instances an item's write sends to (O11): 0 for one write, or where the model writes none. */
+  #instances(item: Item): number {
+    try {
+      return writeComponentsOf(this.#model, item.setting, item.target).length;
+    } catch {
+      return 0;
+    }
   }
 
   /** A value in the result's JSON (O6, O10); null where there is none. */

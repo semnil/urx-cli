@@ -105,7 +105,13 @@ describe("a settings file applied to the connected device (F18-M-A, K36, O11)", 
     expect(at.requests.indexOf(`<id-a> get ${LOCK}`)).toBeLessThan(at.requests.indexOf(`<id-a> get ${RATE}`));
     // No clock write (L3), and one write a step.
     expect(writesOf(at.requests).filter((request) => request.includes("/766:"))).toEqual([]);
-    expect(at.requests.slice(-2)).toEqual([`<id-a> post ${RATE}?operation=unregist`, `<id-a> post ${LOCK}?operation=unregist`]);
+    // The rate, and each address whose announcement a later step waits for (K36-9), are watched in one subscription,
+    // released after the last write, before the guard.
+    const watched = at.requests.filter((request) => request.endsWith("?operation=regist")).slice(1);
+    expect(watched[0]).toBe(`<id-a> post ${RATE}?operation=regist`);
+    expect(watched.length).toBeGreaterThan(1);
+    const released = [...watched.map((request) => request.replace("?operation=regist", "?operation=unregist")), `<id-a> post ${LOCK}?operation=unregist`];
+    expect(at.requests.slice(-released.length)).toEqual(released);
   }, 60_000);
 
   it("refuse a file whose sample rate is not the device's before any write (L3)", async () => {

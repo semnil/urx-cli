@@ -16,7 +16,7 @@ import {
   type SettingId,
   type ValueRule,
 } from "@urx/device-control/catalog";
-import { operationFailureOf, previewSetting, settingHandlers, targetsOf, validateSetting } from "@urx/device-control/operations";
+import { operationFailureOf, previewSetting, settingHandlers, targetsOf, validateSetting, writeComponentsOf, writeAddressesOf } from "@urx/device-control/operations";
 
 /** The parameter key (`paramId:x:y`) of a setting at a target, by its handler's locate. */
 export function keyOf(model: Model, setting: string, target: object): string | undefined {
@@ -85,7 +85,8 @@ export interface UnitOptions {
  * source, which a write gives back whatever the channels' links; each FX
  * bus's effect and its parameters at their lowest values; each Insert-FX
  * holder's none, or its effect with its engine's parameters at their lowest
- * values; every knob unassigned.
+ * values; every knob unassigned; every instance of a write of more than one
+ * holding its representative's value.
  */
 export function fullUnit(model: Model, options: UnitOptions = {}): Record<string, number | string> {
   const values: Record<string, number | string> = {};
@@ -117,7 +118,10 @@ export function fullUnit(model: Model, options: UnitOptions = {}): Record<string
         }
       };
       const raw = (text ? TEXTS : CANDIDATES).find(fits);
-      if (raw !== undefined) values[`${at.paramId}:${at.x}:${at.y}`] = raw;
+      if (raw === undefined) continue;
+      values[`${at.paramId}:${at.x}:${at.y}`] = raw;
+      // A write of more than one required instance (O11): every instance holds the representative's value.
+      if (definition.writable && instancesOf(model, setting, target) > 1) for (const each of writeAddressesOf(model, setting, target)) values[`${each.paramId}:${each.x}:${each.y}`] = raw;
     }
   }
   for (const setting of ["output.source", "bus.source"] as const) {
@@ -163,6 +167,15 @@ export function fullUnit(model: Model, options: UnitOptions = {}): Record<string
   const knob = KNOB_RULES["knob.assignment"];
   for (let y = 0; y < knob.banks * knob.knobs.length; y += 1) for (const [index, component] of knob.components.entries()) values[`${component.paramId}:0:${y}`] = index === 0 ? "No Assign" : "";
   return values;
+}
+
+/** The number of required instances a write of `setting` at `target` sends to (O11); 0 where the model writes none. */
+function instancesOf(model: Model, setting: SettingId, target: object): number {
+  try {
+    return writeComponentsOf(model, setting, target).length;
+  } catch {
+    return 0;
+  }
 }
 
 /** A stored value the setting's read does not decode at the target, so the item is read as unread. */

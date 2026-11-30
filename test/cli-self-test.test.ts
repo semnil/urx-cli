@@ -272,6 +272,24 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     expectAsRead(state(), values);
   });
 
+  it("reads every instance of a MIX 1/2 name and color, and writes one whose partner holds another value back as the unit stored it (ST-38)", async () => {
+    // The partner of MIX 1's name and of MIX 2's color hold another value than their representative.
+    const values: Record<string, number | string> = { ...fullUnit("URX22"), "584:0:1": "Partner", "586:0:3": 1 };
+    const { peer, state, writes } = await unit("URX22", values);
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    const record = result(run.stdout);
+    expect(run.exit).toBe(0);
+    expect(record.data).toMatchObject({ refused: false, restored: true, restore_lines: [], left_without_line: [] });
+    expect(itemOf(record, "bus.name", { bus: "mix-1" })).toMatchObject({ verdict: "round_tripped", stored: [{ kind: "text", value: values["584:0:0"] }, { kind: "text", value: "Partner" }] });
+    expect(itemOf(record, "bus.color", { bus: "mix-2" })).toMatchObject({ verdict: "round_tripped", stored: [{ kind: "numeric", value: String(values["586:0:2"]) }, { kind: "numeric", value: "1" }] });
+    // Where every instance holds the value read, the item is written back as any other.
+    expect(itemOf(record, "bus.name", { bus: "mix-2" })).toMatchObject({ verdict: "round_tripped", stored: null });
+    // Each instance is written its test value, then its own value back.
+    expect(writes.filter((write) => write.key === "584:0:1").map((write) => String(write.value)).at(-1)).toBe("Partner");
+    expect(writes.filter((write) => write.key === "586:0:3").map((write) => String(write.value)).at(-1)).toBe("1");
+    expectAsRead(state(), values);
+  });
+
   it("floors only settings on a grid, at every target on every model", async () => {
     const { targetRuleOf } = await import("../src/values.js");
     for (const model of ["URX22", "URX44", "URX44V"] as const) {
