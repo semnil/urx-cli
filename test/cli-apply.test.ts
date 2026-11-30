@@ -286,6 +286,19 @@ describe("the Insert-FX parameters an import applies (F18-X-A, F18-N-A)", () => 
     }
   }, 60_000);
 
+  it("name the instance of each step of a MIX 1/2 name and color, written at both instances (O11)", async () => {
+    const params = currentOf("URX44", SELECTED);
+    const bytes = fileBytes(chunkBytes("CURRENT", params));
+    const at = await unit("URX44", deviceValuesOf(params));
+    const [result] = records((await urx(["settings", "apply", file(bytes), "--json", "--dry-run"], at.listPort)).stdout);
+    const steps = (result?.data.steps as { setting: string; target: { bus?: string }; component: string | null }[]).filter((step) => step.component?.startsWith("instance-") === true);
+    expect(steps.map((step) => `${step.setting} ${step.target.bus} ${step.component}`).sort()).toEqual(
+      ["bus.name", "bus.color"].flatMap((setting) => ["mix-1", "mix-2"].flatMap((bus) => ["instance-1", "instance-2"].map((component) => `${setting} ${bus} ${component}`))).sort(),
+    );
+    const lines = (await urx(["settings", "apply", file(bytes), "--dry-run"], at.listPort)).stdout.split("\n");
+    for (const component of ["instance-1", "instance-2"]) expect(lines.filter((line) => line.includes(` ${component}: would send `))).toHaveLength(4);
+  }, 60_000);
+
   it("name each omitted parameter's band, with the Multi-band compressor's 1-knob on", async () => {
     // Slot 6 of the output dynamics engine is the Multi-band compressor's 1-knob On.
     const params = currentOf("URX44", { ...SELECTED, "693:0:6": 1 });
