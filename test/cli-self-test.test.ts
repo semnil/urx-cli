@@ -933,6 +933,48 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     expectAsRead(state(), values);
   });
 
+  it("takes no cause from a notification older than the item's own write back and its read", async () => {
+    const values = fullUnit("URX22");
+    const mode = keyOf("URX22", "channel.processing-mode", { channel: 1 }) as string;
+    const preset = keyOf("URX22", "channel.ssmcs.preset", { channel: 1 }) as string;
+    const otherMode = otherRaw("URX22", "channel.processing-mode", { channel: 1 }, values[mode] as number | string);
+    const otherPreset = otherRaw("URX22", "channel.ssmcs.preset", { channel: 1 }, values[preset] as number | string);
+    const signal = interrupts();
+    let presetWrites = 0;
+    let modeWrites = 0;
+    // Another mode moves the preset and every preset write moves the mode, each notified where it changes; the preset's
+    // own writes are not notified, its write back keeps the preset the mode gave it, and Ctrl+C follows the mode's final
+    // write back.
+    const { peer, state } = await unit("URX22", values, {
+      unnotified: [`/vd/parameters/${preset}`],
+      storeWrite: (path) => (path.endsWith(`/${preset}`) && ++presetWrites === 2 ? otherPreset : undefined),
+      onWrite: (key, value, parameters) => {
+        const held = parameters as Map<string, number | string>;
+        const move = (at: string, to: number | string) => {
+          if (String(held.get(at)) === String(to)) return;
+          held.set(at, to);
+          peer?.notify("<id-a>", `/vd/parameters/${at}`, to);
+        };
+        if (key === mode) {
+          modeWrites += 1;
+          if (String(value) !== String(values[mode])) move(preset, otherPreset);
+          if (modeWrites === 3) setTimeout(() => signal.send(), 0);
+        }
+        if (key === preset) move(mode, otherMode);
+      },
+    });
+    const run = await urx(["self-test", "--json"], peer.listPort, { interrupts: signal, timing: { deadlineMs: 50, windowMs: 5 } });
+    expect(run.exit).toBe(130);
+    expect(modeWrites).toBe(3);
+    const lines = result(run.stdout).data.restore_lines as string[];
+    const at = (prefix: string) => lines.findIndex((line) => line.startsWith(prefix));
+    expect(at("channel ssmcs preset set --channel=1 ")).toBeGreaterThanOrEqual(0);
+    expect(at("channel processing-mode set --channel=1 ")).toBeGreaterThan(at("channel ssmcs preset set --channel=1 "));
+    const replay = await urx(["run", commandFile(lines)], peer.listPort);
+    expect(replay.exit).toBe(0);
+    expectAsRead(state(), values);
+  });
+
   it("puts a group's item after the member whose write made its last change, before what was left changed", async () => {
     const values = fullUnit("URX22");
     const mode = keyOf("URX22", "channel.processing-mode", { channel: 1 }) as string;

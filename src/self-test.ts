@@ -1262,10 +1262,14 @@ class SelfTestCommand {
    * The write that most likely made the item's last change: the last write
    * sent before the item's latest notification, back to the item's own
    * write, of a side-effect item whose round trip was seen to change it;
-   * undefined where the item's own write came last.
+   * undefined where the item's own write came last, or where its own write
+   * was sent after that notification and read after it, which shows what
+   * it holds since.
    */
   #cause(item: Item): { readonly item: Item; readonly back: boolean } | undefined {
     const latest = Math.max(...(item.keys ?? []).map((key) => this.#heard.get(key)?.at ?? 0), 0);
+    const own = this.#sentLog.find((entry) => entry.item === item && entry.at > latest);
+    if (own !== undefined && (item.observation?.at ?? 0) > own.at) return undefined;
     for (let index = this.#sentLog.length - 1; index >= 0; index -= 1) {
       const entry = this.#sentLog[index] as { readonly at: number; readonly item: Item; readonly back: boolean };
       if (entry.at > latest) continue;
