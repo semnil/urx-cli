@@ -1191,8 +1191,12 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
       expect(itemOf(record, setting, target), setting).toMatchObject({ class: "side_effect", verdict: "round_tripped" });
       const key = keyOf("URX44V", setting, target) as string;
       const at = writes.flatMap((write, index) => (write.key === key ? [index] : []));
-      // Its test write and its write back follow each other, with no other write between them.
+      // Its test write and its write back follow each other, with no other write between them; the restore writes it
+      // back once more, as every written item, before the input gains are written back from their lowest value.
+      expect(at, setting).toHaveLength(3);
       expect(at[1], setting).toBe((at[0] as number) + 1);
+      const gain = keyOf("URX44V", "input.gain", { input: 1 }) as string;
+      expect(at[2], setting).toBeLessThan(writes.map((write) => write.key).lastIndexOf(gain));
     }
     expectAsRead(state(), values);
   });
