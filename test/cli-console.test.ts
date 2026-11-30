@@ -520,8 +520,9 @@ describe("device commands on the session's connection", () => {
 
   it("stop a self-test's write backs after its Ctrl+C once the input ends, sending no write after it (I4, ST-32)", { timeout: 30_000 }, async () => {
     let console_: Awaited<ReturnType<typeof session>> | undefined;
-    // The first write is held while Ctrl+C is typed, then answered, so the run has taken the Ctrl+C before it writes
-    // again: the next write is a write back, which is held while the input ends, then answered.
+    // The second write is held while Ctrl+C is typed, then answered, so the run has taken the Ctrl+C before it writes
+    // again, with two writes to put back: the next write is the first write back, which is held while the input ends,
+    // then answered, and the second write back must not follow.
     let writes = 0;
     let heldAt = -1;
     const at = await unit({
@@ -531,14 +532,14 @@ describe("device commands on the session's connection", () => {
       holdIf: (method) => {
         if (method !== "post") return false;
         writes += 1;
-        if (writes === 1) {
+        if (writes === 2) {
           setTimeout(() => {
             console_?.type("\x03");
             setTimeout(() => at.answerHeld(), 300);
           }, 0);
           return true;
         }
-        if (writes !== 2) return false;
+        if (writes !== 3) return false;
         heldAt = at.requests.length;
         setTimeout(() => {
           console_?.end();
