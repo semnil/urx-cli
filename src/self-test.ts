@@ -813,9 +813,8 @@ class SelfTestCommand {
   }
 
   /**
-   * Each item to test read once more before its test write (ST-35, ST-36): one it cannot read is `unread` and not tested,
-   * and one already at its test value, which another write left there, is written back to the value first read as its test
-   * write, so its round trip still sees its own write change it. False where the run stopped.
+   * Each item to test read once more before its test write (ST-35, ST-36): one it cannot read is `unread`, not tested,
+   * and not known since. False where the run stopped.
    */
   async #reread(run: CommandRun, context: OperationContext, items: readonly Item[], phase: PhaseName): Promise<boolean> {
     for (const item of items) {
@@ -829,12 +828,13 @@ class SelfTestCommand {
       item.readAt = before;
       item.readSent = this.#sent;
       if (!("value" in read)) {
+        // What it holds is not known since: a native change the run did not see is written back, or listed after a stop.
         item.verdict = "unread";
         item.unknown = true;
+        item.unknownSince = at;
         continue;
       }
       this.#observe(item, at, read.value);
-      if (same(item.test.planned, item.current) && !same(item.current, item.restoreValue)) item.test = { requested: item.restoreValue, planned: item.restoreValue };
     }
     return true;
   }
@@ -1038,6 +1038,11 @@ class SelfTestCommand {
       // notification; its own notification, which can come before its answer, is not taken for what it held.
       const held = this.#latest(item);
       const before = held.known ? held.value : item.current;
+      // An item already at its test value, which another write left there, is written back to the value first read as its
+      // test write, so its round trip still sees its own write change it (ST-35).
+      if (testing && item.test !== undefined && held.known && same(item.test.planned, held.value) && !same(held.value, item.restoreValue)) {
+        item.test = { requested: item.restoreValue, planned: item.restoreValue };
+      }
       this.#count(phase, "writes");
       this.#sent += 1;
       const sentAt = ++this.#clock;
