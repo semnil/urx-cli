@@ -41,7 +41,21 @@ export const SIDE_EFFECT_SETTINGS: ReadonlySet<SettingId> = new Set<SettingId>([
   "bus.eq.type",
   "bus.pan-link",
   "bus.geq.link",
+  // A CUE turned on clears the other group's cues, and under Last CUE the others of its own group; a CUE Mode change
+  // clears every cue (F08-C-A). Written among the other test writes, each cleared those before it (ST-34).
+  "channel.cue",
+  "bus.cue",
+  "cue.mode",
 ]);
+
+/**
+ * The CUE settings: a write of one can clear the CUE switches with no notification (F08-C-A), so what the run last saw
+ * of them is not known after it (ST-36).
+ */
+export const CUE_SETTINGS: ReadonlySet<SettingId> = new Set<SettingId>(["channel.cue", "bus.cue", "cue.mode"]);
+
+/** The CUE switches, which a CUE write can clear; the CUE Mode changes only by its own write. */
+export const CUE_SWITCHES: ReadonlySet<SettingId> = new Set<SettingId>(["channel.cue", "bus.cue"]);
 
 /**
  * The effect parameters whose write sets others or decides which the unit
