@@ -1191,7 +1191,7 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
       expect(itemOf(record, setting, target), setting).toMatchObject({ class: "side_effect", verdict: "round_tripped" });
       const key = keyOf("URX44V", setting, target) as string;
       const at = writes.flatMap((write, index) => (write.key === key ? [index] : []));
-      // Its test write and its write back follow each other, before the plain test writes.
+      // Its test write and its write back follow each other, with no other write between them.
       expect(at[1], setting).toBe((at[0] as number) + 1);
     }
     expectAsRead(state(), values);
