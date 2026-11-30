@@ -1170,6 +1170,36 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     expect(onWrites).toBe(0);
   });
 
+  it("lists every item not read again yet when a stop comes during the reads after the side-effect round trips (ST-35)", async () => {
+    const values = fullUnit("URX22");
+    const type = keyOf("URX22", "bus.eq.type", { bus: "stereo" }) as string;
+    const on = keyOf("URX22", "bus.eq.on", { bus: "stereo" }) as string;
+    values[on] = 0;
+    // The STEREO EQ type's round trip turns its EQ on with no notification; at the read of the EQ On after the round trips,
+    // the Console Lock is notified before that read is answered.
+    let reads = 0;
+    const box: { peer?: Peer } = {};
+    const made = await unit("URX22", values, {
+      onWrite: (key, _value, parameters) => key === type && (parameters as Map<string, number | string>).set(on, 1),
+      holdIf: (method, key) => {
+        if (method !== "get" || key !== on || ++reads !== 2) return false;
+        box.peer?.notify("<id-a>", LOCK, 1);
+        setTimeout(() => box.peer?.answerHeld(), 150);
+        return true;
+      },
+    });
+    box.peer = made.peer;
+    const record = result((await urx(["self-test", "--json"], made.peer.listPort)).stdout);
+    expect(reads).toBe(2);
+    expect(Number(made.state().get(on))).toBe(1);
+    expect(record.data.restored).toBe(false);
+    const lines = record.data.restore_lines as string[];
+    // The item whose read was under way, and every item after it not read again, as first read: none was tested.
+    expect(lines).toContain("bus eq on set --bus=stereo --value=off");
+    expect(lines).toContain("bus peq band on set --bus=stereo --band=low --value=off");
+    expect(writesOf(made.peer.requests).filter((key) => key === keyOf("URX22", "bus.peq.band.on", { bus: "stereo", band: "low" }))).toEqual([]);
+  });
+
   it("writes a level at its lowest value though notified there already, and writes it back last (ST-35)", async () => {
     // The phones level reads 5, then, once its notifications are registered, is set to 0 and notified, before the run's
     // silence write.

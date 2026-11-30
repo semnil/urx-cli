@@ -870,16 +870,24 @@ class SelfTestCommand {
 
   /**
    * Each item to test read once more before its test write (ST-35, ST-36): one it cannot read is `unread`, not tested,
-   * and not known since. False where the run stopped.
+   * and not known since. False where the run stopped: then the item whose read was under way and every item not read
+   * yet are not known either, as a side-effect write may have changed them with no notification, and are listed.
    */
   async #reread(run: CommandRun, context: OperationContext, items: readonly Item[], phase: PhaseName): Promise<boolean> {
-    for (const item of items) {
+    for (const [index, item] of items.entries()) {
       if (this.#winding) break;
       // A notification that arrives while the read is answered is newer than the read.
       const before = this.#notified;
       const at = ++this.#clock;
       const read = await this.#readBackOf(run, context, phase, item);
-      if (read === null) return false;
+      if (read === null) {
+        for (const each of items.slice(index)) {
+          each.verdict = "unread";
+          each.unknown = true;
+          each.unknownSince = at;
+        }
+        return false;
+      }
       item.readAt = before;
       item.readSent = this.#sent;
       if (!("value" in read)) {
