@@ -929,6 +929,33 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     expect(String(state().get(link))).toBe("0");
   });
 
+  it("round-trips each CUE flag and the CUE Mode on their own, as a CUE turned on clears others (ST-34)", async () => {
+    const values = fullUnit("URX22");
+    // The unit's CUE rules, with no notification of a cleared flag: a CUE turned on clears the other group's cues, under
+    // Last CUE also the others of its own group, and a CUE Mode change clears every cue.
+    const input = [...keysOf("URX22", ["channel.cue"]), keyOf("URX22", "bus.cue", { bus: "fx-1" }) as string, keyOf("URX22", "bus.cue", { bus: "fx-2" }) as string];
+    const output = ["stereo", "mix-1", "mix-2", "stream"].map((bus) => keyOf("URX22", "bus.cue", { bus }) as string);
+    const mode = keyOf("URX22", "cue.mode", {}) as string;
+    const { peer, state } = await unit("URX22", values, {
+      onWrite: (key, value, parameters) => {
+        const held = parameters as Map<string, number | string>;
+        if (key === mode) for (const each of [...input, ...output]) held.set(each, 0);
+        const group = input.includes(key) ? input : output.includes(key) ? output : undefined;
+        if (group === undefined || Number(value) !== 1) return;
+        const last = Number(held.get(mode) ?? 0) === 1;
+        for (const each of [...(group === input ? output : input), ...(last ? group.filter((other) => other !== key) : [])]) held.set(each, 0);
+      },
+    });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    const record = result(run.stdout);
+    const cues = itemsOf(record).filter((item) => ["channel.cue", "bus.cue", "cue.mode"].includes(item.setting));
+    expect(cues.length).toBe(input.length + output.length + 1);
+    for (const item of cues) expect(item, `${item.setting} ${JSON.stringify(item.target)}`).toMatchObject({ class: "side_effect", verdict: "round_tripped" });
+    expect(record.data).toMatchObject({ restored: true, restore_lines: [] });
+    expect(run.exit).toBe(0);
+    expectAsRead(state(), values);
+  });
+
   it("round-trips SSMCS Morphing and a REV-X Room Size on their own, before the settings they change are tested (ST-28)", async () => {
     const values = fullUnit("URX22");
     const morphing = keyOf("URX22", "channel.ssmcs.morphing", { channel: 1 }) as string;

@@ -41,6 +41,11 @@ export const SIDE_EFFECT_SETTINGS: ReadonlySet<SettingId> = new Set<SettingId>([
   "bus.eq.type",
   "bus.pan-link",
   "bus.geq.link",
+  // A CUE turned on clears the other group's cues, and under Last CUE the others of its own group; a CUE Mode change
+  // clears every cue (F08-C-A). Written among the other test writes, each cleared those before it (ST-34).
+  "channel.cue",
+  "bus.cue",
+  "cue.mode",
 ]);
 
 /**
