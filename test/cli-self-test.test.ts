@@ -733,6 +733,35 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     expect(result(locked.stdout).data).toMatchObject({ restored: false, restore_lines: [] });
   });
 
+  it("stops at a Console Lock while the levels are written back, with nothing more written", async () => {
+    const silence = keysOf("URX22", SILENCE_SETTINGS);
+    const posts = new Map<string, number>();
+    let held = "";
+    const { peer } = await unit("URX22", fullUnit("URX22"), {
+      // The first level's write back (its second write) is held; the unit locks meanwhile.
+      holdIf: (method, key) => {
+        if (method !== "post" || !silence.has(key)) return false;
+        posts.set(key, (posts.get(key) ?? 0) + 1);
+        if (held !== "" || posts.get(key) !== 2) return false;
+        held = key;
+        setTimeout(() => {
+          peer?.notify("<id-a>", LOCK, 1);
+          setTimeout(() => peer?.answerHeld(), 100);
+        }, 0);
+        return true;
+      },
+    });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(held).not.toBe("");
+    // Writes were accepted before the lock stopped the run: a partial success (E1).
+    expect(run.exit).toBe(6);
+    const record = result(run.stdout);
+    expect(record.error?.code).toBe("precondition_failed");
+    expect(record.data).toMatchObject({ restored: false });
+    // No other level was written back after the held one.
+    expect([...posts.entries()].filter(([key, count]) => key !== held && count > 1)).toEqual([]);
+  });
+
   it("takes an item a second write back changed without a notification as not known where its read after that is refused", async () => {
     const values = fullUnit("URX22");
     const link = keyOf("URX22", "channel.stereo-link", { channel: 1 }) as string;
