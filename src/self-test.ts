@@ -819,7 +819,6 @@ class SelfTestCommand {
   async #reread(run: CommandRun, context: OperationContext, items: readonly Item[], phase: PhaseName): Promise<boolean> {
     for (const item of items) {
       if (this.#winding) break;
-      if (item.test === undefined || item.verdict !== null) continue;
       // A notification that arrives while the read is answered is newer than the read.
       const before = this.#notified;
       const at = ++this.#clock;
