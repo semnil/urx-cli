@@ -290,6 +290,38 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     expectAsRead(state(), values);
   });
 
+  it("leaves a MIX 1/2 name unwritten where its partner alone holds a preset, and writes everything else back (ST-30, ST-38)", async () => {
+    const values: Record<string, number | string> = { ...fullUnit("URX22"), "584:0:1": 3 };
+    const { peer, state } = await unit("URX22", values);
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(0);
+    const record = result(run.stdout);
+    expect(itemOf(record, "bus.name", { bus: "mix-1" })).toMatchObject({ verdict: "unrestorable", stored: [{ kind: "text", value: values["584:0:0"] }, { kind: "numeric", value: "3" }] });
+    expect(writesOf(peer.requests).filter((key) => key === "584:0:0" || key === "584:0:1")).toEqual([]);
+    expect(itemOf(record, "bus.name", { bus: "mix-2" })?.verdict).toBe("round_tripped");
+    expect(record.data).toMatchObject({ refused: false, restored: true, restore_lines: [], left_without_line: [] });
+    expectAsRead(state(), values);
+  });
+
+  it("reads every instance of a MIX 1/2 name and color after each write, so a partner storing another value is found (ST-38)", async () => {
+    // The partner of MIX 1's color stores 5 for its test write; of MIX 2's, for its write back.
+    for (const [key, write, verdict] of [
+      ["586:0:1", 1, "mismatch"],
+      ["586:0:3", 2, "restore_mismatch"],
+    ] as const) {
+      const values: Record<string, number | string> = fullUnit("URX22");
+      let writes = 0;
+      const made = await unit("URX22", values, { storeWrite: (path) => (path.endsWith(`/${key}`) && ++writes === write ? 5 : undefined) });
+      const run = await urx(["self-test", "--json"], made.peer.listPort);
+      const record = result(run.stdout);
+      expect(itemOf(record, "bus.color", { bus: key === "586:0:1" ? "mix-1" : "mix-2" })?.verdict, key).toBe(verdict);
+      // The second write back puts the partner back, and the end reads it so.
+      expect(record.data, key).toMatchObject({ restored: true });
+      expectAsRead(made.state(), values);
+      await made.peer.close();
+    }
+  });
+
   it("floors only settings on a grid, at every target on every model", async () => {
     const { targetRuleOf } = await import("../src/values.js");
     for (const model of ["URX22", "URX44", "URX44V"] as const) {

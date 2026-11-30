@@ -567,9 +567,27 @@ class SelfTestCommand {
     return { failure };
   }
 
-  /** An item's read after its write back: as stored where it is written back so, through its setting's read otherwise. */
-  #readBackOf(run: CommandRun, context: OperationContext, phase: PhaseName, item: Item): Promise<ReadOutcome> {
+  /**
+   * An item's read after a write: every instance of a write of more than one, as stored (ST-38); as stored where it is
+   * written back so (ST-29); through its setting's read otherwise.
+   */
+  async #readBackOf(run: CommandRun, context: OperationContext, phase: PhaseName, item: Item): Promise<ReadOutcome> {
+    if (this.#instances(item) > 1) {
+      const read = await this.#readStored(run, context, phase, item);
+      return read === null || !("value" in read) ? read : { value: this.#instancesValue(item, read.value as Stored) };
+    }
     return isStored(item.restoreValue) ? this.#readStored(run, context, phase, item) : this.#read(run, context, phase, item.setting, item.target);
+  }
+
+  /**
+   * The instances of a write of more than one as read (ST-38): the value they all hold, as its setting's read reads it, or
+   * where they differ, or one does not decode, the values as stored, which no single value equals.
+   */
+  #instancesValue(item: Item, stored: Stored): unknown {
+    const values = stored.stored.map((each) => this.#decode(item, each));
+    const first = values[0];
+    const agree = first !== undefined && values.every((each) => each !== undefined && same(writeValueOf(item, each), writeValueOf(item, first)));
+    return agree ? first : stored;
   }
 
   /**
@@ -704,6 +722,14 @@ class SelfTestCommand {
         continue;
       }
       const stored = read.value as Stored;
+      // A name an instance holds as a preset, which no write gives back, is never written, as one read so (ST-30, ST-38).
+      if (exact.has(item) && item.rule?.kind === "name" && stored.stored.some((each) => (this.#decode(item, each) as { readonly kind?: string } | undefined)?.kind !== "text")) {
+        item.unwritable = false;
+        item.verdict = "unrestorable";
+        item.preset = true;
+        item.stored = stored.stored;
+        continue;
+      }
       // Every instance holding the value first read, which its own write gives back to each: an item like any other (ST-38).
       if (exact.has(item) && stored.stored.every((each) => same(writeValueOf(item, this.#decode(item, each)), readValueOf(item)))) {
         item.unwritable = false;
@@ -1166,7 +1192,8 @@ class SelfTestCommand {
     for (const item of sent) {
       const before = this.#notified;
       const at = ++this.#clock;
-      const read = testing ? await this.#read(run, context, phase, item.setting, item.target) : await this.#readBackOf(run, context, phase, item);
+      // A test write is read through its setting's read, but every instance of a write of more than one (ST-38).
+      const read = testing && this.#instances(item) < 2 ? await this.#read(run, context, phase, item.setting, item.target) : await this.#readBackOf(run, context, phase, item);
       if (read === null) return false;
       item.readAt = before;
       item.readSent = this.#sent;
@@ -1375,7 +1402,8 @@ class SelfTestCommand {
     for (const item of this.#items) {
       // A name held as a preset is read again as it is, never written: a change another write made is found (ST-30).
       if (item.preset === true) {
-        const read = await this.#read(run, context, "verify", item.setting, item.target);
+        // Every instance of a write of more than one, as stored (ST-38).
+        const read = item.stored === undefined ? await this.#read(run, context, "verify", item.setting, item.target) : await this.#readStored(run, context, "verify", item);
         if (read === null) return false;
         item.finalRead = "value" in read ? read.value : undefined;
         item.finalUnread = !("value" in read);
@@ -1412,7 +1440,7 @@ class SelfTestCommand {
     if (item.verdict === "uncertain") return "unknown";
     // A read the unit refused at the end leaves the item not known: a notification may have come before the write it follows.
     if (item.finalUnread === true) return "unknown";
-    if (item.preset === true) return item.finalRead === undefined || JSON.stringify(item.finalRead) === JSON.stringify(item.captured) ? "kept" : "changed";
+    if (item.preset === true) return item.finalRead === undefined || JSON.stringify(item.finalRead) === JSON.stringify(item.stored === undefined ? item.captured : { stored: item.stored }) ? "kept" : "changed";
     if (item.restoreValue === undefined || item.observation === undefined) return "kept";
     const latest = this.#latest(item);
     return !latest.known ? "unknown" : same(latest.value, item.restoreValue) ? "kept" : "changed";
