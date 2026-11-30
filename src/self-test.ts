@@ -1677,8 +1677,9 @@ class SelfTestCommand {
    */
   #settle(): void {
     for (const item of this.#items) {
-      // An item a Ctrl+C left not read again is not known from the mark on, unless something later tells it (ST-35).
-      if (item.skippedSince !== undefined && (item.unknownSince === undefined || item.unknownSince < item.skippedSince)) item.unknownSince = item.skippedSince;
+      // An item a Ctrl+C left not read again is not known from the mark on, unless something later tells it (ST-35). It has
+      // no other mark: only the reads after the side-effect round trips mark one, an item to test, never a CUE setting.
+      if (item.skippedSince !== undefined) item.unknownSince = item.skippedSince;
       if (item.verdict === "uncertain") continue;
       // An item the unit refused to read at the end is unconfirmed, whatever it was found before (ST-33); otherwise a write
       // back read as another value keeps that finding, any other item left changed is not restored, and one whose value is
