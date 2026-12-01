@@ -147,6 +147,8 @@ interface Item {
   keys?: readonly string[];
   /** A source pair's lanes by its value, left then right, on the connected model (F07-R-B): what each of its two addresses holds. */
   lanes?: ReadonlyMap<string, readonly [string, string]>;
+  /** The count of writes the run had sent when an item it never writes was read at the end: a read before a later write is stale. */
+  finalAt?: number;
   /** A source pair's two sides as stored when first read, the observation its value first read was decoded from (ST-39). */
   sides?: readonly StoredValue[];
   /** Whether a test write was sent, so a write back is owed. */
@@ -1497,6 +1499,7 @@ class SelfTestCommand {
         if (read === null) return false;
         item.finalRead = "value" in read ? read.value : undefined;
         item.finalUnread = !("value" in read);
+        item.finalAt = this.#sent;
         continue;
       }
       if (!this.#restorable(item)) continue;
@@ -1533,9 +1536,13 @@ class SelfTestCommand {
     // Every instance of a write of more than one, or a source pair's two sides, not read at the start as the value first
     // read: what it holds at the end cannot be compared (ST-38, ST-39).
     if (item.unconfirmable === true) return "unknown";
-    // A source pair never written and not read at the end, by a run that wrote anything, is not known (ST-39).
-    if (item.untouched === true && item.lanes !== undefined && item.finalRead === undefined && this.#sent > 0) return "unknown";
-    if (item.untouched === true) return item.finalRead === undefined || JSON.stringify(item.finalRead) === JSON.stringify(item.stored === undefined ? item.captured : { stored: item.stored }) ? "kept" : "changed";
+    if (item.untouched === true) {
+      // Its read at the end stands only where no write followed it: one a second write back came after is not one (ST-31).
+      const final = (item.finalAt ?? 0) >= this.#sent ? item.finalRead : undefined;
+      // A source pair never written and not read at the end since the run's last write, by a run that wrote anything, is not known (ST-39).
+      if (item.lanes !== undefined && final === undefined && this.#sent > 0) return "unknown";
+      return final === undefined || JSON.stringify(final) === JSON.stringify(item.stored === undefined ? item.captured : { stored: item.stored }) ? "kept" : "changed";
+    }
     if (item.restoreValue === undefined || item.observation === undefined) return "kept";
     const latest = this.#latest(item);
     return !latest.known ? "unknown" : same(latest.value, item.restoreValue) ? "kept" : "changed";

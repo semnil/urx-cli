@@ -644,6 +644,32 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     expect(readsOf(stopped.peer.requests).filter((key) => key === main[1])).toHaveLength(1);
   });
 
+  it("takes no read at the end from before a second write back as a source pair's, which a stop then leaves not known (ST-31, ST-39)", async () => {
+    const main = [keyOf("URX44V", "output.source", { output: "main", side: "left" }), keyOf("URX44V", "output.source", { output: "main", side: "right" })] as [string, string];
+    const pan = keyOf("URX44V", "channel.pan", { channel: 1 }) as string;
+    const values = { ...fullUnit("URX44V"), [main[0]]: 256, [main[1]]: 256, [pan]: 10 };
+    // The pan's write back stores 5, so it is written back once more; that write moves MAIN's right side to another split,
+    // and the unit locks before the reads after it.
+    let panWrites = 0;
+    const box: { peer?: Peer } = {};
+    const made = await unit("URX44V", values, {
+      storeWrite: (path) => (path.endsWith(`/${pan}`) && ++panWrites === 2 ? 5 : undefined),
+      onWrite: (key, _value, parameters) => {
+        if (key !== pan || panWrites !== 3) return;
+        (parameters as Map<string, number | string>).set(main[1], 288);
+        queueMicrotask(() => box.peer?.notify("<id-a>", LOCK, 1));
+      },
+    });
+    box.peer = made.peer;
+    const record = result((await urx(["self-test", "--json"], made.peer.listPort)).stdout);
+    expect(panWrites).toBe(3);
+    expect(record.data.restored).toBe(false);
+    // Read at the end once, before the second write back, and not since.
+    expect(readsOf(made.peer.requests).filter((key) => key === main[1])).toHaveLength(2);
+    expect((record.data.left_without_line as { setting: string; target: object }[]).map((item) => `${item.setting} ${JSON.stringify(item.target)}`)).toContain('output.source-pair {"output":"main"}');
+    expect((record.data.restore_lines as string[]).some((line) => line.startsWith("output source set --output=main "))).toBe(false);
+  });
+
   it("waits for a source pair write's notification of the side it changes only (ST-11, F07-R-B)", async () => {
     // MAIN at channel 2 on both sides: its test value, the mono pair 1-2, changes the left side only.
     const main = [keyOf("URX44V", "output.source", { output: "main", side: "left" }), keyOf("URX44V", "output.source", { output: "main", side: "right" })] as [string, string];
