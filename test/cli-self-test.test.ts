@@ -601,6 +601,42 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     for (const key of main) expect(writesOf(changed.peer.requests), key).not.toContain(key);
   });
 
+  it("never confirms a source pair not read at the start as the value first read, its sides refused or changed between the two reads (ST-39)", async () => {
+    const main = [keyOf("URX44V", "output.source", { output: "main", side: "left" }), keyOf("URX44V", "output.source", { output: "main", side: "right" })] as [string, string];
+    const values = { ...fullUnit("URX44V"), [main[0]]: 256, [main[1]]: 256 };
+    for (const [label, settings] of [
+      // The right side reads as STEREO's right lane from its second read on: the pair read split, its sides stereo.
+      ["changed", { readSequences: { [`/vd/parameters/${main[1]}`]: [null, 257] } }],
+      // The unit refuses the sides' read as stored.
+      ["refused", { readSequences: { [`/vd/parameters/${main[1]}`]: [null, { code: 400 }, null] } }],
+    ] as const) {
+      const { peer } = await unit("URX44V", values, settings);
+      const run = await urx(["self-test", "--json"], peer.listPort);
+      const record = result(run.stdout);
+      // Not known at the start, so not known at the end: unconfirmed (ST-33).
+      expect(itemOf(record, "output.source-pair", { output: "main" })?.verdict, label).toBe("unconfirmed");
+      expect(record.data.restored, label).toBe(false);
+      expect((record.data.restore_lines as string[]).some((line) => line.startsWith("output source set --output=main ")), label).toBe(false);
+      expect((record.data.left_without_line as { setting: string; target: object }[]).map((item) => `${item.setting} ${JSON.stringify(item.target)}`), label).toContain('output.source-pair {"output":"main"}');
+      for (const key of main) expect(writesOf(peer.requests), `${label} ${key}`).not.toContain(key);
+      await peer.close();
+    }
+  });
+
+  it("waits for a source pair write's notification of the side it changes only (ST-11, F07-R-B)", async () => {
+    // MAIN at channel 2 on both sides: its test value, the mono pair 1-2, changes the left side only.
+    const main = [keyOf("URX44V", "output.source", { output: "main", side: "left" }), keyOf("URX44V", "output.source", { output: "main", side: "right" })] as [string, string];
+    const values = { ...fullUnit("URX44V"), [main[0]]: 1, [main[1]]: 1 };
+    const { peer, state, writes } = await unit("URX44V", values);
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(0);
+    const record = result(run.stdout);
+    expect(itemOf(record, "output.source-pair", { output: "main" })).toMatchObject({ verdict: "round_tripped", captured: "channel-2", planned: "channel-1-2" });
+    expect(writes.filter((write) => main.includes(write.key)).map((write) => write.key)).toEqual([...main, ...main]);
+    expect(record.data).toMatchObject({ restored: true, restore_lines: [] });
+    expectAsRead(state(), values);
+  });
+
   it("tests a recorder source only while the recorder is stopped", async () => {
     const source = keysOf("URX44V", ["recorder.source"]);
     const state = [...keysOf("URX44V", ["recorder.state"])][0] as string;

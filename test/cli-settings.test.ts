@@ -1176,6 +1176,21 @@ describe("the routing sources and GEQ gain (F07-R, F08-M, F07-G)", () => {
     expect(parameterRequests(at.requests.slice(before))).toEqual([]);
   });
 
+  it("name the side a source pair's read stopped at, in a get and a watch (F07-R-B, O12)", async () => {
+    for (const [side, key] of [["left", "730:0:0"], ["right", "730:0:1"]] as const) {
+      const at = await unit({ parameters: { "730:0:0": 256, "730:0:1": 257 }, readResponses: { [`/vd/parameters/${key}`]: 400 } });
+      const got = JSON.parse((await urx(["output", "source", "get", "--output", "main", "--json"], at.listPort)).stdout);
+      expect(got, side).toMatchObject({ data: { reading: null, failed_component: side }, error: { code: "device_rejected" } });
+      expect(parameterRequests(at.requests.slice(-2)).filter((line) => line.includes(" get ")), side).toEqual(side === "left" ? [get("730:0:0")] : [get("730:0:0"), get("730:0:1")]);
+      const watched = (await urx(["output", "source", "watch", "--output", "main", "--json"], at.listPort)).stdout.split("\n").filter((line) => line !== "").map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(watched.at(-1), side).toMatchObject({ type: "result", data: { reading: null, failed_component: side }, error: { code: "device_rejected" } });
+      await at.close();
+      peer = undefined;
+    }
+    const at = await unit({ parameters: { "730:0:0": 256, "730:0:1": 257 } });
+    expect(JSON.parse((await urx(["output", "source", "get", "--output", "main", "--json"], at.listPort)).stdout).data).toMatchObject({ reading: { value: "stereo" }, failed_component: null });
+  });
+
   it("refuse LINE's source on URX22, and write a bus's pair with that bus's own list (F08-M-A, F07-R-B)", async () => {
     const small = await unit({ model: "URX22" });
     for (const args of [["--output", "line"], ["--output", "line", "--side", "left"]]) {

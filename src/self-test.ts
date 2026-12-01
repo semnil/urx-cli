@@ -35,6 +35,7 @@ import {
   operationFailureOf,
   readSetting,
   readStoredValues,
+  settingHandlers,
   storedValueDecoder,
   targetsOf,
   validateSetting,
@@ -144,6 +145,8 @@ interface Item {
   restoreRead?: unknown;
   /** The keys of the addresses its writes change, for the notifications its reads wait for. */
   keys?: readonly string[];
+  /** A source pair's lanes by its value, left then right, on the connected model (F07-R-B): what each of its two addresses holds. */
+  lanes?: ReadonlyMap<string, readonly [string, string]>;
   /** Whether a test write was sent, so a write back is owed. */
   written: boolean;
   /** The value the run last read it hold, with the event count when that read was sent (the capture's at 0). */
@@ -411,9 +414,10 @@ function setLine(binding: SettingBinding, target: Target, value: unknown): strin
   return [...binding.path, "set", ...args].join(" ");
 }
 
-/** A value's strings address by address: a knob's three components, or a value as stored; undefined for any other. */
-function componentsOf(value: unknown): readonly unknown[] | undefined {
+/** A value's strings address by address: a knob's three components, a value as stored, or a source pair's lanes (`lanes`); undefined for any other. */
+function componentsOf(value: unknown, lanes?: ReadonlyMap<string, readonly [string, string]>): readonly unknown[] | undefined {
   if (isStored(value)) return value.stored.map((each) => each.value);
+  if (lanes !== undefined && typeof value === "string") return lanes.get(value);
   if (isTriple(value)) return KNOB.components.map((component) => value[component.name as keyof Triple]);
   return undefined;
 }
@@ -427,8 +431,8 @@ function componentsOf(value: unknown): readonly unknown[] | undefined {
  */
 function changedKeys(item: Item, from: unknown, to: unknown, instance?: (stored: StoredValue) => unknown): readonly string[] {
   const keys = item.keys as readonly string[];
-  const before = componentsOf(from);
-  const after = componentsOf(to);
+  const before = componentsOf(from, item.lanes);
+  const after = componentsOf(to, item.lanes);
   if (instance !== undefined && keys.length > 1 && isStored(from) !== isStored(to)) {
     const [stored, plain] = isStored(from) ? [from, to] : [to as Stored, from];
     if (stored.stored.length === keys.length) return keys.filter((_, index) => !same(instance(stored.stored[index] as StoredValue), plain));
@@ -500,7 +504,10 @@ class SelfTestCommand {
 
   #item(binding: SettingBinding, target: Target, cls: Class): Item {
     const setting = binding.setting;
-    return { binding, setting, target, cls, rule: setting === "knob.assignment" ? undefined : targetRuleOf(setting, target), written: false, unsettled: false, verdict: cls === "excluded" ? "excluded" : null };
+    const rule = setting === "knob.assignment" ? undefined : targetRuleOf(setting, target);
+    // A source pair's two lanes for each pair the model has, so a write's wait counts only the side it changes (F07-R-B).
+    const lanes = rule?.kind === "source-pair" ? new Map((rule.byModel[this.#model] ?? []).map((pair) => [pair.token, [pair.left, pair.right] as const])) : undefined;
+    return { binding, setting, target, cls, rule, ...(lanes === undefined ? {} : { lanes }), written: false, unsettled: false, verdict: cls === "excluded" ? "excluded" : null };
   }
 
   /** Every target of every bound setting the catalog enumerates on the model, the excluded ones with their verdict. */
@@ -740,13 +747,17 @@ class SelfTestCommand {
     for (const item of pairs) {
       const read = await this.#readStored(run, context, "capture", item);
       if (read === null) return false;
-      if ("failure" in read) {
+      // Never written, whatever its sides read: no write gives the value first read back (ST-39).
+      item.untouched = true;
+      // The two sides as stored stand for the value first read only where they form it: sides the unit refused to read, or
+      // that changed between the two reads, leave what it held at the start not known, so it is never confirmed at the end.
+      if ("failure" in read || !same(this.#shown(item, read.value as Stored), readValueOf(item))) {
         item.verdict = "unread";
         item.unknown = true;
+        item.unconfirmable = true;
         continue;
       }
       item.verdict = "unrestorable";
-      item.untouched = true;
       item.stored = (read.value as Stored).stored;
     }
     for (const item of unwritable) {
@@ -1506,9 +1517,10 @@ class SelfTestCommand {
     if (item.verdict === "uncertain") return "unknown";
     // A read the unit refused at the end leaves the item not known: a notification may have come before the write it follows.
     if (item.finalUnread === true) return "unknown";
-    if (item.untouched === true) return item.finalRead === undefined || JSON.stringify(item.finalRead) === JSON.stringify(item.stored === undefined ? item.captured : { stored: item.stored }) ? "kept" : "changed";
-    // Every instance of a write of more than one not read at the start: what it holds at the end cannot be compared (ST-38).
+    // Every instance of a write of more than one, or a source pair's two sides, not read at the start as the value first
+    // read: what it holds at the end cannot be compared (ST-38, ST-39).
     if (item.unconfirmable === true) return "unknown";
+    if (item.untouched === true) return item.finalRead === undefined || JSON.stringify(item.finalRead) === JSON.stringify(item.stored === undefined ? item.captured : { stored: item.stored }) ? "kept" : "changed";
     if (item.restoreValue === undefined || item.observation === undefined) return "kept";
     const latest = this.#latest(item);
     return !latest.known ? "unknown" : same(latest.value, item.restoreValue) ? "kept" : "changed";
@@ -1724,6 +1736,15 @@ class SelfTestCommand {
    */
   #shown(item: Item, value: unknown): unknown {
     if (!isStored(value)) return value;
+    // A source pair's two sides as stored name the pair they form, as its read does (F07-R-B).
+    if (item.lanes !== undefined) {
+      const handler = settingHandlers[item.setting] as { locateAll?: (model: string, target: unknown) => { decode: (raws: readonly string[]) => unknown } };
+      try {
+        return handler.locateAll?.(this.#model, item.target).decode(value.stored.map((each) => String(each.value)));
+      } catch {
+        return undefined;
+      }
+    }
     if (item.setting === "knob.assignment") return Object.fromEntries(KNOB.components.map((component, index) => [component.name, value.stored[index]?.value]));
     // A write of more than one required instance shows the representative's value, the one its read reads (ST-38).
     const first = value.stored[0];

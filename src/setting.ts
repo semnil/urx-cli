@@ -609,10 +609,12 @@ export class SettingCommand {
     const present = (value: unknown) => this.#present(value);
     const device = this.device;
     const base = { mode: dryRun ? "dry_run" : "execute", device: device === null ? null : { id: device.id, model: device.model }, target: this.#shown };
+    // A source pair's read is a composite one, its sides read left then right (F07-R-B, O12).
+    const pair = pairRuleOf(binding.setting) !== undefined;
     if (verb === "watch") {
       // The terminal result carries the counts and no value (O15); a composite setting, the component a failed read stopped at (O12).
       const omitted = this.#watching?.omitted ?? 0;
-      const data = { ...base, reading: null, omitted_total: { value: omitted }, ...(knob ? { failed_component: this.#failedComponent } : {}) };
+      const data = { ...base, reading: null, omitted_total: { value: omitted }, ...(knob || pair ? { failed_component: this.#failedComponent } : {}) };
       return { data, human: this.#watching === null ? null : `${where}: watch ended; omitted in total: ${omitted}\n` };
     }
     if (knob) {
@@ -629,7 +631,7 @@ export class SettingCommand {
     }
     if (verb === "get") {
       // A value read before a later failure, such as a failed close, is still the result's.
-      const data = { ...base, reading: reading === null ? null : readingJson(false, present, reading) };
+      const data = { ...base, reading: reading === null ? null : readingJson(false, present, reading), ...(pair ? { failed_component: this.#failedComponent } : {}) };
       const human = reading === null || !isSupported(rule) ? null : readingLines(false, rule, where, reading, "");
       return { data, human };
     }
