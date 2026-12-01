@@ -644,6 +644,34 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     expect(readsOf(stopped.peer.requests).filter((key) => key === main[1])).toHaveLength(1);
   });
 
+  it("keeps a name held as a preset that a read at the end found changed listed, though a second write back made that read stale (ST-30, ST-31)", async () => {
+    const name = keyOf("URX44V", "channel.name", { channel: 1 }) as string;
+    const pan = keyOf("URX44V", "channel.pan", { channel: 1 }) as string;
+    for (const changed of [true, false]) {
+      const values = { ...fullUnit("URX44V"), [name]: 3, [pan]: 10 };
+      // The pan's test write turns the name to another preset (or not); its write back stores 5, so it is written back once
+      // more, and the unit locks before the reads after that.
+      let panWrites = 0;
+      const box: { peer?: Peer } = {};
+      const made = await unit("URX44V", values, {
+        storeWrite: (path) => (path.endsWith(`/${pan}`) && ++panWrites === 2 ? 5 : undefined),
+        onWrite: (key, _value, parameters) => {
+          if (key !== pan) return;
+          if (panWrites === 1 && changed) (parameters as Map<string, number | string>).set(name, 4);
+          if (panWrites === 3) queueMicrotask(() => box.peer?.notify("<id-a>", LOCK, 1));
+        },
+      });
+      box.peer = made.peer;
+      const record = result((await urx(["self-test", "--json"], made.peer.listPort)).stdout);
+      expect(panWrites, String(changed)).toBe(3);
+      const listed = (record.data.left_without_line as { setting: string }[]).map((item) => item.setting);
+      expect(listed.includes("channel.name"), String(changed)).toBe(changed);
+      expect((record.data.restore_lines as string[]).some((line) => line.startsWith("channel name set")), String(changed)).toBe(false);
+      for (const key of [name]) expect(writesOf(made.peer.requests), key).not.toContain(key);
+      await made.peer.close();
+    }
+  });
+
   it("takes no read at the end from before a second write back as a source pair's, which a stop then leaves not known (ST-31, ST-39)", async () => {
     const main = [keyOf("URX44V", "output.source", { output: "main", side: "left" }), keyOf("URX44V", "output.source", { output: "main", side: "right" })] as [string, string];
     const pan = keyOf("URX44V", "channel.pan", { channel: 1 }) as string;

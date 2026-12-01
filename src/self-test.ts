@@ -1537,11 +1537,13 @@ class SelfTestCommand {
     // read: what it holds at the end cannot be compared (ST-38, ST-39).
     if (item.unconfirmable === true) return "unknown";
     if (item.untouched === true) {
+      const kept = (read: unknown) => JSON.stringify(read) === JSON.stringify(item.stored === undefined ? item.captured : { stored: item.stored });
       // Its read at the end stands only where no write followed it: one a second write back came after is not one (ST-31).
-      const final = (item.finalAt ?? 0) >= this.#sent ? item.finalRead : undefined;
-      // A source pair never written and not read at the end since the run's last write, by a run that wrote anything, is not known (ST-39).
-      if (item.lanes !== undefined && final === undefined && this.#sent > 0) return "unknown";
-      return final === undefined || JSON.stringify(final) === JSON.stringify(item.stored === undefined ? item.captured : { stored: item.stored }) ? "kept" : "changed";
+      if (item.finalRead !== undefined && (item.finalAt ?? 0) >= this.#sent) return kept(item.finalRead) ? "kept" : "changed";
+      // A source pair never written and not read at the end since the run's last write, by a run that wrote anything, is not
+      // known (ST-39); nor is a name a read at the end found other than read, until it is read again (ST-30).
+      if (item.lanes !== undefined && this.#sent > 0) return "unknown";
+      return item.finalRead !== undefined && !kept(item.finalRead) ? "unknown" : "kept";
     }
     if (item.restoreValue === undefined || item.observation === undefined) return "kept";
     const latest = this.#latest(item);
