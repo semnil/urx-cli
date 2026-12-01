@@ -150,8 +150,10 @@ describe("a self-test of every setting of the connected unit (F22-T-A)", { timeo
       expectAsRead(state(), values);
       // +48V, the oscillator, the clock and the power are never written; every read-only setting is listed excluded and not written.
       const writes = writesOf(peer.requests);
+      // A source pair's halves are the read-only side settings' addresses (F07-R-B): written by the pair, not by those.
+      const halves = keysOf(model, ["output.source", "bus.source", "recorder.source"]);
       const readOnly = Object.keys(settingDefinitions).filter((setting) => !settingDefinitions[setting as SettingId].writable);
-      for (const key of keysOf(model, [...EXCLUDED_SETTINGS, ...readOnly])) expect(writes, key).not.toContain(key);
+      for (const key of [...keysOf(model, [...EXCLUDED_SETTINGS, ...readOnly])].filter((each) => !halves.has(each))) expect(writes, key).not.toContain(key);
       for (const item of itemsOf(record).filter((each) => EXCLUDED_SETTINGS.has(each.setting as SettingId))) expect(item).toMatchObject({ class: "excluded", verdict: "excluded" });
       // No oscillator setting is written, by the catalog's own list.
       const oscillator = Object.keys(settingDefinitions).filter((setting) => setting.startsWith("oscillator."));
@@ -399,7 +401,7 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     expect(writesOf(peer.requests).filter((key) => key === "762:0:0")).toHaveLength(2);
     expectAsRead(state(), values);
     const human = await urx(["self-test"], peer.listPort);
-    expect(human.stdout).toMatch(/\ncheck: [0-9]+ items to write, 1 of them to write back as the unit stores them, 0 with side effects not to write, 0 names held as presets not to write\n/);
+    expect(human.stdout).toMatch(/\ncheck: [0-9]+ items to write, 1 of them to write back as the unit stores them, 0 with side effects not to write, 0 not to write: names held as presets and source pairs their own write cannot give back\n/);
     const dry = await urx(["self-test", "--dry-run"], peer.listPort);
     expect(dry.exit).toBe(0);
     expect(dry.stdout).toContain("; nothing is written (dry run)");
@@ -566,6 +568,39 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     expect(writesOf(peer.requests)).not.toContain(name);
   });
 
+  it("leaves a source pair its own write cannot give back unwritten, split or not taken at its destination, and writes everything else (ST-39)", async () => {
+    // MAIN's sides split, STEREO's left lane on both; STREAMING at none, which no write to it takes.
+    const main = [keyOf("URX44V", "output.source", { output: "main", side: "left" }), keyOf("URX44V", "output.source", { output: "main", side: "right" })] as string[];
+    const stream = [keyOf("URX44V", "bus.source", { bus: "stream", side: "left" }), keyOf("URX44V", "bus.source", { bus: "stream", side: "right" })] as string[];
+    const values = { ...fullUnit("URX44V"), [main[0] as string]: 256, [main[1] as string]: 256, [stream[0] as string]: 4294967295, [stream[1] as string]: 4294967295 };
+    const { peer, state } = await unit("URX44V", values);
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(0);
+    const record = result(run.stdout);
+    expect(itemOf(record, "output.source-pair", { output: "main" })).toMatchObject({ verdict: "unrestorable", captured: "split" });
+    expect(itemOf(record, "bus.source-pair", { bus: "stream" })).toMatchObject({ verdict: "unrestorable", captured: "none" });
+    for (const key of [...main, ...stream]) expect(writesOf(peer.requests), key).not.toContain(key);
+    // Both are read again at the end as their two sides; every other pair is tested.
+    expect(itemOf(record, "output.source-pair", { output: "line" })?.verdict).toBe("round_tripped");
+    expect(itemOf(record, "bus.source-pair", { bus: "monitor-1" })?.verdict).toBe("round_tripped");
+    expect(record.data).toMatchObject({ refused: false, restored: true, restore_lines: [] });
+    expectAsRead(state(), values);
+    // A change of a side another write makes is found at the end, and the pair is listed with no line.
+    const link = keyOf("URX44V", "channel.stereo-link", { channel: 1 }) as string;
+    let linkWrites = 0;
+    const changed = await unit("URX44V", values, {
+      onWrite: (key, _value, parameters) => {
+        if (key === link && ++linkWrites === 1) (parameters as Map<string, number | string>).set(main[1] as string, 257);
+      },
+    });
+    const after = result((await urx(["self-test", "--json"], changed.peer.listPort)).stdout);
+    expect(itemOf(after, "output.source-pair", { output: "main" })?.verdict).toBe("not_restored");
+    expect(after.data.restored).toBe(false);
+    expect((after.data.restore_lines as string[]).some((line) => line.startsWith("output source set --output=main "))).toBe(false);
+    expect((after.data.left_without_line as { setting: string; target: object }[]).map((item) => `${item.setting} ${JSON.stringify(item.target)}`)).toEqual(['output.source-pair {"output":"main"}']);
+    for (const key of main) expect(writesOf(changed.peer.requests), key).not.toContain(key);
+  });
+
   it("tests a recorder source only while the recorder is stopped", async () => {
     const source = keysOf("URX44V", ["recorder.source"]);
     const state = [...keysOf("URX44V", ["recorder.state"])][0] as string;
@@ -573,7 +608,9 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     const recording = await unit("URX44V", { ...fullUnit("URX44V"), [state]: 3 });
     const run = await urx(["self-test", "--json"], recording.peer.listPort);
     expect(run.exit).toBe(0);
-    expect(itemsOf(result(run.stdout)).filter((item) => item.setting === "recorder.source").every((item) => item.verdict === "not_applicable")).toBe(true);
+    const pairs = itemsOf(result(run.stdout)).filter((item) => item.setting === "recorder.source-pair");
+    expect(pairs).toHaveLength(8);
+    expect(pairs.every((item) => item.verdict === "not_applicable")).toBe(true);
     expect(readsOf(recording.peer.requests)).toContain(state);
     expect(writesOf(recording.peer.requests).filter((key) => source.has(key))).toEqual([]);
     await recording.peer.close();
@@ -1020,13 +1057,14 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     expect(itemOf(record, "channel.pan", { channel: 2 })?.verdict).toBe("round_tripped");
   });
 
-  it("reads the recorder state before each recorder source write, writes none once it is not stopped, and lists the written one's restore line", async () => {
+  it("reads the recorder state before each recorder source pair write, writes none once it is not stopped, and lists the written one's restore line", async () => {
+    // A pair's two tracks are written as one operation, the state read before it (F07-R-B, ST-3).
     const source = keysOf("URX44V", ["recorder.source"]);
     const recorder = [...keysOf("URX44V", ["recorder.state"])][0] as string;
     const values = { ...fullUnit("URX44V"), [recorder]: 0 };
     let started = false;
     const { peer, writes } = await unit("URX44V", values, {
-      // Recording starts at the first recorder source's test write, with no notification.
+      // Recording starts at the first recorder source pair's test write, with no notification.
       onWrite: (key, _value, parameters) => {
         if (started || !source.has(key)) return;
         started = true;
@@ -1036,10 +1074,10 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     const run = await urx(["self-test", "--json"], peer.listPort);
     expect(run.exit).toBe(6);
     const record = result(run.stdout);
-    // The first source is written once and never written back; no other is written.
+    // The first pair is written once, both its tracks, and never written back; no other is written.
     const written = writes.filter((write) => source.has(write.key)).map((write) => write.key);
-    expect(written).toHaveLength(1);
-    const items = itemsOf(record).filter((item) => item.setting === "recorder.source");
+    expect(written).toEqual(["736:0:0", "736:0:1"]);
+    const items = itemsOf(record).filter((item) => item.setting === "recorder.source-pair");
     expect(items.filter((item) => item.verdict === "not_restored")).toHaveLength(1);
     expect(items.filter((item) => item.verdict !== "not_restored").every((item) => item.verdict === "not_applicable")).toBe(true);
     expect((record.data.restore_lines as string[]).filter((line) => line.startsWith("recorder source set "))).toHaveLength(1);

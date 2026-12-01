@@ -81,8 +81,9 @@ export interface UnitOptions {
  * The parameters of a unit whose every value its own write gives back, with
  * the peer's `defaultValue: 0` for every parameter it does not name: at each
  * located target the first stored value that decodes and that its write
- * plans back to the same value; a routing source at the first stereo
- * source, which a write gives back whatever the channels' links; each FX
+ * plans back to the same value; each source pair at STEREO, left lane
+ * left and right lane right, which every destination's write gives back
+ * whatever the channels' links (F07-R-B); each FX
  * bus's effect and its parameters at their lowest values; each Insert-FX
  * holder's none, or its effect with its engine's parameters at their lowest
  * values; every knob unassigned; every instance of a write of more than one
@@ -124,10 +125,16 @@ export function fullUnit(model: Model, options: UnitOptions = {}): Record<string
       if (definition.writable && instancesOf(model, setting, target) > 1) for (const each of writeAddressesOf(model, setting, target)) values[`${each.paramId}:${each.x}:${each.y}`] = raw;
     }
   }
-  for (const setting of ["output.source", "bus.source"] as const) {
+  // Every source pair at STEREO, its left lane on the left half and its right on the right, which every destination's
+  // write takes and gives back (F07-R-B): a recorder track pair's odd track is its left half.
+  for (const setting of ["output.source", "bus.source", "recorder.source"] as const) {
     const sources = (settingDefinitions[setting].rule as unknown as { value: { byModel: Record<string, readonly { token: string; id: number }[]> } }).value.byModel[model] ?? [];
-    const stereo = sources.find((source) => source.token === "stereo-left")?.id;
-    if (stereo !== undefined) for (const key of keysOf(model, [setting])) values[key] = stereo;
+    for (const target of targetsOf(settingDefinitions[setting].rule as never, model) as { readonly side?: string; readonly track?: number }[]) {
+      const side = target.side ?? (target.track !== undefined && target.track % 2 === 0 ? "right" : "left");
+      const lane = sources.find((source) => source.token === `stereo-${side}`)?.id;
+      const key = keyOf(model, setting, target);
+      if (lane !== undefined && key !== undefined) values[key] = lane;
+    }
   }
   const fx: FxParameterRule = FX_RETURN_RULES["bus.fx.parameter"];
   for (const [bus, effect] of Object.entries({ ...DEFAULT_FX, ...options.fx })) {

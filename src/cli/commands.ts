@@ -27,6 +27,7 @@ import {
   sideOptional,
   sourceHelp,
   trackHelp,
+  trackPairHelp,
   type SettingBinding,
   type SettingVerb,
 } from "./settings.js";
@@ -134,6 +135,22 @@ function targetArguments(setting: SettingBinding, verb: SettingVerb): ArgumentSp
     ];
   }
   if (setting.target === "track") return [{ name: "track", kind: "value", placeholder: "<n>", description: trackHelp(setting.setting), required: true }];
+  // A source pair (F07-R-B): its destination; a read may name one side or track instead, which it then reads alone.
+  if (setting.target === "output-pair" || setting.target === "bus-pair") {
+    const side = setting.sideRead as SettingBinding;
+    const target: ArgumentSpec[] =
+      setting.target === "output-pair"
+        ? [{ name: "output", kind: "value", placeholder: "<output>", description: outputHelp(side.setting, verb), required: true }]
+        : [{ name: "bus", kind: "value", placeholder: "<bus>", description: busHelp(side.setting, verb), required: true }];
+    if (verb === "get") target.push({ name: "side", kind: "value", placeholder: "left|right", description: "Read this side's source alone instead of the pair; a write takes no side" });
+    return target;
+  }
+  if (setting.target === "track-pair") {
+    const side = setting.sideRead as SettingBinding;
+    const pair: ArgumentSpec = { name: "pair", kind: "value", placeholder: "<n>", description: trackPairHelp(setting.setting), required: verb !== "get" };
+    if (verb !== "get") return [pair];
+    return [pair, { name: "track", kind: "value", placeholder: "<n>", description: `Read this track's source alone instead of a pair: ${lowerFirst(trackHelp(side.setting))}; give --pair or --track` }];
+  }
   if (setting.target === "output" || setting.target === "output-side") {
     const target: ArgumentSpec[] = [{ name: "output", kind: "value", placeholder: "<output>", description: outputHelp(setting.setting, verb), required: true }];
     if (setting.target === "output-side") target.push({ name: "side", kind: "value", placeholder: "left|right", description: "The side of the output", required: true });

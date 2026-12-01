@@ -39,6 +39,15 @@ function native(overrides: Partial<NativeRequests> = {}) {
 const address = { paramId: 140, x: "0", y: "-1" };
 
 describe("the addon transport", () => {
+  it("give the connection it sends over, the same object for every adapter of that connection (F07-R-B)", () => {
+    const { connection } = native();
+    const first = new AddonTransport(connection);
+    const second = new AddonTransport(connection);
+    expect(first.connection).toBe(connection);
+    expect(second.connection).toBe(first.connection);
+    expect(new AddonTransport(native().connection).connection).not.toBe(first.connection);
+  });
+
   it("cancel every operation it created and has not finished, and none it finished", () => {
     const made: { name: string; calls: string[] }[] = [];
     const connection = native({

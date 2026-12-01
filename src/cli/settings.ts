@@ -36,7 +36,10 @@ export type TargetSyntax =
   | "insert-parameter"
   | "output"
   | "output-side"
+  | "output-pair"
+  | "bus-pair"
   | "track"
+  | "track-pair"
   | "knob"
   | "device";
 
@@ -60,6 +63,11 @@ export interface SettingBinding {
   readonly selection?: boolean;
   /** Paragraphs every command of the setting prints in its help (F06-P-A, F06-G-A, F06-T-A, F06-M-A). */
   readonly notes?: readonly string[];
+  /**
+   * A source pair's one side or track (F07-R-B): the read-only setting `get`
+   * and `watch` read in place of the pair when given `--side` or `--track`.
+   */
+  readonly sideRead?: SettingBinding;
 }
 
 const binding = (spec: SettingBinding): SettingBinding => {
@@ -70,6 +78,9 @@ const binding = (spec: SettingBinding): SettingBinding => {
   if (spec.target !== "knob" && !isSupportedSetting(spec.setting)) throw new Error(`the value of ${spec.setting} is not one this CLI reads`);
   return Object.freeze({ ...spec, path: Object.freeze([...spec.path]) });
 };
+
+/** A source pair's binding with the read-only binding of one of its sides or tracks (F07-R-B). */
+const paired = (pair: SettingBinding, side: SettingBinding): SettingBinding => Object.freeze({ ...pair, sideRead: side });
 
 /**
  * A binding whose `--value` help comes from the shared value rule (its range,
@@ -355,9 +366,15 @@ export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
   ruled(["bus", "mono"], "bus.mono", "bus", "A MONITOR bus's mono on or off"),
   ruled(["bus", "cue-interrupt"], "bus.cue-interrupt", "bus", "Whether CUE interrupts a MONITOR bus, on or off"),
   ruled(["output", "level"], "output.level", "output", "The level of a PHONES output"),
-  // Routing sources (F07-R-A, F08-M-A): one side at a time; a write takes fewer sources than a read shows.
-  ruled(["output", "source"], "output.source", "output-side", "The source that feeds one side of a physical or USB output"),
-  ruled(["bus", "source"], "bus.source", "bus-side", "The source that feeds one side of the STREAMING or a MONITOR bus"),
+  // Routing sources (F07-R-B): written as a pair, both sides at once; a read reads the pair, or one side with --side (F07-R-A, F08-M-A).
+  paired(
+    ruled(["output", "source"], "output.source-pair", "output-pair", "The source that feeds both sides of a physical or USB output"),
+    ruled(["output", "source"], "output.source", "output-side", "The source that feeds one side of a physical or USB output"),
+  ),
+  paired(
+    ruled(["bus", "source"], "bus.source-pair", "bus-pair", "The source that feeds both sides of the STREAMING or a MONITOR bus"),
+    ruled(["bus", "source"], "bus.source", "bus-side", "The source that feeds one side of the STREAMING or a MONITOR bus"),
+  ),
   ruled(["channel", "cue"], "channel.cue", "channel", "The channel's CUE on or off"),
   ruled(["bus", "cue"], "bus.cue", "bus", "A bus's CUE on or off"),
   ruled(["cue", "mode"], "cue.mode", "device", "The device's CUE mode"),
@@ -404,7 +421,11 @@ export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
   ruled(["recorder", "state"], "recorder.state", "device", "The recorder's transport state"),
   ruled(["recorder", "card-present"], "recorder.card-present", "device", "Whether a card is in the recorder"),
   ruled(["recorder", "track-count"], "recorder.track-count", "device", "The recorder's track count"),
-  ruled(["recorder", "source"], "recorder.source", "track", "The source a recorder track records; a write does not change the track count", undefined, { effects: RECORDER_SOURCE_EFFECTS }),
+  // A recorder track pair's source (F07-R-B, F16-R-A): written as a pair; a read reads the pair, or one track with --track.
+  paired(
+    ruled(["recorder", "source"], "recorder.source-pair", "track-pair", "The source a recorder track pair records; a write does not change the track count", undefined, { effects: RECORDER_SOURCE_EFFECTS }),
+    ruled(["recorder", "source"], "recorder.source", "track", "The source a recorder track records"),
+  ),
   // A knob's assignment (F12-K-A): three strings, read and written in their order.
   binding({
     path: ["knob", "assignment"],
@@ -556,6 +577,12 @@ export function knobTargetHelp(): { readonly bank: string; readonly knob: string
 export function trackHelp(setting: SettingId): string {
   const tracks = (settingDefinitions[setting].rule as { readonly tracks?: number }).tracks ?? 0;
   return `The recorder track: 1 to ${tracks}, whatever the track count`;
+}
+
+/** A recorder track pair's help (F07-R-B): its numbers and the tracks each one is. */
+export function trackPairHelp(setting: SettingId): string {
+  const tracks = (settingDefinitions[setting].rule as { readonly tracks?: { readonly tracks?: number } }).tracks?.tracks ?? 0;
+  return `The recorder track pair: 1 to ${Math.floor(tracks / 2)}, pair p being tracks 2p-1 and 2p, whatever the track count`;
 }
 
 /** Whether a side setting has a bus without sides (oscillator.assign's FX buses): its --side is then optional. */

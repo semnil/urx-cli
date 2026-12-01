@@ -178,6 +178,9 @@ describe("modes", () => {
       "bus-side-band": ["--bus", "stereo", "--side", "left", "--band", "20"],
       device: [],
       track: ["--track", "1"],
+      "output-pair": ["--output", "main"],
+      "bus-pair": ["--bus", "stream"],
+      "track-pair": ["--pair", "1"],
       knob: ["--bank", "1", "--knob", "a"],
       channel: ["--channel", "1"],
       "channel-side": ["--channel", "1"],
@@ -190,7 +193,7 @@ describe("modes", () => {
       sample[[...path, "get"].join(" ")] = [...path, "get", ...named];
       sample[[...path, "watch"].join(" ")] = [...path, "watch", ...named];
       // A knob assignment takes its three strings; a panel selection, its channel and side (F13-L-A).
-      const values = target === "knob" ? ["--function", "No Assign", "--parameter1=", "--parameter2="] : selection === true ? ["--channel", "5", "--side", "left"] : ["--value", "1"];
+      const values = target === "knob" ? ["--function", "No Assign", "--parameter1=", "--parameter2="] : selection === true ? ["--channel", "5", "--side", "left"] : ["--value", target.endsWith("-pair") ? "stereo" : "1"];
       if (isWritable(setting)) sample[[...path, "set"].join(" ")] = [...path, "set", ...named, ...values];
     }
     expect(Object.keys(sample).sort()).toEqual(COMMANDS.map((command) => command.path.join(" ")).sort());

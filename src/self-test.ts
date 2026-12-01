@@ -59,7 +59,7 @@ import { ABANDONED } from "./interrupts.js";
 import { AddonTransport } from "./native/transport.js";
 import { baseExitCode, EXIT, type ResultError } from "./result.js";
 import { settingLabel, type SettingIo } from "./setting.js";
-import { decimalText, isSupported, quoted, sameValue, targetRuleOf, valueJson, valueText } from "./values.js";
+import { decimalText, isSupported, pairRuleOf, quoted, sameValue, targetRuleOf, valueJson, valueText } from "./values.js";
 import { CUE_SETTINGS, CUE_SWITCHES, EXCLUDED_SETTINGS, SIDE_EFFECT_PARAMETERS, SIDE_EFFECT_SETTINGS, SILENCE_SETTINGS } from "./self-test-classes.js";
 
 
@@ -179,8 +179,11 @@ interface Item {
    * test write failed, that read (ST-35).
    */
   unknownSince?: number;
-  /** Whether it is a name the unit held as a preset, which the run never writes and reads again at the end (ST-30). */
-  preset?: boolean;
+  /**
+   * Whether the run never writes it and reads it again at the end: a name the unit held as a preset (ST-30), or a source
+   * pair whose value read its own write cannot give back, split or not taken at its destination (ST-39).
+   */
+  untouched?: boolean;
   /**
    * Whether its own write cannot give back the value first read (ST-29): it is written back only as stored, never where its
    * stored values are not known, and no line writes it back.
@@ -332,6 +335,9 @@ function candidates(model: Model, item: Item, context?: number): unknown[] {
       const present = (rule.byModel[model] as NonNullable<(typeof rule.byModel)[string]>).map((each) => each.token);
       return rotation((rule.writes ?? [rule.none.value, ...present]).filter((token) => token === rule.none.value || present.includes(token)), own);
     }
+    case "source-pair":
+      // The model's pairs: the planner then refuses one the destination's write does not take (F07-R-B).
+      return rotation((rule.byModel[model] ?? []).map((pair) => pair.token), own);
     case "stereo-selection":
       return rotation(
         STEREO_CHANNELS[model].flatMap((channel) => [`channel-${channel}-left`, `channel-${channel}-right`]),
@@ -691,6 +697,8 @@ class SelfTestCommand {
   async #check(run: CommandRun, context: OperationContext, items: readonly Item[]): Promise<boolean> {
     this.#byKey = new Map(items.map((item) => [`${item.setting} ${JSON.stringify(item.target)}`, item]));
     const unwritable: Item[] = [];
+    // Source pairs read as a value their own write does not give back (ST-39).
+    const pairs: Item[] = [];
     // Those read as stored only for their instances: their own write gives back the value read (ST-38).
     const exact = new Set<Item>();
     for (const item of items) {
@@ -707,10 +715,16 @@ class SelfTestCommand {
           continue;
         }
         item.verdict = "unrestorable";
-        item.preset = true;
+        item.untouched = true;
         continue;
       }
       const back = await this.#plan(context, item, item.restoreValue);
+      // A source pair its own write cannot give back, split or a source its destination's write does not take, is never
+      // written: no write puts it back (ST-39). Its two sides are read as stored to compare at the end.
+      if (pairRuleOf(item.setting) !== undefined && !("planned" in back && same(back.planned, item.restoreValue))) {
+        pairs.push(item);
+        continue;
+      }
       if ("planned" in back) {
         // A write of more than one required instance (a MIX 1/2 name or color, O11) sends the value read at the
         // representative to every instance: the others are read as stored too, as one may hold another value (ST-38).
@@ -722,6 +736,18 @@ class SelfTestCommand {
       } else if (back.code === "precondition_failed") item.verdict = "not_applicable";
       else if (back.code === "unsupported_operation" && !(await this.#writable(context, item))) item.verdict = "excluded";
       else unwritable.push(item);
+    }
+    for (const item of pairs) {
+      const read = await this.#readStored(run, context, "capture", item);
+      if (read === null) return false;
+      if ("failure" in read) {
+        item.verdict = "unread";
+        item.unknown = true;
+        continue;
+      }
+      item.verdict = "unrestorable";
+      item.untouched = true;
+      item.stored = (read.value as Stored).stored;
     }
     for (const item of unwritable) {
       item.unwritable = true;
@@ -738,7 +764,7 @@ class SelfTestCommand {
       if (exact.has(item) && item.rule?.kind === "name" && stored.stored.some((each) => (this.#decode(item, each) as { readonly kind?: string } | undefined)?.kind !== "text")) {
         item.unwritable = false;
         item.verdict = "unrestorable";
-        item.preset = true;
+        item.untouched = true;
         item.stored = stored.stored;
         continue;
       }
@@ -1105,7 +1131,7 @@ class SelfTestCommand {
       if (testing && this.#winding) break;
       // Nothing is written that the unit drives, nor a recorder source once the recorder has left stopped: a test write is
       // then not made, and a write back is left owed.
-      const stopped = item.setting === "recorder.source" ? await this.#recorderStopped(run, context, phase) : true;
+      const stopped = item.setting === "recorder.source-pair" ? await this.#recorderStopped(run, context, phase) : true;
       if (stopped === null) return false;
       const manual = stopped ? await this.#manual(run, context, phase, item) : false;
       if (manual === null) return false;
@@ -1318,10 +1344,10 @@ class SelfTestCommand {
     const items = this.#enumerate();
     this.#items = items;
     // A recorder source is tested only while the recorder is stopped (ST-3): one more read.
-    if (items.some((item) => item.setting === "recorder.source" && item.verdict === null)) {
+    if (items.some((item) => item.setting === "recorder.source-pair" && item.verdict === null)) {
       const state = await this.#read(run, context, "capture", "recorder.state", {});
       if (state === null) return;
-      if (!("value" in state) || state.value !== "stopped") for (const item of items) if (item.setting === "recorder.source") item.verdict = "not_applicable";
+      if (!("value" in state) || state.value !== "stopped") for (const item of items) if (item.setting === "recorder.source-pair") item.verdict = "not_applicable";
     }
     if (!(await this.#capture(run, context, items))) return;
     const effects = this.#effectItems(items);
@@ -1358,7 +1384,7 @@ class SelfTestCommand {
       would("unsilence", silence.length);
       // The recorder state read before each recorder source write, and the controls read before each write of a setting
       // they may drive.
-      const before = plain.reduce((count, item) => count + (item.setting === "recorder.source" ? 1 : this.#rule(item).controls.length), 0);
+      const before = plain.reduce((count, item) => count + (item.setting === "recorder.source-pair" ? 1 : this.#rule(item).controls.length), 0);
       this.#count("test", "reads", before);
       this.#count("restore", "reads", before);
       // Once a side-effect item is written, each item to test is read again (ST-35), and each CUE round trip after the
@@ -1441,7 +1467,7 @@ class SelfTestCommand {
   async #verify(run: CommandRun, context: OperationContext): Promise<boolean> {
     for (const item of this.#items) {
       // A name held as a preset is read again as it is, never written: a change another write made is found (ST-30).
-      if (item.preset === true) {
+      if (item.untouched === true) {
         // Every instance of a write of more than one, as stored (ST-38).
         const read = item.stored === undefined ? await this.#read(run, context, "verify", item.setting, item.target) : await this.#readStored(run, context, "verify", item);
         if (read === null) return false;
@@ -1480,7 +1506,7 @@ class SelfTestCommand {
     if (item.verdict === "uncertain") return "unknown";
     // A read the unit refused at the end leaves the item not known: a notification may have come before the write it follows.
     if (item.finalUnread === true) return "unknown";
-    if (item.preset === true) return item.finalRead === undefined || JSON.stringify(item.finalRead) === JSON.stringify(item.stored === undefined ? item.captured : { stored: item.stored }) ? "kept" : "changed";
+    if (item.untouched === true) return item.finalRead === undefined || JSON.stringify(item.finalRead) === JSON.stringify(item.stored === undefined ? item.captured : { stored: item.stored }) ? "kept" : "changed";
     // Every instance of a write of more than one not read at the start: what it holds at the end cannot be compared (ST-38).
     if (item.unconfirmable === true) return "unknown";
     if (item.restoreValue === undefined || item.observation === undefined) return "kept";
@@ -1660,7 +1686,7 @@ class SelfTestCommand {
   /** Whether a restore line can write the item: a value read that its write gives back, of a setting the run writes. */
   #lineable(item: Item): boolean {
     // A name any instance holds as a preset has no line, whatever its verdict became: no write gives a preset back (ST-30, ST-38).
-    return item.restoreValue !== undefined && item.preset !== true && item.unconfirmable !== true && item.cls !== "excluded" && item.verdict !== "excluded" && item.verdict !== "unrestorable";
+    return item.restoreValue !== undefined && item.untouched !== true && item.unconfirmable !== true && item.cls !== "excluded" && item.verdict !== "excluded" && item.verdict !== "unrestorable";
   }
 
   /** `items` with the silence items moved last. */
@@ -1771,7 +1797,7 @@ class SelfTestCommand {
       left_without_line: [] as unknown[],
     };
     // No line writes back a value its own write cannot give back, nor a name held as a preset.
-    const unlined = [...restoring.filter((item) => item.unwritable === true), ...left.filter((item) => item.preset === true || item.unconfirmable === true)];
+    const unlined = [...restoring.filter((item) => item.unwritable === true), ...left.filter((item) => item.untouched === true || item.unconfirmable === true)];
     data.left_without_line = unlined.map((item) => ({ setting: item.setting, target: item.target, captured: this.#json(item, item.captured), stored: item.stored ?? null }));
     return { data, human: device === null || !this.#ran ? null : this.#human(device, counts, data.restore_lines, unlined, error) };
   }
@@ -1785,7 +1811,7 @@ class SelfTestCommand {
     const asStored = items.filter((item) => item.test !== undefined && isStored(item.restoreValue)).length;
     yield this.#refused
       ? `check: an output level, a bus master or an input gain could not be read; nothing ${this.dryRun ? "would be" : "was"} written\n`
-      : `check: ${items.filter((item) => item.test !== undefined).length} items to write, ${asStored} of them to write back as the unit stores them, ${count("unrestorable_effect")} with side effects not to write, ${count("unrestorable")} names held as presets not to write\n`;
+      : `check: ${items.filter((item) => item.test !== undefined).length} items to write, ${asStored} of them to write back as the unit stores them, ${count("unrestorable_effect")} with side effects not to write, ${count("unrestorable")} not to write: names held as presets and source pairs their own write cannot give back\n`;
     if (!this.#refused) {
       for (const name of PHASE_NAMES.slice(1)) yield `${name.replace("_", " ")}: ${this.dryRun ? "would send " : ""}${this.#traffic[name].writes} writes, ${this.#traffic[name].reads} reads\n`;
     }
