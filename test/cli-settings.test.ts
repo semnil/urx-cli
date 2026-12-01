@@ -1145,41 +1145,72 @@ describe("the routing sources and GEQ gain (F07-R, F08-M, F07-G)", () => {
   const value = (uri: string) => `<id-a> post /vd/parameters/${uri}?operation=value`;
   const parameterRequests = (requests: readonly string[]) => requests.filter((line) => line.includes("/vd/parameters/"));
 
-  it("read and write one side of an output's source by token, a channel lane among the sources a write takes (F07-R-A)", async () => {
-    const at = await unit({ parameters: { "730:0:0": 256 } });
-    const read = await urx(["output", "source", "get", "--output", "main", "--side", "left", "--json"], at.listPort);
-    expect(JSON.parse(read.stdout).data).toMatchObject({ target: { output: "main", side: "left" }, reading: { value: "stereo-left" } });
-    expect((await urx(["output", "source", "set", "--output", "main", "--side", "left", "--value", "mix-1-right"], at.listPort)).stdout).toBe("output main left: mix-1-right accepted\n");
-    expect(at.requests.slice(-4)).toEqual(guarded(value("730:0:0")));
-    expect((await urx(["output", "source", "get", "--output", "main", "--side", "left"], at.listPort)).stdout).toMatch(/^output main left: mix-1-right \(observed/);
-    // A channel lane is written as any other source; a source of another model only is refused before any request.
-    expect((await urx(["output", "source", "set", "--output", "main", "--side", "left", "--value", "channel-1"], at.listPort)).stdout).toBe("output main left: channel-1 accepted\n");
-    expect(at.requests.slice(-4)).toEqual(guarded(value("730:0:0")));
-    const otherModel = at.requests.length;
-    const urx22Only = await urx(["output", "source", "set", "--output", "main", "--side", "left", "--value", "channel-3-left", "--json"], at.listPort);
-    expect(JSON.parse(urx22Only.stdout).error.code).toBe("unsupported_operation");
-    expect(parameterRequests(at.requests.slice(otherModel))).toEqual([]);
-    const unknown = at.requests.length;
-    expect(JSON.parse((await urx(["output", "source", "set", "--output", "main", "--side", "left", "--value", "aux-left", "--json"], at.listPort)).stdout).error.code).toBe("invalid_input");
-    expect(at.requests.slice(unknown)).toEqual([]);
-  });
-
-  it("refuse LINE's source on URX22, and write a MONITOR side's source with the MONITOR's own list (F08-M-A)", async () => {
-    const small = await unit({ model: "URX22" });
-    expect(JSON.parse((await urx(["output", "source", "get", "--output", "line", "--side", "left", "--json"], small.listPort)).stdout).error.code).toBe("unsupported_operation");
-    expect(parameterRequests(small.requests)).toEqual([]);
-    await small.close();
-    peer = undefined;
-    const at = await unit({ parameters: { "720:0:0": 4294967295 } });
-    expect((await urx(["bus", "source", "get", "--bus", "monitor-1", "--side", "right"], at.listPort)).stdout).toMatch(/^bus monitor-1 right: none \(observed/);
-    expect((await urx(["bus", "source", "set", "--bus", "monitor-1", "--side", "right", "--value", "mix-2-left"], at.listPort)).stdout).toBe("bus monitor-1 right: mix-2-left accepted\n");
-    expect(at.requests.slice(-4)).toEqual(guarded(value("720:0:0")));
+  it("read an output's source as a pair or one side, and write it as a pair, left then right (F07-R-A, F07-R-B)", async () => {
+    const at = await unit({ parameters: { "730:0:0": 256, "730:0:1": 257, "731:0:0": 256, "731:0:1": 290 } });
+    const read = await urx(["output", "source", "get", "--output", "main", "--json"], at.listPort);
+    expect(JSON.parse(read.stdout).data).toMatchObject({ target: { output: "main" }, reading: { value: "stereo" } });
+    expect(parameterRequests(at.requests.slice(-2))).toEqual([get("730:0:0"), get("730:0:1")]);
+    // Two sides that form no source in order read as split; one side alone reads as its lane.
+    expect((await urx(["output", "source", "get", "--output", "line"], at.listPort)).stdout).toMatch(/^output line: split \(observed/);
+    const side = await urx(["output", "source", "get", "--output", "line", "--side", "right", "--json"], at.listPort);
+    expect(JSON.parse(side.stdout).data).toMatchObject({ target: { output: "line", side: "right" }, reading: { value: "mix-2-left" } });
+    expect(parameterRequests(at.requests.slice(-1))).toEqual([get("731:0:1")]);
+    // A write sends both sides, left first, under one guard: a mono pair in order, and a channel lane any source takes.
+    expect((await urx(["output", "source", "set", "--output", "main", "--value", "channel-1-2"], at.listPort)).stdout).toBe("output main left: channel-1 accepted\noutput main right: channel-2 accepted\n");
+    const [regist, lock, , unregist] = guarded(value("730:0:0"));
+    expect(at.requests.slice(-5)).toEqual([regist, lock, value("730:0:0"), value("730:0:1"), unregist]);
+    expect((await urx(["output", "source", "get", "--output", "main"], at.listPort)).stdout).toMatch(/^output main: channel-1-2 \(observed/);
+    const json = JSON.parse((await urx(["output", "source", "set", "--output", "main", "--value", "mix-1", "--json"], at.listPort)).stdout);
+    expect(json.data.steps.map((step: { component: string; planned: string; outcome: string }) => `${step.component} ${step.planned} ${step.outcome}`)).toEqual(["left mix-1-left accepted", "right mix-1-right accepted"]);
+    // No model's source, split, a lane and a side are refused before any request.
     const before = at.requests.length;
-    // A MONITOR's own lanes are not among its sources a write takes.
-    expect(JSON.parse((await urx(["bus", "source", "set", "--bus", "monitor-1", "--side", "right", "--value", "monitor-1-left", "--json"], at.listPort)).stdout).error.code).toBe("unsupported_operation");
+    for (const [args, code] of [
+      [["--value", "channel-6"], "invalid_input"],
+      [["--value", "split"], "invalid_input"],
+      [["--value", "stereo-left"], "invalid_input"],
+      [["--side", "left", "--value", "stereo"], "invalid_input"],
+    ] as const) {
+      const run = await urx(["output", "source", "set", "--output", "main", ...args, "--json"], at.listPort);
+      expect(run.stdout === "" ? "invalid_input" : JSON.parse(run.stdout).error.code, args.join(" ")).toBe(code);
+    }
     expect(parameterRequests(at.requests.slice(before))).toEqual([]);
   });
 
+  it("name the side a source pair's read stopped at, in a get and a watch (F07-R-B, O12)", async () => {
+    for (const [side, key] of [["left", "730:0:0"], ["right", "730:0:1"]] as const) {
+      const at = await unit({ parameters: { "730:0:0": 256, "730:0:1": 257 }, readResponses: { [`/vd/parameters/${key}`]: 400 } });
+      const got = JSON.parse((await urx(["output", "source", "get", "--output", "main", "--json"], at.listPort)).stdout);
+      expect(got, side).toMatchObject({ data: { reading: null, failed_component: side }, error: { code: "device_rejected" } });
+      expect(parameterRequests(at.requests.slice(-2)).filter((line) => line.includes(" get ")), side).toEqual(side === "left" ? [get("730:0:0")] : [get("730:0:0"), get("730:0:1")]);
+      const watched = (await urx(["output", "source", "watch", "--output", "main", "--json"], at.listPort)).stdout.split("\n").filter((line) => line !== "").map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(watched.at(-1), side).toMatchObject({ type: "result", data: { reading: null, failed_component: side }, error: { code: "device_rejected" } });
+      await at.close();
+      peer = undefined;
+    }
+    const at = await unit({ parameters: { "730:0:0": 256, "730:0:1": 257 } });
+    expect(JSON.parse((await urx(["output", "source", "get", "--output", "main", "--json"], at.listPort)).stdout).data).toMatchObject({ reading: { value: "stereo" }, failed_component: null });
+  });
+
+  it("refuse LINE's source on URX22, and write a bus's pair with that bus's own list (F08-M-A, F07-R-B)", async () => {
+    const small = await unit({ model: "URX22" });
+    for (const args of [["--output", "line"], ["--output", "line", "--side", "left"]]) {
+      expect(JSON.parse((await urx(["output", "source", "get", ...args, "--json"], small.listPort)).stdout).error.code, args.join(" ")).toBe("unsupported_operation");
+    }
+    expect(parameterRequests(small.requests)).toEqual([]);
+    await small.close();
+    peer = undefined;
+    const at = await unit({ parameters: { "719:0:0": 4294967295, "720:0:0": 4294967295 } });
+    expect((await urx(["bus", "source", "get", "--bus", "monitor-1"], at.listPort)).stdout).toMatch(/^bus monitor-1: none \(observed/);
+    expect((await urx(["bus", "source", "get", "--bus", "monitor-1", "--side", "right"], at.listPort)).stdout).toMatch(/^bus monitor-1 right: none \(observed/);
+    expect((await urx(["bus", "source", "set", "--bus", "monitor-1", "--value", "monitor-2"], at.listPort)).stdout).toBe("bus monitor-1 left: monitor-2-left accepted\nbus monitor-1 right: monitor-2-right accepted\n");
+    const before = at.requests.length;
+    // A MONITOR takes no source of its own, and STREAMING only STEREO and MIX 1/2.
+    for (const [bus, source] of [["monitor-1", "monitor-1"], ["stream", "channel-1"], ["stream", "none"]] as const) {
+      expect(JSON.parse((await urx(["bus", "source", "set", "--bus", bus, "--value", source, "--json"], at.listPort)).stdout).error.code, `${bus} ${source}`).toBe("unsupported_operation");
+    }
+    expect(parameterRequests(at.requests.slice(before))).toEqual([]);
+    expect((await urx(["bus", "source", "set", "--bus", "stream", "--value", "mix-2"], at.listPort)).stdout).toBe("bus stream left: mix-2-left accepted\nbus stream right: mix-2-right accepted\n");
+  });
   it("write a GEQ band gain after reading the EQ type and the side's Limit, at the band's own address (F07-G-A)", async () => {
     const at = await unit({ parameters: { "590:0:0": 2, "894:0:0": 0, "655:0:0": 0 } });
     const set = await urx(["bus", "geq", "gain", "set", "--bus", "mix-1", "--side", "left", "--band", "1000", "--value", "3.3", "--json"], at.listPort);
@@ -1286,7 +1317,9 @@ describe("the oscillator, device, integration, panel, scene and recorder setting
     // The host's rate changes have a rate change's effects, said in full.
     expect(following).toContain("A rate change can interrupt audio and USB, and the processing available depends on the rate: a bus's Flex12 GEQ is available up to 48 kHz");
     expect(following).toContain("2 at 176.4 or 192 kHz, so a higher rate can lower its track count. A lower rate restores neither.\n");
-    expect((await urx(["recorder", "source", "set", "--track", "16", "--value", "none", "--dry-run"], at.listPort)).stdout).toMatch(/^track 16: would send none; nothing was sent \(dry run\)\nChanging a track's source can affect what is recorded; .+\.\n$/);
+    expect((await urx(["recorder", "source", "set", "--pair", "8", "--value", "none", "--dry-run"], at.listPort)).stdout).toMatch(
+      /^track pair 8 left: none would be sent; nothing was sent \(dry run\)\ntrack pair 8 right: none would be sent; nothing was sent \(dry run\)\nChanging a track's source can affect what is recorded; .+\.\n$/,
+    );
     // The JSON preview keeps its O13 fields, and a write's own result says nothing more.
     expect(Object.keys(JSON.parse((await urx(["device", "sample-rate", "set", "--value", "48000", "--dry-run", "--json"], at.listPort)).stdout).data)).toEqual(["mode", "device", "target", "requested", "planned", "outcome", "unverified"]);
     expect((await urx(["device", "sample-rate", "set", "--value", "48000"], at.listPort)).stdout).toBe("device sample-rate: 48000 Hz accepted\n");
@@ -1323,12 +1356,20 @@ describe("the oscillator, device, integration, panel, scene and recorder setting
     expect((await urx(["scene", "current", "get"], at.listPort)).stdout).toMatch(/^scene current: initial \(observed/);
     expect((await urx(["recorder", "state", "get"], at.listPort)).stdout).toMatch(/^recorder state: record-standby \(observed/);
     expect(JSON.parse((await urx(["recorder", "track-count", "get", "--json"], at.listPort)).stdout).data.reading).toMatchObject({ value: 16, state: "finite", unit: "tracks" });
-    expect((await urx(["recorder", "source", "set", "--track", "16", "--value", "channel-1"], at.listPort)).stdout).toBe("track 16: channel-1 accepted\n");
-    expect(at.requests.slice(-4)).toEqual(guarded(value("736:0:15")));
+    expect((await urx(["recorder", "source", "set", "--pair", "8", "--value", "channel-1"], at.listPort)).stdout).toBe("track pair 8 left: channel-1 accepted\ntrack pair 8 right: channel-1 accepted\n");
+    const [regist, lock, , unregist] = guarded(value("736:0:14"));
+    expect(at.requests.slice(-5)).toEqual([regist, lock, value("736:0:14"), value("736:0:15"), unregist]);
+    expect((await urx(["recorder", "source", "get", "--pair", "8"], at.listPort)).stdout).toMatch(/^track pair 8: channel-1 \(observed/);
+    expect((await urx(["recorder", "source", "get", "--track", "15"], at.listPort)).stdout).toMatch(/^track 15: channel-1 \(observed/);
     const before = at.requests.length;
     for (const [args, code] of [
-      [["recorder", "source", "set", "--track", "17", "--value", "channel-1"], "invalid_input"],
-      [["recorder", "source", "set", "--track", "1", "--value", "aux-left"], "invalid_input"],
+      [["recorder", "source", "set", "--pair", "9", "--value", "channel-1"], "invalid_input"],
+      [["recorder", "source", "set", "--pair", "1", "--value", "aux"], "invalid_input"],
+      [["recorder", "source", "get", "--pair", "1", "--track", "1"], "invalid_input"],
+      [["recorder", "source", "get"], "invalid_input"],
+      [["recorder", "source", "set", "--pair", "one", "--value", "stereo"], "invalid_input"],
+      [["output", "source", "get", "--output", "monitor"], "invalid_input"],
+      [["output", "source", "set", "--output", "phones-1", "--value", "stereo"], "unsupported_operation"],
     ] as const) {
       expect(JSON.parse((await urx([...args, "--json"], at.listPort)).stdout).error.code, args.join(" ")).toBe(code);
     }

@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { renderHelp } from "./cli/help.js";
 import { parse } from "./cli/parse.js";
 import { SETTING_BINDINGS, settingCommandOf } from "./cli/settings.js";
-import { effectValueRuleOf, isSupported, routingHelp, isSupportedSetting, parseValue, sameValue, settingValueHelp, valueJson, valueRuleOf, valueText } from "./values.js";
+import { effectValueRuleOf, isSupported, isSupportedSetting, pairDestinations, pairRuleOf, parseValue, sameValue, settingValueHelp, valueJson, valueRuleOf, valueText } from "./values.js";
 
 const rule = (id: keyof typeof BASIC_RULES) => {
   const value = (BASIC_RULES[id] as { value: unknown }).value;
@@ -443,14 +443,20 @@ describe("the output EQ, delay, MONITOR, PHONES and CUE settings (F07, F08)", ()
 });
 
 describe("the routing sources and GEQ gain (F07-R, F08-M, F07-G)", () => {
-  it("write each output's and bus's source help, a read's tokens by model and a write's list", () => {
-    const output = settingValueHelp("output.source").value;
-    expect(output).toMatch(/^On main, usb-main-a, usb-main-b, usb-main-c and usb-sub, one of none, stereo-left, .* on every model; channel-3-left and channel-3-right on URX22; channel-3, channel-4, channel-11-left and channel-11-right on URX44 and URX44V\. A write takes only none, stereo-left, .*channel-9-right on every model; channel-3-left and channel-3-right on URX22; channel-3, channel-4, channel-11-left and channel-11-right on URX44 and URX44V; another of these is refused as unsupported; on line, /);
-    // LINE is on URX44 and URX44V only, so its reads and writes name only those models.
-    expect(output).toMatch(/; on line, one of none, [^.]* on URX44 and URX44V\. A write takes only [^;]* on URX44 and URX44V; another/);
-    // Each MONITOR's write list leaves out its own lanes, so the two are given apart.
-    expect(settingValueHelp("bus.source").value).toMatch(/^On stream, one of none, .*; on monitor-1, one of none, .* A write takes only none, [^;]*monitor-2-right, channel-1, [^;]*; .*; on monitor-2, one of none, .* A write takes only none, [^;]*monitor-1-right, channel-1, /);
+  it("write each output's and bus's source pair help, the outputs and buses alike named together, and say what a read gives (F07-R-B)", () => {
+    const output = settingValueHelp("output.source-pair").value;
+    expect(output).toMatch(/^One source for both sides, written left then right: /);
+    expect(output).toContain("A write takes on main, usb-main-a, usb-main-b, usb-main-c and usb-sub: none, stereo, stream, mix-1, mix-2, monitor-1, monitor-2, channel-1, channel-2, channel-1-2, channel-3, channel-5, channel-7 and channel-9 on URX22; ");
+    // LINE is on URX44 and URX44V only.
+    expect(output).toMatch(/; on line: [^;]* on URX44 and URX44V; another source is refused as unsupported/);
+    // STREAMING takes STEREO and MIX 1/2; each MONITOR every source but itself, so the two are given apart.
+    const bus = settingValueHelp("bus.source-pair").value;
+    expect(bus).toContain("on stream: stereo, mix-1 and mix-2 on every model; ");
+    expect(bus).toMatch(/on monitor-1: none, stereo, stream, mix-1, mix-2, monitor-2, channel-1, /);
+    expect(bus).toMatch(/on monitor-2: none, stereo, stream, mix-1, mix-2, monitor-1, channel-1, /);
+    expect(output).toMatch(/A read gives split where the two sides form no source in order$/);
     expect(renderHelp(["output", "source", "get"], "one-shot")).toContain("main, usb-main-a, usb-main-b, usb-main-c and usb-sub on every model; line on URX44 and URX44V;");
+    expect(renderHelp(["output", "source", "set"], "one-shot")).toContain("One source for both sides, written left then right");
   });
 
   it("write the GEQ gain help from the Limits, and STEREO's one writable band on set only (F07-G-A)", () => {
@@ -515,74 +521,71 @@ describe("the oscillator, device, integration, panel, scene and recorder setting
     expect(renderHelp(["device", "time-zone-index", "set"], "one-shot")).toContain("A whole number from 0 to 153, as ASCII digits only (leading zeros allowed), with no sign or decimal point\n");
   });
 
-  it("take an optional --side where a bus has none, and --track on the recorder source", () => {
+  it("take an optional --side where a bus has none, and a source pair's --side or --track on a read only (F07-R-B)", () => {
     expect(parse(["oscillator", "assign", "get", "--bus", "fx-1"], "one-shot").kind).toBe("command");
     expect(parse(["channel", "source", "get", "--channel", "1"], "one-shot").kind).toBe("command");
     expect(parse(["bus", "geq", "on", "get", "--bus", "stereo"], "one-shot").kind).toBe("error");
-    expect(renderHelp(["recorder", "source", "get"], "one-shot")).toContain("--track <n>           The recorder track: 1 to 16, whatever the track count\n");
+    expect(renderHelp(["recorder", "source", "get"], "one-shot")).toContain("--pair <n>            The recorder track pair: 1 to 8, pair p being tracks 2p-1 and 2p, whatever the track count\n");
+    expect(renderHelp(["recorder", "source", "get"], "one-shot")).toContain("--track <n>           Read this track's source alone instead of a pair: the recorder track: 1 to 16, whatever the track count; give --pair or --track\n");
+    expect(renderHelp(["output", "source", "get"], "one-shot")).toContain("--side left|right     Read this side's source alone instead of the pair; a write takes no side\n");
+    for (const [path, target] of [
+      [["output", "source"], ["--output", "main"]],
+      [["bus", "source"], ["--bus", "stream"]],
+      [["recorder", "source"], ["--pair", "1"]],
+    ] as const) {
+      expect(parse([...path, "get", ...target], "one-shot").kind, path.join(" ")).toBe("command");
+      expect(parse([...path, "watch", ...target], "one-shot").kind, path.join(" ")).toBe("command");
+      expect(parse([...path, "set", ...target, "--value", "stereo"], "one-shot").kind, path.join(" ")).toBe("command");
+    }
+    expect(parse(["output", "source", "get", "--output", "main", "--side", "left"], "one-shot").kind).toBe("command");
+    expect(parse(["recorder", "source", "watch", "--track", "3"], "one-shot").kind).toBe("command");
+    // A write names no side or track.
+    expect(parse(["output", "source", "set", "--output", "main", "--side", "left", "--value", "stereo"], "one-shot").kind).toBe("error");
+    expect(parse(["bus", "source", "set", "--bus", "stream", "--side", "left", "--value", "stereo"], "one-shot").kind).toBe("error");
+    expect(parse(["recorder", "source", "set", "--track", "3", "--value", "stereo"], "one-shot").kind).toBe("error");
   });
 });
 
-describe("the routing source help against urx-device (F07-R-A, F08-M-A)", () => {
-  it("names, for each output or bus, model and side, exactly the sources urx-device writes", async () => {
+describe("the source pair help against urx-device (F07-R-B)", () => {
+  it("names, for each destination and model, exactly the pairs urx-device writes there", async () => {
     const { previewSetting } = await import("@urx/device-control/operations");
-    const { MODELS: models, settingDefinitions: definitions } = await import("@urx/device-control/catalog");
-    for (const [setting, key] of [["output.source", "output"], ["bus.source", "bus"]] as const) {
-      const rule = definitions[setting].rule as unknown as {
-        readonly value?: { readonly known: readonly string[] };
-        readonly address: Readonly<Record<string, { readonly models?: readonly string[]; readonly value?: Parameters<typeof routingHelp>[0] }>>;
-      };
-      for (const [address, entry] of Object.entries(rule.address)) {
-        const own = (entry.value ?? rule.value) as Parameters<typeof routingHelp>[0];
-        const help = routingHelp(own, (entry.models ?? models) as never);
-        const writes = help.slice(help.indexOf("A write takes only ") + "A write takes only ".length);
+    const { MODELS: models } = await import("@urx/device-control/catalog");
+    for (const setting of ["output.source-pair", "bus.source-pair", "recorder.source-pair"] as const) {
+      const rule = pairRuleOf(setting) as NonNullable<ReturnType<typeof pairRuleOf>>;
+      const help = settingValueHelp(setting).value;
+      const writes = help.slice(help.indexOf("A write takes ") + "A write takes ".length, help.indexOf("; another source is refused"));
+      // "on KEYS: a, b and c on M1 and M2; d on M3; on KEYS: …", a recorder's keys "track pair 1, 2 … and 8".
+      const segments = writes.split(/; (?=on )/).map((segment) => {
+        const colon = segment.indexOf(": ");
+        const keys = segment.slice("on ".length, colon);
+        const groups = segment
+          .slice(colon + 2)
+          .split("; ")
+          .map((group) => {
+            const at = group.lastIndexOf(" on ");
+            return { tokens: group.slice(0, at).split(/, | and /), on: group.slice(at + " on ".length).split(/, | and /) };
+          });
+        return { keys: keys.replace(/^track pair /, "").split(/, | and /), groups };
+      });
+      for (const { key, target, models: present } of pairDestinations(rule)) {
+        const segment = segments.find((each) => each.keys.includes(key));
+        expect(segment, `${setting} ${key}`).toBeDefined();
         for (const model of models) {
-          for (const side of ["left", "right"] as const) {
-            for (const token of own.known) {
-              // The help names a write as a token in a group that names this model or every model: "a, b and c on M1 and M2".
-              const named = writes.split("; ").some((group) => {
-                const at = group.lastIndexOf(" on ");
-                const tokens = group.slice(0, at).split(/, | and /);
-                const on = group.slice(at + " on ".length).replace(/; another.*$/, "").split(/, | and /);
-                return tokens.includes(token) && (on.includes("every model") || on.includes(model));
-              });
-              let accepted = true;
+          for (const pair of rule.value.byModel[model] ?? []) {
+            let accepted = present.includes(model);
+            if (accepted) {
               try {
-                previewSetting(model, setting as never, { [key]: address, side } as never, token as never);
+                previewSetting(model, setting as never, target as never, pair.token as never);
               } catch {
                 accepted = false;
               }
-              expect(named, `${setting} ${address} ${side} ${token} on ${model}`).toBe(accepted);
             }
+            const named = (segment?.groups ?? []).some((group) => group.tokens.includes(pair.token) && (group.on.includes("every model") || group.on.includes(model)));
+            expect(named, `${setting} ${key} ${pair.token} on ${model}`).toBe(accepted);
           }
         }
       }
-    }
-  });
-});
-
-describe("the recorder source help against urx-device (F16-R-A)", () => {
-  it("names, for each model, exactly the sources urx-device writes to a track, on the models the recorder is on", async () => {
-    const { previewSetting } = await import("@urx/device-control/operations");
-    const { MODELS: models, settingDefinitions: definitions } = await import("@urx/device-control/catalog");
-    const rule = (definitions["recorder.source"].rule as unknown as { readonly value: Parameters<typeof routingHelp>[0] }).value;
-    const help = settingValueHelp("recorder.source").value;
-    expect(help).not.toContain("URX22");
-    const writes = help.slice(help.indexOf("A write takes only ") + "A write takes only ".length);
-    for (const model of models) {
-      for (const token of rule.known) {
-        const named = writes.split("; ").some((group) => {
-          const at = group.lastIndexOf(" on ");
-          return group.slice(0, at).split(/, | and /).includes(token) && group.slice(at + " on ".length).split(/, | and /).some((each) => each === "every model" || each === model);
-        });
-        let accepted = true;
-        try {
-          previewSetting(model, "recorder.source", { track: 1 }, token as never);
-        } catch {
-          accepted = false;
-        }
-        expect(named, `${token} on ${model}`).toBe(accepted);
-      }
+      expect(help).toContain("A read gives split where the two sides form no source in order");
     }
   });
 });

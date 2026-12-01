@@ -16,8 +16,10 @@ import {
   type InsertParameterRule,
   type Model,
   type SettingId,
+  type SourcePairRule,
   type ValueRule,
 } from "@urx/device-control/catalog";
+import { previewSetting } from "@urx/device-control/operations";
 import { escapeForDisplay } from "./escape.js";
 
 /** The O6 state a named special value stands for. */
@@ -27,16 +29,20 @@ const SENTINEL_STATES: Readonly<Record<string, string>> = {
   thru: "thru",
 };
 
+/** A value rule of a setting: one of urx-device's value rules, or a source pair's (F07-R-B). */
+export type SettingValueRule = ValueRule | SourcePairRule;
+
 /** The rule kinds this CLI reads and shows; others are bound with their settings. */
 type Supported =
   | Extract<ValueRule, { kind: "switch" | "choice" | "grid" | "stops" | "text-index" | "port-choice" | "selector" | "name" | "numeric-set" | "flag" | "stereo-selection" }>
-  | ContextStopsRule;
+  | ContextStopsRule
+  | SourcePairRule;
 
 type Selector = Extract<ValueRule, { kind: "selector" }>;
 
-const SUPPORTED: ReadonlySet<string> = new Set(["switch", "choice", "grid", "stops", "text-index", "port-choice", "selector", "name", "context-stops", "numeric-set", "flag", "stereo-selection"]);
+const SUPPORTED: ReadonlySet<string> = new Set(["switch", "choice", "grid", "stops", "text-index", "port-choice", "selector", "name", "context-stops", "numeric-set", "flag", "stereo-selection", "source-pair"]);
 
-export function isSupported(rule: ValueRule | ContextStopsRule | undefined): rule is Supported {
+export function isSupported(rule: ValueRule | ContextStopsRule | SourcePairRule | undefined): rule is Supported {
   return rule !== undefined && SUPPORTED.has(rule.kind);
 }
 
@@ -46,6 +52,7 @@ export function isSupported(rule: ValueRule | ContextStopsRule | undefined): rul
  */
 type DefinedRule =
   | ValueRule
+  | SourcePairRule
   | { readonly kind: "by-band"; readonly rules: { readonly [band: string]: ValueRule | undefined } }
   | { readonly kind: "by-kind"; readonly rules: { readonly [kind: string]: ValueRule | undefined } };
 
@@ -87,7 +94,7 @@ function geqGainRuleOf(setting: SettingId): ValueRule | undefined {
  * that address has a rule of its own (F06-F, F07-R, F08-M); otherwise the
  * setting's own.
  */
-export function addressRuleOf(setting: SettingId, key: string | undefined): ValueRule | undefined {
+export function addressRuleOf(setting: SettingId, key: string | undefined): SettingValueRule | undefined {
   const address = (settingDefinitions[setting].rule as { readonly address?: Readonly<Record<string, { readonly value?: ValueRule } | undefined>> }).address ?? {};
   const own = key !== undefined && Object.hasOwn(address, key) ? address[key]?.value : undefined;
   const shared = definedRuleOf(setting);
@@ -104,7 +111,7 @@ export function bandsOf(setting: SettingId): readonly string[] | undefined {
  * band without the setting has none, and urx-device refuses it as
  * unsupported without device access.
  */
-export function valueRuleOf(setting: SettingId, band?: string): ValueRule | undefined {
+export function valueRuleOf(setting: SettingId, band?: string): SettingValueRule | undefined {
   const rule = definedRuleOf(setting);
   if (rule?.kind === "by-kind") return kindsSelector(rule.rules);
   if (rule?.kind !== "by-band") return rule;
@@ -164,6 +171,9 @@ export function parseValue(rule: Supported, text: string): unknown {
     case "stereo-selection":
       // A fixed stereo channel and side as its token: urx-device maps it on the model, or refuses it (F13-L).
       return text;
+    case "source-pair":
+      // A pair some model has (F07-R-B): urx-device then refuses one this model or destination lacks. No write takes split.
+      return rule.known.includes(text) ? text : undefined;
     case "flag":
       // A read-only integer flag (F12-I): no command writes it.
       return undefined;
@@ -202,7 +212,7 @@ export interface NumericJson {
  * O6 numbers otherwise (a preset number with no unit).
  */
 export function valueJson(rule: Supported, value: unknown): unknown {
-  if (rule.kind === "switch" || rule.kind === "flag" || rule.kind === "choice" || rule.kind === "port-choice" || rule.kind === "selector" || rule.kind === "stereo-selection") return value;
+  if (rule.kind === "switch" || rule.kind === "flag" || rule.kind === "choice" || rule.kind === "port-choice" || rule.kind === "selector" || rule.kind === "stereo-selection" || rule.kind === "source-pair") return value;
   if (rule.kind === "name") return typeof value === "string" ? value : nameReadingJson(value as ChannelName);
   if (typeof value === "string") return { value: null, state: SENTINEL_STATES[value] ?? value, unit: rule.unit } satisfies NumericJson;
   if (isDecimalValue(value)) return { value: rawNumber(value.decimal), state: "finite", unit: rule.unit } satisfies NumericJson;
@@ -236,7 +246,7 @@ export const quoted = (text: string): string => `"${escapeForDisplay(text.replac
 /** `value` for a person: on/off, the choice or source, a quoted name, or the number with its unit; a special value as its name. */
 export function valueText(rule: Supported, value: unknown): string {
   if (rule.kind === "switch" || rule.kind === "flag") return value === true ? "on" : "off";
-  if (rule.kind === "choice" || rule.kind === "port-choice" || rule.kind === "selector" || rule.kind === "stereo-selection") return String(value);
+  if (rule.kind === "choice" || rule.kind === "port-choice" || rule.kind === "selector" || rule.kind === "stereo-selection" || rule.kind === "source-pair") return String(value);
   if (rule.kind === "name") {
     if (typeof value === "string") return quoted(value);
     const name = value as ChannelName;
@@ -305,6 +315,11 @@ export function ruleHelp(rule: Supported): { readonly value: string; readonly pl
       };
     case "selector":
       return { value: selectorHelp(rule), placeholder: tokensPlaceholder(selectorTokens(rule)) };
+    case "source-pair":
+      return {
+        value: "One source for both sides, written left then right: a bus's left and right, a mono channel on both sides, a fixed stereo channel by its first number, or a mono pair in order (channel-N-M)",
+        placeholder: "<source>",
+      };
     case "stereo-selection": {
       const byModel = MODELS.map((model) => `${STEREO_CHANNELS[model].join(", ")} on ${model}`);
       return {
@@ -403,9 +418,83 @@ function limitsHelp(rule: Selector): string {
   return groups.length === 0 ? "" : `; limits from the definitions, not checked before a write: ${groups.map(({ text, tokens }) => `${all(tokens)} ${text}`).join("; ")}`;
 }
 
+/** A source pair setting's rule (F07-R-B): its destinations, an output's or a bus's sides or the recorder's tracks, and its pairs. */
+interface PairSettingRule {
+  readonly target: "output-pair" | "bus-pair" | "track-pair";
+  readonly sides?: { readonly address: Readonly<Record<string, { readonly models?: readonly Model[] }>> };
+  readonly tracks?: { readonly tracks: number; readonly models: readonly Model[] };
+  readonly value: SourcePairRule;
+}
+
+/** A source pair setting's rule, or undefined for another setting. */
+export function pairRuleOf(setting: SettingId): PairSettingRule | undefined {
+  const rule = settingDefinitions[setting].rule as { readonly target: string; readonly value?: { readonly kind?: string } };
+  return rule.value?.kind === "source-pair" ? (rule as unknown as PairSettingRule) : undefined;
+}
+
+/**
+ * The destinations of a source pair setting (F07-R-B), each with its target
+ * and the models it is on: an output or a bus by its token, a recorder track
+ * pair by its number.
+ */
+export function pairDestinations(rule: PairSettingRule): readonly { readonly key: string; readonly target: object; readonly models: readonly Model[] }[] {
+  if (rule.target === "track-pair") {
+    const tracks = rule.tracks as NonNullable<PairSettingRule["tracks"]>;
+    return Array.from({ length: Math.floor(tracks.tracks / 2) }, (_, index) => ({ key: String(index + 1), target: { pair: index + 1 }, models: tracks.models }));
+  }
+  const field = rule.target === "output-pair" ? "output" : "bus";
+  // An output a model lacks (LINE on URX22) names the models it is on.
+  return Object.entries((rule.sides as NonNullable<PairSettingRule["sides"]>).address).map(([key, entry]) => ({ key, target: { [field]: key }, models: entry.models ?? MODELS }));
+}
+
+/** The pairs a write of `setting` takes at `target` on `model`, in the model's order: those urx-device plans without traffic. */
+export function writablePairs(setting: SettingId, model: Model, target: object): readonly string[] {
+  const pairs = (pairRuleOf(setting) as PairSettingRule).value.byModel[model] as readonly { readonly token: string }[];
+  return pairs
+    .map((pair) => pair.token)
+    .filter((token) => {
+      try {
+        previewSetting(model, setting as never, target as never, token as never);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+}
+
+/**
+ * A source pair setting's value help (F07-R-B): one source for both sides,
+ * the pairs a write takes at each destination by model, destinations alike
+ * named together, and what a read gives besides.
+ */
+function pairValueHelp(setting: SettingId, rule: PairSettingRule): { readonly value: string; readonly placeholder: string } {
+  const groups: { readonly text: string; readonly keys: string[] }[] = [];
+  for (const { key, target, models } of pairDestinations(rule)) {
+    const byModel: { readonly models: Model[]; readonly tokens: readonly string[] }[] = [];
+    for (const model of models) {
+      const tokens = writablePairs(setting, model, target);
+      const same = byModel.find((each) => each.tokens.length === tokens.length && each.tokens.every((token, index) => token === tokens[index]));
+      if (same === undefined) byModel.push({ models: [model], tokens });
+      else same.models.push(model);
+    }
+    const text = byModel.map(({ models: on, tokens }) => `${all(tokens)} on ${on.length === MODELS.length ? "every model" : all(on)}`).join("; ");
+    const group = groups.find((each) => each.text === text);
+    if (group === undefined) groups.push({ text, keys: [key] });
+    else group.keys.push(key);
+  }
+  // A recorder's pairs by their numbers.
+  const where = (keys: readonly string[]) => `${rule.target === "track-pair" ? "track pair " : ""}${all(keys)}`;
+  return {
+    value: `${ruleHelp(rule.value).value}. A write takes ${groups.map(({ text, keys }) => `on ${where(keys)}: ${text}`).join("; ")}; another source is refused as unsupported. A read gives ${rule.value.split} where the two sides form no source in order`,
+    placeholder: "<source>",
+  };
+}
+
 /** The help of a setting's value: one rule's, each band's with the bands that lack it named, or each kind of channel's. */
 export function settingValueHelp(setting: SettingId): { readonly value: string; readonly placeholder: string } {
   if (effectsOf(setting) !== undefined) return effectValueHelp(setting);
+  const pair = pairRuleOf(setting);
+  if (pair !== undefined) return pairValueHelp(setting, pair);
   const rule = definedRuleOf(setting);
   const geq = geqRuleOf(setting);
   if (geq !== undefined) {
@@ -487,7 +576,7 @@ export function insertRuleOfSetting(setting: SettingId): InsertParameterRule | u
  * parameter's (Insert-FX or FX return), its band's, its bus's or output's, or
  * the setting's.
  */
-export function targetRuleOf(setting: SettingId, target: object): Supported | ValueRule | undefined {
+export function targetRuleOf(setting: SettingId, target: object): Supported | SettingValueRule | undefined {
   const named = target as { readonly band?: string; readonly bus?: string; readonly output?: string; readonly effect?: string; readonly parameter?: string };
   if (named.parameter !== undefined) return effectValueRuleOf(setting, named.effect, named.parameter);
   if (named.band !== undefined) return valueRuleOf(setting, named.band);

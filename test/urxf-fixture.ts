@@ -105,6 +105,13 @@ const put = (params: Stored, paramId: number, x: number, y: number, value: numbe
 /** The values `params` holds, by the device address each was stored for: a unit whose state is the file's. */
 export const deviceValuesOf = (params: Stored): Record<string, number | string> => Object.fromEntries(ADDRESSES.get(params) ?? []);
 
+/** The side or track setting whose addresses hold each half of a source pair (F07-R-B). */
+const PAIR_SIDES: Readonly<Record<string, string>> = {
+  "output.source-pair": "output.source",
+  "bus.source-pair": "bus.source",
+  "recorder.source-pair": "recorder.source",
+};
+
 /**
  * A CURRENT chunk's parameters for `model`: a stored value that decodes and
  * that the setting would write at every included setting's address, the GEQ
@@ -114,7 +121,8 @@ export const deviceValuesOf = (params: Stored): Record<string, number | string> 
 export function currentOf(model: Model, overrides: Readonly<Record<string, number | string>> = {}): Stored {
   const params: Stored = new Map();
   for (const { settings } of PHASES) {
-    for (const setting of settings) {
+    // A source pair's halves are its sides' or tracks' own addresses, stored one value each (F07-R-B).
+    for (const setting of settings.map((each) => PAIR_SIDES[each] ?? each)) {
       if (setting === "bus.fx.parameter" || setting === "bus.geq.gain") continue;
       const rule = (settingDefinitions as Record<string, { rule?: Rule }>)[setting]?.rule;
       const locate = (settingHandlers as unknown as Record<string, { locate?: Locate }>)[setting]?.locate;

@@ -229,6 +229,17 @@ export class AddonTransport implements Transport {
   }
 
   /**
+   * The addon connection this adapter sends over, the one object every
+   * adapter of that connection gives: the console makes an adapter for each
+   * command over its one connection, and urx-device queues the reads and
+   * writes of one source pair, and the writes of one Recall Safe row, per
+   * connection (F07-R-B).
+   */
+  get connection(): object {
+    return this.#connection;
+  }
+
+  /**
    * Resolves after `ms` milliseconds on Node's timer, sending nothing: the
    * bound of a settings application's wait for the unit's announcement of a
    * prerequisite it wrote (K36-9). The timer runs on a monotonic clock.

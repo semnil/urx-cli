@@ -214,6 +214,8 @@ export class ApplyCommand {
         planned: present(step.setting, step.target, step.planned),
         outcome: step.outcome,
         error: step.error === null ? null : failure(step.error as CauseCode),
+        // A source pair's two halves, each as sent or not and accepted or not (F07-R-B, O11).
+        ...(step.steps === undefined ? {} : { steps: step.steps.map(({ component, requested, planned, outcome }) => ({ component, requested, planned, outcome: dryRun ? "not_sent" : outcome })) }),
       })),
       // Null where no complete plan was built; the whole list otherwise, kept whatever happened after.
       omissions: plan === null ? null : plan.omissions.map(({ setting, target, component, reason }) => ({ setting, target, component, reason })),
@@ -223,6 +225,15 @@ export class ApplyCommand {
   }
 
   *#human(plan: CurrentPlan, steps: readonly StepResult[], error: ResultError | null): Generator<string> {
+    // What became of a write of `value` (O11), a whole step's or a source pair's half's.
+    const said = (value: string, outcome: string, asked: string) =>
+      outcome === "accepted"
+        ? `${value} accepted${asked}`
+        : outcome === "rejected"
+          ? `${value} rejected by the device${asked}`
+          : outcome === "uncertain"
+            ? `whether the device received and accepted ${value} is unknown${asked}`
+            : `${value} not sent${asked}`;
     const model = (this.device as VerifiedDevice).model;
     // The steps the application began, in plan order; a dry run previewed each one before them that has no error.
     const reached = this.#applied?.reached ?? 0;
@@ -233,16 +244,19 @@ export class ApplyCommand {
       const label = step.component === null ? settingLabel(step.setting, step.target) : `${settingLabel(step.setting, step.target)} ${step.component}`;
       const asked = step.planned === null || sameValue(step.requested, step.planned) ? "" : ` (requested ${shown(step.setting, step.target, step.requested)})`;
       const value = shown(step.setting, step.target, step.planned ?? step.requested);
+      // A source pair's halves, each its own line, as a write of it on its own shows them (F07-R-B, O11).
+      const halves = step.steps;
+      if (halves !== undefined && !(this.dryRun && (step.error !== null || index >= reached))) {
+        for (const half of halves) yield this.dryRun ? `${label} ${half.component}: would send ${half.planned}\n` : `${label} ${half.component}: ${said(half.planned, half.outcome, "")}\n`;
+        continue;
+      }
       if (this.dryRun && step.error !== null) yield `${label}: the preview of ${value} failed (${step.error})${asked}\n`;
       else if (this.dryRun && index >= reached) yield `${label}: ${value} not checked; the preview stopped before it${asked}\n`;
       else if (this.dryRun) {
         // A value whose conversion waits on an earlier unsent write is shown as requested (O13).
         yield `${label}: would send ${value}${asked}${step.planned === null ? "; the value to send depends on a write not sent" : ""}\n`;
         for (const code of step.unverified) yield `${label}: unverified (${code}, step ${index + 1}): ${UNVERIFIED}\n`;
-      } else if (step.outcome === "accepted") yield `${label}: ${value} accepted${asked}\n`;
-      else if (step.outcome === "rejected") yield `${label}: ${value} rejected by the device${asked}\n`;
-      else if (step.outcome === "uncertain") yield `${label}: whether the device received and accepted ${value} is unknown${asked}\n`;
-      else yield `${label}: ${value} not sent${asked}\n`;
+      } else yield `${label}: ${said(value, step.outcome, asked)}\n`;
     }
     for (const omission of plan.omissions) yield `${settingLabel(omission.setting, omission.target)}${omission.component === null ? "" : ` ${omission.component}`}: not applied (${omission.reason})\n`;
     const count = (outcome: string) => steps.filter((step) => step.outcome === outcome).length;
@@ -259,8 +273,10 @@ export class ApplyCommand {
    */
   exit(error: ResultError): number {
     const steps = this.#applied?.steps ?? [];
-    // Every step accepted is no partial success: a later failure, such as a release, keeps its own code.
-    if (error.code !== "interrupted" && steps.some((step) => step.outcome === "accepted") && steps.some((step) => step.outcome !== "accepted")) return EXIT.partial;
+    // Every step accepted is no partial success: a later failure, such as a release, keeps its own code. A source pair's
+    // half the unit accepted is an accepted write, though its other half failed (F07-R-B, O11).
+    const accepted = steps.some((step) => step.outcome === "accepted" || (step.steps ?? []).some((half) => half.outcome === "accepted"));
+    if (error.code !== "interrupted" && accepted && steps.some((step) => step.outcome !== "accepted")) return EXIT.partial;
     if (steps.some((step) => step.outcome === "uncertain")) return error.code === "interrupted" ? EXIT.interrupted : EXIT.uncertain;
     return baseExitCode(error.code);
   }

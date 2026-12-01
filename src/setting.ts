@@ -36,7 +36,22 @@ import type { AddonCheck } from "./native/addon.js";
 import { AddonTransport } from "./native/transport.js";
 import type { OutputFailure, OutputStream } from "./output.js";
 import { baseExitCode, EXIT, jsonLine, type CauseCode, type ResultError } from "./result.js";
-import { bandsOf, effectCandidateRules, effectValueRuleOf, fxRuleOfSetting, insertRuleOfSetting, isSupported, parseValue, quoted, sameValue, targetRuleOf, valueJson, valueRuleOf, valueText } from "./values.js";
+import {
+  bandsOf,
+  effectCandidateRules,
+  effectValueRuleOf,
+  fxRuleOfSetting,
+  insertRuleOfSetting,
+  isSupported,
+  pairRuleOf,
+  parseValue,
+  quoted,
+  sameValue,
+  targetRuleOf,
+  valueJson,
+  valueRuleOf,
+  valueText,
+} from "./values.js";
 import { Pause, WATCH_INTERVAL_MS, WatchOutput } from "./watch.js";
 
 export interface SettingIo {
@@ -79,6 +94,7 @@ type Target =
   | { readonly output: string }
   | { readonly output: string; readonly side: "left" | "right" }
   | { readonly track: number }
+  | { readonly pair: number }
   | { readonly bank: number; readonly knob: string }
   | { readonly channel: number; readonly item: string }
   | { readonly bus: string; readonly item: string }
@@ -101,6 +117,22 @@ export const alternatives = (words: readonly string[]): string => (words.length 
 /** The target the arguments name, or the refusal of the argument that names none. */
 function targetOf(request: SettingRequest): Target | ResultError {
   const { binding } = request;
+  // A source pair's destination (F07-R-B): an output or a bus its sides have, or a recorder track pair.
+  if (binding.target === "output-pair" || binding.target === "bus-pair") {
+    const name = binding.target === "output-pair" ? "output" : "bus";
+    const known = (settingDefinitions[binding.setting].rule as unknown as { readonly sides: { readonly known: readonly string[] } }).sides.known;
+    // The argument is required: the parser gave it.
+    const key = request.arguments.get(name) as string;
+    if (!known.includes(key)) return { code: "invalid_input", message: `--${name} takes ${alternatives(known)}.` };
+    return name === "output" ? { output: key } : { bus: key };
+  }
+  if (binding.target === "track-pair") {
+    // A read names a pair or, read alone, one track; both is neither.
+    if (request.arguments.has("track")) return { code: "invalid_input", message: `\`${[...binding.path, request.verb].join(" ")}\` takes --pair or --track, not both.` };
+    const pair = numberOf(request.arguments.get("pair"));
+    if (pair === undefined) return { code: "invalid_input", message: request.verb === "set" ? "--pair takes a recorder track pair number." : "--pair takes a recorder track pair number, or --track a track's." };
+    return { pair };
+  }
   if (binding.target === "input") {
     const input = numberOf(request.arguments.get("input"));
     if (input === undefined) return { code: "invalid_input", message: "--input takes an input jack number." };
@@ -232,6 +264,7 @@ const sourceTokensOf = (setting: SettingBinding["setting"]): readonly string[] =
 /** How a person reads a target: `input 1`, `source aux`, `channel 5 left`, `channel 1 band low`, `send channel-1 to mix-1`, `bus fx-1`, `bus stereo multi-band-comp attack band low`, `channel 1 item ch-level`. */
 export function targetText(target: Target): string {
   if ("input" in target) return `input ${target.input}`;
+  if ("pair" in target) return `track pair ${target.pair}`;
   if ("destination" in target) return `send ${target.source} to ${target.destination}`;
   // An effect parameter's holder, an FX return's or an Insert-FX holder's, then its band where it names one.
   if ("parameter" in target) {
@@ -249,7 +282,9 @@ export function targetText(target: Target): string {
 }
 
 /** A setting's command path for a person: the bound command's path, or the result-only identity (F18-R-A). */
-const LABELS: ReadonlyMap<string, string> = new Map(SETTING_BINDINGS.map((binding) => [binding.setting, binding.path.join(" ")]));
+const LABELS: ReadonlyMap<string, string> = new Map(
+  SETTING_BINDINGS.flatMap((binding) => [binding, ...(binding.sideRead === undefined ? [] : [binding.sideRead])]).map((binding) => [binding.setting, binding.path.join(" ")]),
+);
 
 /** How a person reads a setting at a target in a list: `channel fader (channel 1)`, or the path alone for a device-wide setting. */
 export function settingLabel(setting: string, target: object): string {
@@ -337,6 +372,8 @@ export class SettingCommand {
 
   /** `dryRun` is the command's own `--dry-run`, or a whole run's. */
   constructor(request: SettingRequest, dryRun = request.arguments.has("dry-run")) {
+    // A source pair's read of one side or track reads that alone (F07-R-B).
+    request = sideReadOf(request);
     const { binding, verb } = request;
     this.#request = request;
     this.binding = binding;
@@ -574,10 +611,12 @@ export class SettingCommand {
     const present = (value: unknown) => this.#present(value);
     const device = this.device;
     const base = { mode: dryRun ? "dry_run" : "execute", device: device === null ? null : { id: device.id, model: device.model }, target: this.#shown };
+    // A source pair's read is a composite one, its sides read left then right (F07-R-B, O12).
+    const pair = pairRuleOf(binding.setting) !== undefined;
     if (verb === "watch") {
       // The terminal result carries the counts and no value (O15); a composite setting, the component a failed read stopped at (O12).
       const omitted = this.#watching?.omitted ?? 0;
-      const data = { ...base, reading: null, omitted_total: { value: omitted }, ...(knob ? { failed_component: this.#failedComponent } : {}) };
+      const data = { ...base, reading: null, omitted_total: { value: omitted }, ...(knob || pair ? { failed_component: this.#failedComponent } : {}) };
       return { data, human: this.#watching === null ? null : `${where}: watch ended; omitted in total: ${omitted}\n` };
     }
     if (knob) {
@@ -590,11 +629,11 @@ export class SettingCommand {
     // A write of more than one required instance, as a MIX 1/2 name or color, is its steps in order (O11).
     if (verb === "set" && written?.steps !== undefined) {
       const shown = { json: present, text: (value: unknown) => valueText(rule as Parameters<typeof valueText>[0], value) };
-      return compositeWrite(base, binding.setting, dryRun, error, written.steps, this.#stepError, plan !== null, unverified, where, shown);
+      return compositeWrite(base, binding.setting, dryRun, error, written.steps, this.#stepError, plan !== null, unverified, where, shown, binding.effects);
     }
     if (verb === "get") {
       // A value read before a later failure, such as a failed close, is still the result's.
-      const data = { ...base, reading: reading === null ? null : readingJson(false, present, reading) };
+      const data = { ...base, reading: reading === null ? null : readingJson(false, present, reading), ...(pair ? { failed_component: this.#failedComponent } : {}) };
       const human = reading === null || !isSupported(rule) ? null : readingLines(false, rule, where, reading, "");
       return { data, human };
     }
@@ -723,6 +762,7 @@ function compositeWrite(
   unverified: readonly string[],
   where: string,
   shown: { readonly json: (value: unknown) => unknown; readonly text: (value: unknown) => string },
+  effects?: string,
 ): { data: Readonly<Record<string, unknown>>; human: string | null } {
   // A dry run that stopped before its verified plan, as at a locked Console Lock, could not have started a step.
   const previewed = dryRun && (error === null || verified);
@@ -746,7 +786,8 @@ function compositeWrite(
   const data = { ...base, steps: items, ...(dryRun ? { unverified: unverified.map((code) => ({ code, message: UNVERIFIED, step: null })) } : {}) };
   const said = (outcome: string) =>
     previewed ? "would be sent; nothing was sent (dry run)" : outcome === "accepted" ? "accepted" : outcome === "rejected" ? "rejected by the device" : outcome === "uncertain" ? "whether the device received and accepted it is unknown" : "not sent";
-  const human = items.length === 0 ? null : steps.map((step, i) => `${where} ${step.component}: ${shown.text(step.planned)} ${said(items[i]?.outcome as string)}\n`).join("");
+  // What the write can do beyond its value, as a single write's preview says it (F16-R-A).
+  const human = items.length === 0 ? null : `${steps.map((step, i) => `${where} ${step.component}: ${shown.text(step.planned)} ${said(items[i]?.outcome as string)}\n`).join("")}${previewed && effects !== undefined ? `${effects}.\n` : ""}`;
   return { data, human };
 }
 
@@ -799,6 +840,19 @@ const SEND_SOURCE = /^(channel|fx)-[1-9][0-9]*$/;
 const SEND_DESTINATION = /^(mix|fx)-[12]$/;
 
 /**
+ * The request a source pair's read with `--side` or `--track` stands for
+ * (F07-R-B): a read of that one side or track, by its read-only setting. A
+ * write, a read of the pair, and a recorder read naming both a pair and a
+ * track (which the pair's target refuses) stay as given.
+ */
+function sideReadOf(request: SettingRequest): SettingRequest {
+  const side = request.binding.sideRead;
+  if (side === undefined || request.verb === "set") return request;
+  const named = request.binding.target === "track-pair" ? request.arguments.has("track") && !request.arguments.has("pair") : request.arguments.has("side");
+  return named ? { ...request, binding: side } : request;
+}
+
+/**
  * Whether the shared rule has the target on no model, whatever its value: a
  * bus without the setting's address, a send with no route for the setting
  * from either kind of channel, an FX bus without the effect or an effect
@@ -817,6 +871,11 @@ function lacksEverywhere(binding: SettingBinding, target: Target): boolean {
     return bands === undefined || !Object.hasOwn(bands, target.band);
   }
   if ((binding.target === "output" || binding.target === "output-side") && "output" in target) return !Object.hasOwn(rule.address ?? {}, target.output);
+  // A source pair's output or bus that its sides have no address for (F07-R-B).
+  if (binding.target === "output-pair" || binding.target === "bus-pair") {
+    const sides = (settingDefinitions[binding.setting].rule as unknown as { readonly sides: { readonly address: object } }).sides.address;
+    return !Object.hasOwn(sides, (target as { readonly output?: string; readonly bus?: string }).output ?? (target as { readonly bus: string }).bus);
+  }
   if (binding.target === "bus-side-band" && "bus" in target) return !Object.hasOwn(rule.address ?? {}, target.bus);
   if (binding.target === "send" && "destination" in target) {
     if (!SEND_SOURCE.test(target.source) || !SEND_DESTINATION.test(target.destination)) return true;

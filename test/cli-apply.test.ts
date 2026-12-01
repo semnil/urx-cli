@@ -210,6 +210,29 @@ describe("a dry run (O13, W3)", () => {
     expect(lines.at(-2)).toMatch(/^settings apply: (\d+) writes, \1 checked, \d+ not applied; nothing was sent \(dry run\)$/);
   }, 60_000);
 
+  it("write each source pair a file holds as one source, both sides, and omit one whose sides form none (F07-R-B)", async () => {
+    // MAIN's two sides at STEREO's left lane: no source in order.
+    const params = currentOf("URX44", { "730:0:0": 256, "730:0:1": 256, "731:0:0": 256, "731:0:1": 257 });
+    const bytes = fileBytes(chunkBytes("CURRENT", params));
+    const at = await unit("URX44", deviceValuesOf(params));
+    const [result] = records((await urx(["settings", "apply", file(bytes), "--json", "--dry-run"], at.listPort)).stdout);
+    const omissions = result?.data.omissions as { setting: string; target: Record<string, string>; reason: string }[];
+    expect(omissions.filter((each) => each.setting === "output.source-pair" && each.target.output === "main")).toEqual([{ setting: "output.source-pair", target: { output: "main" }, component: null, reason: "outside_write_range" }]);
+    // One step a pair, its two halves each with its outcome (O11).
+    const steps = (result?.data.steps as { setting: string; target: Record<string, string>; component: string | null; planned: string; steps?: { component: string; planned: string; outcome: string }[] }[]).filter(
+      (step) => step.setting === "output.source-pair",
+    );
+    expect(steps.filter((step) => step.target.output === "main")).toEqual([]);
+    expect(steps.filter((step) => step.target.output === "line").map((step) => [step.component, step.planned, step.steps?.map((half) => `${half.component} ${half.planned} ${half.outcome}`)])).toEqual([
+      [null, "stereo", ["left stereo-left not_sent", "right stereo-right not_sent"]],
+    ]);
+    // No side or track is written on its own.
+    expect((result?.data.steps as { setting: string }[]).some((step) => ["output.source", "bus.source", "recorder.source"].includes(step.setting))).toBe(false);
+    const lines = (await urx(["settings", "apply", file(bytes), "--dry-run"], at.listPort)).stdout.split("\n");
+    expect(lines).toContain("output source (output main): not applied (outside_write_range)");
+    expect(lines.some((line) => line.startsWith("output source (output line) left: would send stereo-left"))).toBe(true);
+  }, 60_000);
+
   it("name each omitted Recall Safe column by its row and item, one line each", async () => {
     const params = currentOf("URX44");
     const bytes = fileBytes(chunkBytes("CURRENT", params));
@@ -356,6 +379,34 @@ describe("a failure partway (O11, E1)", () => {
       peer = undefined;
     }
   }, 120_000);
+
+  it("keep a source pair's left half accepted when its right half is refused, and stop there (F07-R-B, O11)", async () => {
+    const params = currentOf("URX44", { "730:0:0": 256, "730:0:1": 257 });
+    const bytes = fileBytes(chunkBytes("CURRENT", params));
+    const at = await unit("URX44", deviceValuesOf(params), { writeResponses: { "/vd/parameters/730:0:1": 400 } });
+    const run = await urx(["settings", "apply", file(bytes), "--json"], at.listPort);
+    expect(run.exit).toBe(6);
+    const [result] = records(run.stdout);
+    expect(result?.error?.code).toBe("device_rejected");
+    const steps = result?.data.steps as { setting: string; target: Record<string, string>; outcome: string; steps?: { component: string; outcome: string }[] }[];
+    const main = steps.findIndex((step) => step.setting === "output.source-pair" && step.target.output === "main");
+    expect(steps[main]).toMatchObject({ outcome: "rejected", steps: [{ component: "left", outcome: "accepted" }, { component: "right", outcome: "rejected" }] });
+    expect(steps.slice(main + 1).every((step) => step.outcome === "not_sent")).toBe(true);
+    await at.close();
+    peer = undefined;
+    const human = await unit("URX44", deviceValuesOf(params), { writeResponses: { "/vd/parameters/730:0:1": 400 } });
+    const lines = (await urx(["settings", "apply", file(bytes)], human.listPort)).stdout.split("\n");
+    expect(lines).toContain("output source (output main) left: stereo-left accepted");
+    expect(lines).toContain("output source (output main) right: stereo-right rejected by the device");
+    await human.close();
+    peer = undefined;
+    // A refused left half sends no right half.
+    const left = await unit("URX44", deviceValuesOf(params), { writeResponses: { "/vd/parameters/730:0:0": 400 } });
+    const refused = (await urx(["settings", "apply", file(bytes)], left.listPort)).stdout.split("\n");
+    expect(refused).toContain("output source (output main) left: stereo-left rejected by the device");
+    expect(refused).toContain("output source (output main) right: stereo-right not sent");
+    expect(writesOf(left.requests).some((request) => request.includes("730:0:1"))).toBe(false);
+  }, 60_000);
 
   it("stop the writes not yet sent at a rate notification other than the file's, and keep the accepted ones (L5)", async () => {
     const params = currentOf("URX44");
