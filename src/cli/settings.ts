@@ -581,7 +581,7 @@ export function trackHelp(setting: SettingId): string {
 
 /** A recorder track pair's help (F07-R-B): its numbers and the tracks each one is. */
 export function trackPairHelp(setting: SettingId): string {
-  const tracks = (settingDefinitions[setting].rule as { readonly tracks?: { readonly tracks?: number } }).tracks?.tracks ?? 0;
+  const tracks = (settingDefinitions[setting].rule as unknown as { readonly tracks: { readonly tracks: number } }).tracks.tracks;
   return `The recorder track pair: 1 to ${Math.floor(tracks / 2)}, pair p being tracks 2p-1 and 2p, whatever the track count`;
 }
 

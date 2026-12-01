@@ -398,6 +398,14 @@ describe("a failure partway (O11, E1)", () => {
     const lines = (await urx(["settings", "apply", file(bytes)], human.listPort)).stdout.split("\n");
     expect(lines).toContain("output source (output main) left: stereo-left accepted");
     expect(lines).toContain("output source (output main) right: stereo-right rejected by the device");
+    await human.close();
+    peer = undefined;
+    // A refused left half sends no right half.
+    const left = await unit("URX44", deviceValuesOf(params), { writeResponses: { "/vd/parameters/730:0:0": 400 } });
+    const refused = (await urx(["settings", "apply", file(bytes)], left.listPort)).stdout.split("\n");
+    expect(refused).toContain("output source (output main) left: stereo-left rejected by the device");
+    expect(refused).toContain("output source (output main) right: stereo-right not sent");
+    expect(writesOf(left.requests).some((request) => request.includes("730:0:1"))).toBe(false);
   }, 60_000);
 
   it("stop the writes not yet sent at a rate notification other than the file's, and keep the accepted ones (L5)", async () => {

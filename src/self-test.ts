@@ -23,6 +23,7 @@ import {
   type KnobAssignmentRule,
   type Model,
   type SettingId,
+  type SourcePair,
 } from "@urx/device-control/catalog";
 import {
   ConsoleLockGuard,
@@ -344,7 +345,7 @@ function candidates(model: Model, item: Item, context?: number): unknown[] {
     }
     case "source-pair":
       // The model's pairs: the planner then refuses one the destination's write does not take (F07-R-B).
-      return rotation((rule.byModel[model] ?? []).map((pair) => pair.token), own);
+      return rotation((rule.byModel[model] as readonly { readonly token: string }[]).map((pair) => pair.token), own);
     case "stereo-selection":
       return rotation(
         STEREO_CHANNELS[model].flatMap((channel) => [`channel-${channel}-left`, `channel-${channel}-right`]),
@@ -510,7 +511,7 @@ class SelfTestCommand {
     const setting = binding.setting;
     const rule = setting === "knob.assignment" ? undefined : targetRuleOf(setting, target);
     // A source pair's two lanes for each pair the model has, so a write's wait counts only the side it changes (F07-R-B).
-    const lanes = rule?.kind === "source-pair" ? new Map((rule.byModel[this.#model] ?? []).map((pair) => [pair.token, [pair.left, pair.right] as const])) : undefined;
+    const lanes = rule?.kind === "source-pair" ? new Map((rule.byModel[this.#model] as readonly SourcePair[]).map((pair) => [pair.token, [pair.left, pair.right] as const])) : undefined;
     return { binding, setting, target, cls, rule, ...(lanes === undefined ? {} : { lanes }), written: false, unsettled: false, verdict: cls === "excluded" ? "excluded" : null };
   }
 
@@ -659,34 +660,23 @@ class SelfTestCommand {
       if (item.verdict !== null) continue;
       // A source pair is read as its two sides as stored, once: its value is the pair they form, as its read decodes it, so
       // what it held at the start is one observation of both sides (ST-39).
-      if (item.lanes !== undefined) {
-        const read = await this.#readStored(run, context, "capture", item);
-        if (read === null) return false;
-        const value = "failure" in read ? undefined : this.#shown(item, read.value as Stored);
-        if ("failure" in read || value === undefined) {
-          const code = "failure" in read ? read.failure.code : "invalid_response";
-          item.verdict = code === "precondition_failed" ? "not_applicable" : code === "unsupported_operation" ? "excluded" : "unread";
-          // A pair not read at the start is never written, and not confirmed at the end.
-          if (item.verdict === "unread") Object.assign(item, { unknown: true, unconfirmable: true, untouched: true });
-          continue;
-        }
-        item.sides = (read.value as Stored).stored;
-        item.captured = value;
-        item.restoreValue = value;
-        item.current = value;
-        item.observation = { at: 0, value };
-        continue;
-      }
-      const read = await this.#read(run, context, "capture", item.setting, item.target);
+      const pair = item.lanes !== undefined;
+      const read = pair ? await this.#readStored(run, context, "capture", item) : await this.#read(run, context, "capture", item.setting, item.target);
       if (read === null) return false;
-      if ("failure" in read) {
-        item.verdict = read.failure.code === "precondition_failed" ? "not_applicable" : read.failure.code === "unsupported_operation" ? "excluded" : "unread";
+      // Sides no pair's read decodes are a reply outside its range.
+      const value = "failure" in read ? undefined : pair ? this.#shown(item, read.value as Stored) : read.value;
+      if ("failure" in read || value === undefined) {
+        const code = "failure" in read ? read.failure.code : "invalid_response";
+        item.verdict = code === "precondition_failed" ? "not_applicable" : code === "unsupported_operation" ? "excluded" : "unread";
         item.unknown = item.verdict === "unread";
-        item.unconfirmable = item.verdict === "unread" && this.#instances(item) > 1;
+        // Not confirmed at the end: a write of more than one instance (ST-38), or a source pair, which is never written (ST-39).
+        item.unconfirmable = item.verdict === "unread" && (pair || this.#instances(item) > 1);
+        item.untouched = item.unconfirmable && pair;
         continue;
       }
-      item.captured = read.value;
-      item.restoreValue = writeValueOf(item, read.value);
+      if (pair) item.sides = (read.value as Stored).stored;
+      item.captured = value;
+      item.restoreValue = writeValueOf(item, value);
       item.current = item.restoreValue;
       item.observation = { at: 0, value: item.restoreValue };
     }
@@ -1539,7 +1529,7 @@ class SelfTestCommand {
     if (item.untouched === true) {
       const kept = (read: unknown) => JSON.stringify(read) === JSON.stringify(item.stored === undefined ? item.captured : { stored: item.stored });
       // Its read at the end stands only where no write followed it: one a second write back came after is not one (ST-31).
-      if (item.finalRead !== undefined && (item.finalAt ?? 0) >= this.#sent) return kept(item.finalRead) ? "kept" : "changed";
+      if (item.finalRead !== undefined && (item.finalAt as number) >= this.#sent) return kept(item.finalRead) ? "kept" : "changed";
       // A source pair never written and not read at the end since the run's last write, by a run that wrote anything, is not
       // known (ST-39); nor is a name a read at the end found other than read, until it is read again (ST-30).
       if (item.lanes !== undefined && this.#sent > 0) return "unknown";
@@ -1762,12 +1752,8 @@ class SelfTestCommand {
     if (!isStored(value)) return value;
     // A source pair's two sides as stored name the pair they form, as its read does (F07-R-B).
     if (item.lanes !== undefined) {
-      const handler = settingHandlers[item.setting] as { locateAll?: (model: string, target: unknown) => { decode: (raws: readonly string[]) => unknown } };
-      try {
-        return handler.locateAll?.(this.#model, item.target).decode(value.stored.map((each) => String(each.value)));
-      } catch {
-        return undefined;
-      }
+      const handler = settingHandlers[item.setting] as unknown as { locateAll: (model: string, target: unknown) => { decode: (raws: readonly string[]) => unknown } };
+      return handler.locateAll(this.#model, item.target).decode(value.stored.map((each) => String(each.value)));
     }
     if (item.setting === "knob.assignment") return Object.fromEntries(KNOB.components.map((component, index) => [component.name, value.stored[index]?.value]));
     // A write of more than one required instance shows the representative's value, the one its read reads (ST-38).

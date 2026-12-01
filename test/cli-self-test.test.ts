@@ -616,6 +616,8 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
       ],
       // The unit refuses the right side's read at the start: what the pair held is not known.
       ["refused", { readSequences: { [`/vd/parameters/${main[1]}`]: [{ code: 400 }, null] } }, "unconfirmed"],
+      // The right side holds a value no source lane decodes: the pair's reply is outside its range.
+      ["undecodable", { readSequences: { [`/vd/parameters/${main[1]}`]: [12345, null] } }, "unconfirmed"],
     ] as const) {
       const { peer } = await unit("URX44V", values, settings as Partial<PeerUnit>);
       const record = result((await urx(["self-test", "--json"], peer.listPort)).stdout);

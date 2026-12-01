@@ -554,7 +554,7 @@ describe("the source pair help against urx-device (F07-R-B)", () => {
       const rule = pairRuleOf(setting) as NonNullable<ReturnType<typeof pairRuleOf>>;
       const help = settingValueHelp(setting).value;
       const writes = help.slice(help.indexOf("A write takes ") + "A write takes ".length, help.indexOf("; another source is refused"));
-      // "on KEYS: a, b and c on M1 and M2; d on M3; on KEYS: …", a recorder's keys being "every pair".
+      // "on KEYS: a, b and c on M1 and M2; d on M3; on KEYS: …", a recorder's keys "track pair 1, 2 … and 8".
       const segments = writes.split(/; (?=on )/).map((segment) => {
         const colon = segment.indexOf(": ");
         const keys = segment.slice("on ".length, colon);
@@ -565,10 +565,10 @@ describe("the source pair help against urx-device (F07-R-B)", () => {
             const at = group.lastIndexOf(" on ");
             return { tokens: group.slice(0, at).split(/, | and /), on: group.slice(at + " on ".length).split(/, | and /) };
           });
-        return { keys: keys === "every pair" ? ["every pair"] : keys.split(/, | and /), groups };
+        return { keys: keys.replace(/^track pair /, "").split(/, | and /), groups };
       });
       for (const { key, target, models: present } of pairDestinations(rule)) {
-        const segment = segments.find((each) => each.keys.includes(setting === "recorder.source-pair" ? "every pair" : key));
+        const segment = segments.find((each) => each.keys.includes(key));
         expect(segment, `${setting} ${key}`).toBeDefined();
         for (const model of models) {
           for (const pair of rule.value.byModel[model] ?? []) {

@@ -225,6 +225,15 @@ export class ApplyCommand {
   }
 
   *#human(plan: CurrentPlan, steps: readonly StepResult[], error: ResultError | null): Generator<string> {
+    // What became of a write of `value` (O11), a whole step's or a source pair's half's.
+    const said = (value: string, outcome: string, asked: string) =>
+      outcome === "accepted"
+        ? `${value} accepted${asked}`
+        : outcome === "rejected"
+          ? `${value} rejected by the device${asked}`
+          : outcome === "uncertain"
+            ? `whether the device received and accepted ${value} is unknown${asked}`
+            : `${value} not sent${asked}`;
     const model = (this.device as VerifiedDevice).model;
     // The steps the application began, in plan order; a dry run previewed each one before them that has no error.
     const reached = this.#applied?.reached ?? 0;
@@ -238,14 +247,7 @@ export class ApplyCommand {
       // A source pair's halves, each its own line, as a write of it on its own shows them (F07-R-B, O11).
       const halves = step.steps;
       if (halves !== undefined && !(this.dryRun && (step.error !== null || index >= reached))) {
-        for (const half of halves) {
-          const line = `${label} ${half.component}`;
-          if (this.dryRun) yield `${line}: would send ${half.planned}\n`;
-          else if (half.outcome === "accepted") yield `${line}: ${half.planned} accepted\n`;
-          else if (half.outcome === "rejected") yield `${line}: ${half.planned} rejected by the device\n`;
-          else if (half.outcome === "uncertain") yield `${line}: whether the device received and accepted ${half.planned} is unknown\n`;
-          else yield `${line}: ${half.planned} not sent\n`;
-        }
+        for (const half of halves) yield this.dryRun ? `${label} ${half.component}: would send ${half.planned}\n` : `${label} ${half.component}: ${said(half.planned, half.outcome, "")}\n`;
         continue;
       }
       if (this.dryRun && step.error !== null) yield `${label}: the preview of ${value} failed (${step.error})${asked}\n`;
@@ -254,10 +256,7 @@ export class ApplyCommand {
         // A value whose conversion waits on an earlier unsent write is shown as requested (O13).
         yield `${label}: would send ${value}${asked}${step.planned === null ? "; the value to send depends on a write not sent" : ""}\n`;
         for (const code of step.unverified) yield `${label}: unverified (${code}, step ${index + 1}): ${UNVERIFIED}\n`;
-      } else if (step.outcome === "accepted") yield `${label}: ${value} accepted${asked}\n`;
-      else if (step.outcome === "rejected") yield `${label}: ${value} rejected by the device${asked}\n`;
-      else if (step.outcome === "uncertain") yield `${label}: whether the device received and accepted ${value} is unknown${asked}\n`;
-      else yield `${label}: ${value} not sent${asked}\n`;
+      } else yield `${label}: ${said(value, step.outcome, asked)}\n`;
     }
     for (const omission of plan.omissions) yield `${settingLabel(omission.setting, omission.target)}${omission.component === null ? "" : ` ${omission.component}`}: not applied (${omission.reason})\n`;
     const count = (outcome: string) => steps.filter((step) => step.outcome === outcome).length;

@@ -1366,6 +1366,10 @@ describe("the oscillator, device, integration, panel, scene and recorder setting
       [["recorder", "source", "set", "--pair", "9", "--value", "channel-1"], "invalid_input"],
       [["recorder", "source", "set", "--pair", "1", "--value", "aux"], "invalid_input"],
       [["recorder", "source", "get", "--pair", "1", "--track", "1"], "invalid_input"],
+      [["recorder", "source", "get"], "invalid_input"],
+      [["recorder", "source", "set", "--pair", "one", "--value", "stereo"], "invalid_input"],
+      [["output", "source", "get", "--output", "monitor"], "invalid_input"],
+      [["output", "source", "set", "--output", "phones-1", "--value", "stereo"], "unsupported_operation"],
     ] as const) {
       expect(JSON.parse((await urx([...args, "--json"], at.listPort)).stdout).error.code, args.join(" ")).toBe(code);
     }

@@ -315,13 +315,11 @@ export function ruleHelp(rule: Supported): { readonly value: string; readonly pl
       };
     case "selector":
       return { value: selectorHelp(rule), placeholder: tokensPlaceholder(selectorTokens(rule)) };
-    case "source-pair": {
-      const named = rule.known.filter((token) => !token.startsWith("channel-"));
+    case "source-pair":
       return {
-        value: `One source for both sides: ${alternatives([...named, "channel-N", "channel-N-M"])}, where channel-N is a mono channel, or a fixed stereo channel by its first number, and channel-N-M a mono pair in order; a read gives ${rule.split} where the two sides form no source in order`,
+        value: "One source for both sides, written left then right: a bus's left and right, a mono channel on both sides, a fixed stereo channel by its first number, or a mono pair in order (channel-N-M)",
         placeholder: "<source>",
       };
-    }
     case "stereo-selection": {
       const byModel = MODELS.map((model) => `${STEREO_CHANNELS[model].join(", ")} on ${model}`);
       return {
@@ -423,8 +421,8 @@ function limitsHelp(rule: Selector): string {
 /** A source pair setting's rule (F07-R-B): its destinations, an output's or a bus's sides or the recorder's tracks, and its pairs. */
 interface PairSettingRule {
   readonly target: "output-pair" | "bus-pair" | "track-pair";
-  readonly sides?: { readonly address: Readonly<Record<string, { readonly models?: readonly Model[] } | undefined>> };
-  readonly tracks?: { readonly tracks: number; readonly models?: readonly Model[] };
+  readonly sides?: { readonly address: Readonly<Record<string, { readonly models?: readonly Model[] }>> };
+  readonly tracks?: { readonly tracks: number; readonly models: readonly Model[] };
   readonly value: SourcePairRule;
 }
 
@@ -442,16 +440,17 @@ export function pairRuleOf(setting: SettingId): PairSettingRule | undefined {
 export function pairDestinations(rule: PairSettingRule): readonly { readonly key: string; readonly target: object; readonly models: readonly Model[] }[] {
   if (rule.target === "track-pair") {
     const tracks = rule.tracks as NonNullable<PairSettingRule["tracks"]>;
-    return Array.from({ length: Math.floor(tracks.tracks / 2) }, (_, index) => ({ key: String(index + 1), target: { pair: index + 1 }, models: tracks.models ?? MODELS }));
+    return Array.from({ length: Math.floor(tracks.tracks / 2) }, (_, index) => ({ key: String(index + 1), target: { pair: index + 1 }, models: tracks.models }));
   }
   const field = rule.target === "output-pair" ? "output" : "bus";
-  return Object.entries(rule.sides?.address ?? {}).map(([key, entry]) => ({ key, target: { [field]: key }, models: entry?.models ?? MODELS }));
+  // An output a model lacks (LINE on URX22) names the models it is on.
+  return Object.entries((rule.sides as NonNullable<PairSettingRule["sides"]>).address).map(([key, entry]) => ({ key, target: { [field]: key }, models: entry.models ?? MODELS }));
 }
 
 /** The pairs a write of `setting` takes at `target` on `model`, in the model's order: those urx-device plans without traffic. */
 export function writablePairs(setting: SettingId, model: Model, target: object): readonly string[] {
-  const rule = pairRuleOf(setting);
-  return (rule?.value.byModel[model] ?? [])
+  const pairs = (pairRuleOf(setting) as PairSettingRule).value.byModel[model] as readonly { readonly token: string }[];
+  return pairs
     .map((pair) => pair.token)
     .filter((token) => {
       try {
@@ -483,9 +482,10 @@ function pairValueHelp(setting: SettingId, rule: PairSettingRule): { readonly va
     if (group === undefined) groups.push({ text, keys: [key] });
     else group.keys.push(key);
   }
-  const where = (keys: readonly string[]) => (rule.target === "track-pair" ? (keys.length === 1 ? `pair ${keys[0]}` : "every pair") : all(keys));
+  // A recorder's pairs by their numbers.
+  const where = (keys: readonly string[]) => `${rule.target === "track-pair" ? "track pair " : ""}${all(keys)}`;
   return {
-    value: `One source for both sides, written left then right: a bus's left and right, a mono channel on both sides, a fixed stereo channel by its first number, or a mono pair in order (channel-N-M). A write takes ${groups.map(({ text, keys }) => `on ${where(keys)}: ${text}`).join("; ")}; another source is refused as unsupported. A read gives ${rule.value.split} where the two sides form no source in order`,
+    value: `${ruleHelp(rule.value).value}. A write takes ${groups.map(({ text, keys }) => `on ${where(keys)}: ${text}`).join("; ")}; another source is refused as unsupported. A read gives ${rule.value.split} where the two sides form no source in order`,
     placeholder: "<source>",
   };
 }

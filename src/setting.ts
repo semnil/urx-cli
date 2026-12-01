@@ -120,9 +120,10 @@ function targetOf(request: SettingRequest): Target | ResultError {
   // A source pair's destination (F07-R-B): an output or a bus its sides have, or a recorder track pair.
   if (binding.target === "output-pair" || binding.target === "bus-pair") {
     const name = binding.target === "output-pair" ? "output" : "bus";
-    const known = (settingDefinitions[binding.setting].rule as { readonly sides?: { readonly known?: readonly string[] } }).sides?.known ?? [];
-    const key = request.arguments.get(name);
-    if (typeof key !== "string" || !known.includes(key)) return { code: "invalid_input", message: `--${name} takes ${alternatives(known)}.` };
+    const known = (settingDefinitions[binding.setting].rule as unknown as { readonly sides: { readonly known: readonly string[] } }).sides.known;
+    // The argument is required: the parser gave it.
+    const key = request.arguments.get(name) as string;
+    if (!known.includes(key)) return { code: "invalid_input", message: `--${name} takes ${alternatives(known)}.` };
     return name === "output" ? { output: key } : { bus: key };
   }
   if (binding.target === "track-pair") {
@@ -370,8 +371,9 @@ export class SettingCommand {
   #stepError: ResultError | null = null;
 
   /** `dryRun` is the command's own `--dry-run`, or a whole run's. */
-  constructor(given: SettingRequest, dryRun = given.arguments.has("dry-run")) {
-    const request = sideReadOf(given);
+  constructor(request: SettingRequest, dryRun = request.arguments.has("dry-run")) {
+    // A source pair's read of one side or track reads that alone (F07-R-B).
+    request = sideReadOf(request);
     const { binding, verb } = request;
     this.#request = request;
     this.binding = binding;
@@ -871,8 +873,8 @@ function lacksEverywhere(binding: SettingBinding, target: Target): boolean {
   if ((binding.target === "output" || binding.target === "output-side") && "output" in target) return !Object.hasOwn(rule.address ?? {}, target.output);
   // A source pair's output or bus that its sides have no address for (F07-R-B).
   if (binding.target === "output-pair" || binding.target === "bus-pair") {
-    const sides = pairRuleOf(binding.setting)?.sides?.address ?? {};
-    return !Object.hasOwn(sides, "output" in target ? target.output : "bus" in target ? target.bus : "");
+    const sides = (settingDefinitions[binding.setting].rule as unknown as { readonly sides: { readonly address: object } }).sides.address;
+    return !Object.hasOwn(sides, (target as { readonly output?: string; readonly bus?: string }).output ?? (target as { readonly bus: string }).bus);
   }
   if (binding.target === "bus-side-band" && "bus" in target) return !Object.hasOwn(rule.address ?? {}, target.bus);
   if (binding.target === "send" && "destination" in target) {
