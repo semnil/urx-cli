@@ -216,6 +216,31 @@ describe("a meter watch (F10-M-A, M6–M8, O15)", () => {
     expect(result.stderr).not.toContain("also:");
   });
 
+  it("take a stop that comes while a deadline's timer waits for the readings received before it as the watch's end, not a gap (M8)", async () => {
+    // The deadlines run on a clock the test sets: the timer runs past the deadline, and Ctrl+C comes before the readings
+    // the connection received by then are handed over, in the same turn.
+    const at = await unit();
+    const interrupt = interrupts();
+    const stdout = output();
+    const time = deadlineClock(1_000_000);
+    const pending = urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--json"], at.listPort, { interrupts: interrupt, stdout, timing: { intervalMs: 5, deadlineMs: 1000, clock: time.clock } });
+    await until(() => expect(registered(at, "/vd/meters/115:0")).toEqual(["regist"]));
+    at.notify("<id-a>", "/vd/meters/115:0", -125);
+    await until(() => expect(rows(stdout)).toBe(1));
+    time.set(1_002_000);
+    time.runDue();
+    interrupt.send();
+    const result = await pending;
+    expect(result.exit).toBe(130);
+    const lines = records(result.stdout);
+    expect(lines.map((line) => line.data.reading?.value ?? null)).toEqual([-12.5, null]);
+    expect(lines.at(-1)).toMatchObject({ type: "result", error: { code: "interrupted" } });
+    // The gap is not reported beside the stop.
+    expect(result.stderr).not.toContain("meter_timeout");
+    expect(result.stderr).not.toContain("also:");
+    expect(registered(at, "/vd/meters/115:0")).toEqual(["regist", "unregist"]);
+  });
+
   it("start a stereo point once both sides have a reading, then write a row only once both have a new one, a lone new side omitted at the end", async () => {
     const at = await unit();
     const interrupt = interrupts();
