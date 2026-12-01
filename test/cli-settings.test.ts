@@ -1145,18 +1145,20 @@ describe("the routing sources and GEQ gain (F07-R, F08-M, F07-G)", () => {
   const value = (uri: string) => `<id-a> post /vd/parameters/${uri}?operation=value`;
   const parameterRequests = (requests: readonly string[]) => requests.filter((line) => line.includes("/vd/parameters/"));
 
-  it("read and write one side of an output's source by token, a write taking only its write list (F07-R-A)", async () => {
+  it("read and write one side of an output's source by token, a channel lane among the sources a write takes (F07-R-A)", async () => {
     const at = await unit({ parameters: { "730:0:0": 256 } });
     const read = await urx(["output", "source", "get", "--output", "main", "--side", "left", "--json"], at.listPort);
     expect(JSON.parse(read.stdout).data).toMatchObject({ target: { output: "main", side: "left" }, reading: { value: "stereo-left" } });
     expect((await urx(["output", "source", "set", "--output", "main", "--side", "left", "--value", "mix-1-right"], at.listPort)).stdout).toBe("output main left: mix-1-right accepted\n");
     expect(at.requests.slice(-4)).toEqual(guarded(value("730:0:0")));
     expect((await urx(["output", "source", "get", "--output", "main", "--side", "left"], at.listPort)).stdout).toMatch(/^output main left: mix-1-right \(observed/);
-    const before = at.requests.length;
-    // A source a read shows but a write does not take, and LINE, which URX22 lacks.
-    const readOnly = await urx(["output", "source", "set", "--output", "main", "--side", "left", "--value", "channel-1", "--json"], at.listPort);
-    expect(JSON.parse(readOnly.stdout).error.code).toBe("unsupported_operation");
-    expect(parameterRequests(at.requests.slice(before))).toEqual([]);
+    // A channel lane is written as any other source; a source of another model only is refused before any request.
+    expect((await urx(["output", "source", "set", "--output", "main", "--side", "left", "--value", "channel-1"], at.listPort)).stdout).toBe("output main left: channel-1 accepted\n");
+    expect(at.requests.slice(-4)).toEqual(guarded(value("730:0:0")));
+    const otherModel = at.requests.length;
+    const urx22Only = await urx(["output", "source", "set", "--output", "main", "--side", "left", "--value", "channel-3-left", "--json"], at.listPort);
+    expect(JSON.parse(urx22Only.stdout).error.code).toBe("unsupported_operation");
+    expect(parameterRequests(at.requests.slice(otherModel))).toEqual([]);
     const unknown = at.requests.length;
     expect(JSON.parse((await urx(["output", "source", "set", "--output", "main", "--side", "left", "--value", "aux-left", "--json"], at.listPort)).stdout).error.code).toBe("invalid_input");
     expect(at.requests.slice(unknown)).toEqual([]);
@@ -1173,7 +1175,8 @@ describe("the routing sources and GEQ gain (F07-R, F08-M, F07-G)", () => {
     expect((await urx(["bus", "source", "set", "--bus", "monitor-1", "--side", "right", "--value", "mix-2-left"], at.listPort)).stdout).toBe("bus monitor-1 right: mix-2-left accepted\n");
     expect(at.requests.slice(-4)).toEqual(guarded(value("720:0:0")));
     const before = at.requests.length;
-    expect(JSON.parse((await urx(["bus", "source", "set", "--bus", "monitor-1", "--side", "right", "--value", "stream-left", "--json"], at.listPort)).stdout).error.code).toBe("unsupported_operation");
+    // A MONITOR's own lanes are not among its sources a write takes.
+    expect(JSON.parse((await urx(["bus", "source", "set", "--bus", "monitor-1", "--side", "right", "--value", "monitor-1-left", "--json"], at.listPort)).stdout).error.code).toBe("unsupported_operation");
     expect(parameterRequests(at.requests.slice(before))).toEqual([]);
   });
 
@@ -1325,7 +1328,7 @@ describe("the oscillator, device, integration, panel, scene and recorder setting
     const before = at.requests.length;
     for (const [args, code] of [
       [["recorder", "source", "set", "--track", "17", "--value", "channel-1"], "invalid_input"],
-      [["recorder", "source", "set", "--track", "1", "--value", "stream-left"], "unsupported_operation"],
+      [["recorder", "source", "set", "--track", "1", "--value", "aux-left"], "invalid_input"],
     ] as const) {
       expect(JSON.parse((await urx([...args, "--json"], at.listPort)).stdout).error.code, args.join(" ")).toBe(code);
     }

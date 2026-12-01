@@ -80,6 +80,8 @@ type Target =
   | { readonly output: string; readonly side: "left" | "right" }
   | { readonly track: number }
   | { readonly bank: number; readonly knob: string }
+  | { readonly channel: number; readonly item: string }
+  | { readonly bus: string; readonly item: string }
   | Readonly<Record<string, never>>;
 
 /**
@@ -227,7 +229,7 @@ function targetOf(request: SettingRequest): Target | ResultError {
 const sourceTokensOf = (setting: SettingBinding["setting"]): readonly string[] =>
   Object.keys((settingDefinitions[setting].rule as { readonly sources?: Readonly<Record<string, unknown>> }).sources ?? {});
 
-/** How a person reads a target: `input 1`, `source aux`, `channel 5 left`, `channel 1 band low`, `send channel-1 to mix-1`, `bus fx-1`, `bus stereo multi-band-comp attack band low`. */
+/** How a person reads a target: `input 1`, `source aux`, `channel 5 left`, `channel 1 band low`, `send channel-1 to mix-1`, `bus fx-1`, `bus stereo multi-band-comp attack band low`, `channel 1 item ch-level`. */
 export function targetText(target: Target): string {
   if ("input" in target) return `input ${target.input}`;
   if ("destination" in target) return `send ${target.source} to ${target.destination}`;
@@ -236,6 +238,8 @@ export function targetText(target: Target): string {
     if ("channel" in target) return `channel ${target.channel} ${target.effect} ${target.parameter}`;
     return `bus ${target.bus} ${target.effect} ${target.parameter}${"band" in target ? ` band ${target.band}` : ""}`;
   }
+  // A Recall Safe column names its row and its item.
+  if ("item" in target) return `${"bus" in target ? `bus ${target.bus}` : `channel ${target.channel}`} item ${target.item}`;
   if ("bus" in target) return `bus ${target.bus}${"side" in target ? ` ${target.side}` : ""}${"band" in target ? ` band ${target.band}` : ""}`;
   if ("output" in target) return `output ${target.output}${"side" in target ? ` ${target.side}` : ""}`;
   if ("track" in target) return `track ${target.track}`;
