@@ -147,6 +147,8 @@ interface Item {
   keys?: readonly string[];
   /** A source pair's lanes by its value, left then right, on the connected model (F07-R-B): what each of its two addresses holds. */
   lanes?: ReadonlyMap<string, readonly [string, string]>;
+  /** A source pair's two sides as stored when first read, the observation its value first read was decoded from (ST-39). */
+  sides?: readonly StoredValue[];
   /** Whether a test write was sent, so a write back is owed. */
   written: boolean;
   /** The value the run last read it hold, with the event count when that read was sent (the capture's at 0). */
@@ -653,6 +655,26 @@ class SelfTestCommand {
   async #capture(run: CommandRun, context: OperationContext, items: readonly Item[]): Promise<boolean> {
     for (const item of items) {
       if (item.verdict !== null) continue;
+      // A source pair is read as its two sides as stored, once: its value is the pair they form, as its read decodes it, so
+      // what it held at the start is one observation of both sides (ST-39).
+      if (item.lanes !== undefined) {
+        const read = await this.#readStored(run, context, "capture", item);
+        if (read === null) return false;
+        const value = "failure" in read ? undefined : this.#shown(item, read.value as Stored);
+        if ("failure" in read || value === undefined) {
+          const code = "failure" in read ? read.failure.code : "invalid_response";
+          item.verdict = code === "precondition_failed" ? "not_applicable" : code === "unsupported_operation" ? "excluded" : "unread";
+          // A pair not read at the start is never written, and not confirmed at the end.
+          if (item.verdict === "unread") Object.assign(item, { unknown: true, unconfirmable: true, untouched: true });
+          continue;
+        }
+        item.sides = (read.value as Stored).stored;
+        item.captured = value;
+        item.restoreValue = value;
+        item.current = value;
+        item.observation = { at: 0, value };
+        continue;
+      }
       const read = await this.#read(run, context, "capture", item.setting, item.target);
       if (read === null) return false;
       if ("failure" in read) {
@@ -744,21 +766,11 @@ class SelfTestCommand {
       else if (back.code === "unsupported_operation" && !(await this.#writable(context, item))) item.verdict = "excluded";
       else unwritable.push(item);
     }
+    // Never written, no write giving the value first read back, and compared at the end by the sides it was read from (ST-39).
     for (const item of pairs) {
-      const read = await this.#readStored(run, context, "capture", item);
-      if (read === null) return false;
-      // Never written, whatever its sides read: no write gives the value first read back (ST-39).
       item.untouched = true;
-      // The two sides as stored stand for the value first read only where they form it: sides the unit refused to read, or
-      // that changed between the two reads, leave what it held at the start not known, so it is never confirmed at the end.
-      if ("failure" in read || !same(this.#shown(item, read.value as Stored), readValueOf(item))) {
-        item.verdict = "unread";
-        item.unknown = true;
-        item.unconfirmable = true;
-        continue;
-      }
       item.verdict = "unrestorable";
-      item.stored = (read.value as Stored).stored;
+      item.stored = item.sides;
     }
     for (const item of unwritable) {
       item.unwritable = true;
@@ -1412,7 +1424,8 @@ class SelfTestCommand {
     // Silence first, each level or gain read back at its lowest value before anything that can make a sound is written.
     if (!(await this.#phase(run, context, "silence", silence, "test"))) return;
     // A write of more than one required instance not all read at the start is never written, its instances not known (ST-38).
-    const owedBack = (item: Item) => item.unconfirmable !== true && (item.written || this.#unrestored(item));
+    // Nor is one the run never writes, a name held as a preset or a source pair, whatever it holds (ST-30, ST-39).
+    const owedBack = (item: Item) => item.unconfirmable !== true && item.untouched !== true && (item.written || this.#unrestored(item));
     this.#silence = silence;
     if (!this.#winding && (!silence.every((item) => item.written && item.verdict === null) || !this.#floored())) {
       if (!(await this.#phase(run, context, "unsilence", silence.filter(owedBack), "back"))) return;
@@ -1520,6 +1533,8 @@ class SelfTestCommand {
     // Every instance of a write of more than one, or a source pair's two sides, not read at the start as the value first
     // read: what it holds at the end cannot be compared (ST-38, ST-39).
     if (item.unconfirmable === true) return "unknown";
+    // A source pair never written and not read at the end, by a run that wrote anything, is not known (ST-39).
+    if (item.untouched === true && item.lanes !== undefined && item.finalRead === undefined && this.#sent > 0) return "unknown";
     if (item.untouched === true) return item.finalRead === undefined || JSON.stringify(item.finalRead) === JSON.stringify(item.stored === undefined ? item.captured : { stored: item.stored }) ? "kept" : "changed";
     if (item.restoreValue === undefined || item.observation === undefined) return "kept";
     const latest = this.#latest(item);

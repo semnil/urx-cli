@@ -601,26 +601,47 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     for (const key of main) expect(writesOf(changed.peer.requests), key).not.toContain(key);
   });
 
-  it("never confirms a source pair not read at the start as the value first read, its sides refused or changed between the two reads (ST-39)", async () => {
+  it("compares a source pair it never writes by both sides read once at the start, and never confirms one not read at the start or the end (ST-39)", async () => {
     const main = [keyOf("URX44V", "output.source", { output: "main", side: "left" }), keyOf("URX44V", "output.source", { output: "main", side: "right" })] as [string, string];
+    const link = keyOf("URX44V", "channel.stereo-link", { channel: 1 }) as string;
+    // MAIN's sides at STEREO's left lane: split, as with MIX 1's left lane on the right.
     const values = { ...fullUnit("URX44V"), [main[0]]: 256, [main[1]]: 256 };
-    for (const [label, settings] of [
-      // The right side reads as STEREO's right lane from its second read on: the pair read split, its sides stereo.
-      ["changed", { readSequences: { [`/vd/parameters/${main[1]}`]: [null, 257] } }],
-      // The unit refuses the sides' read as stored.
-      ["refused", { readSequences: { [`/vd/parameters/${main[1]}`]: [null, { code: 400 }, null] } }],
+    const listed = (record: Record<string, any>) => (record.data.left_without_line as { setting: string; target: object }[]).map((item) => `${item.setting} ${JSON.stringify(item.target)}`);
+    for (const [label, settings, verdict] of [
+      // Another write moves the right side from one split to another: the pair still reads split, its sides do not match.
+      [
+        "changed",
+        { onWrite: (key: string, _value: unknown, parameters: ReadonlyMap<string, number | string>) => void (key === link && (parameters as Map<string, number | string>).set(main[1], 288)) },
+        "not_restored",
+      ],
+      // The unit refuses the right side's read at the start: what the pair held is not known.
+      ["refused", { readSequences: { [`/vd/parameters/${main[1]}`]: [{ code: 400 }, null] } }, "unconfirmed"],
     ] as const) {
-      const { peer } = await unit("URX44V", values, settings);
-      const run = await urx(["self-test", "--json"], peer.listPort);
-      const record = result(run.stdout);
-      // Not known at the start, so not known at the end: unconfirmed (ST-33).
-      expect(itemOf(record, "output.source-pair", { output: "main" })?.verdict, label).toBe("unconfirmed");
+      const { peer } = await unit("URX44V", values, settings as Partial<PeerUnit>);
+      const record = result((await urx(["self-test", "--json"], peer.listPort)).stdout);
+      expect(itemOf(record, "output.source-pair", { output: "main" })?.verdict, label).toBe(verdict);
       expect(record.data.restored, label).toBe(false);
       expect((record.data.restore_lines as string[]).some((line) => line.startsWith("output source set --output=main ")), label).toBe(false);
-      expect((record.data.left_without_line as { setting: string; target: object }[]).map((item) => `${item.setting} ${JSON.stringify(item.target)}`), label).toContain('output.source-pair {"output":"main"}');
+      expect(listed(record), label).toContain('output.source-pair {"output":"main"}');
       for (const key of main) expect(writesOf(peer.requests), `${label} ${key}`).not.toContain(key);
+      // Both sides are read once at the start, and once at the end where the run got there.
+      expect(readsOf(peer.requests).filter((key) => key === main[1]), label).toHaveLength(2);
       await peer.close();
     }
+    // A run that stops before its final read leaves the pair not known, listed with no line.
+    let locked = false;
+    const stopped = await unit("URX44V", values, {
+      onWrite: (key) => {
+        if (key !== link || locked) return;
+        locked = true;
+        setTimeout(() => stopped.peer.notify("<id-a>", LOCK, 1), 0);
+      },
+    });
+    const record = result((await urx(["self-test", "--json"], stopped.peer.listPort)).stdout);
+    expect(locked).toBe(true);
+    expect(record.data.restored).toBe(false);
+    expect(listed(record)).toContain('output.source-pair {"output":"main"}');
+    expect(readsOf(stopped.peer.requests).filter((key) => key === main[1])).toHaveLength(1);
   });
 
   it("waits for a source pair write's notification of the side it changes only (ST-11, F07-R-B)", async () => {
