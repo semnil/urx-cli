@@ -205,4 +205,24 @@ describe("input split by the terminal (U8, U9)", () => {
     await settle();
     expect(edited()).toBe("one\rtwo\rx");
   });
+
+  it("hold input that arrives after a line until the session takes that line", async () => {
+    const { source, input, edited, settle } = keyboard();
+    source.write("one\r");
+    await settle();
+    source.write("tw");
+    source.write("o");
+    await settle();
+    expect(edited()).toBe("one\r");
+    input.setBusy(false);
+    await settle();
+    expect(edited()).toBe("one\rtwo");
+  });
+
+  it("take text the terminal hands over already decoded as it is", async () => {
+    const { source, edited, settle } = keyboard();
+    source.emit("data", "a\u00e9");
+    await settle();
+    expect(edited()).toBe("a\u00e9");
+  });
 });

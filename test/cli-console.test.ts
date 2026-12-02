@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { failure } from "../src/messages.js";
+import type { AddonCheck } from "../src/native/addon.js";
 import { startPeer, type Peer, type PeerUnit } from "./device-center-peer.js";
 import { fullUnit } from "./self-test-fixture.js";
 import { chunkBytes, currentOf, deviceValuesOf, fileBytes } from "./urxf-fixture.js";
@@ -35,7 +36,17 @@ async function unit(settings: Partial<PeerUnit> = {}) {
 }
 
 /** A console session on a fake terminal: keys typed into its input, and what each stream received. */
-async function session(listPort: number, args: string[] = [], options: { readonly terminal?: boolean } = {}) {
+async function session(
+  listPort: number,
+  args: string[] = [],
+  options: {
+    readonly terminal?: boolean;
+    /** The addon check the session gets, in place of the built addon's. */
+    readonly addon?: () => AddonCheck;
+    /** Picks the writes to standard output and standard error that fail as a closed pipe's do. */
+    readonly fails?: { readonly stdout?: (chunk: string) => boolean; readonly stderr?: (chunk: string) => boolean };
+  } = {},
+) {
   const { main } = (await import(new URL("main.js", dist).href)) as typeof import("../src/main.js");
   const { BUILD_INFO } = (await import(new URL("build-info.js", dist).href)) as typeof import("../src/build-info.js");
   const out = { stdout: [] as string[], stderr: [] as string[], editor: [] as string[] };
@@ -44,6 +55,10 @@ async function session(listPort: number, args: string[] = [], options: { readonl
   const picked = { stdout: (_chunk: string) => true, stderr: (_chunk: string) => true };
   const stream = (name: "stdout" | "stderr") => ({
     write: (chunk: string, done: (error?: Error | null) => void) => {
+      if (options.fails?.[name]?.(chunk) === true) {
+        done(Object.assign(new Error("EPIPE"), { code: "EPIPE" }));
+        return false;
+      }
       const complete = () => (out[name].push(chunk), done(null));
       if (held[name] === null || !picked[name](chunk)) complete();
       else held[name].push(complete);
@@ -76,6 +91,7 @@ async function session(listPort: number, args: string[] = [], options: { readonl
       now: () => performance.now(),
       listPort,
       watchIntervalMs: 50,
+      ...(options.addon === undefined ? {} : { addon: options.addon }),
       terminal: { input, inputIsTerminal: options.terminal ?? true, editorOutput: editor, errorIsTerminal: options.terminal ?? true },
     },
   });
@@ -560,6 +576,26 @@ describe("device commands on the session's connection", () => {
     expect(exit).toBe(1);
   });
 
+  it("keep a self-test stopped by Ctrl+C before any write as interrupted when the input ends while it releases its guard (I4)", { timeout: 30_000 }, async () => {
+    // A capture read and the Console Lock guard's release are held, so the input ends while the stopped run still runs.
+    const at = await unit({ defaultValue: 0, notifyWrites: true, parameters: fullUnit("URX44"), holdIf: (method, key) => (method === "get" && key === "139:0:0") || (method === "unregist" && key === "895:0:0") });
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    console_.type("self-test --json\r");
+    await expect.poll(() => at.requests.includes(get("139:0:0"))).toBe(true);
+    // The Ctrl+C stops the run once the read it waits for is answered.
+    console_.type("\x03");
+    at.answerHeld();
+    await expect.poll(() => at.requests.includes("<id-a> post /vd/parameters/895:0:0?operation=unregist")).toBe(true);
+    console_.end();
+    at.answerHeld();
+    expect(await console_.exit).toBe(1);
+    expect(JSON.parse(console_.stdout().trim().split("\n").at(-1) as string)).toMatchObject({ command: "self-test", error: { code: "interrupted" }, data: { restore_lines: [] } });
+    // Stopped before its first write: nothing was written, and the later stop added no cause of its own.
+    expect(at.requests.filter((request) => request.includes("operation=value"))).toEqual([]);
+    expect(console_.stderr()).not.toContain("urx: also:");
+  });
+
   it("end the session at a response deadline (N1)", async () => {
     const at = await unit({ silent: ["/vd/parameters/139:0:0"] });
     const console_ = await session(at.listPort);
@@ -685,4 +721,174 @@ describe("the session's connection (U4, U6, U10, N1)", () => {
     expect(await console_.exit).toBe(3);
     expect(console_.stderr()).toBe(`${FIRMWARE}urx: Connected to URX44 <id-a>.\nurx: connection_lost: ${failure("connection_lost").message}\n`);
   }, 20_000);
+});
+
+describe("lines the console answers itself, and its endings on failed output", () => {
+  it("answer help and the version at the prompt, and refuse a line too long, an open quote and a refused --json line as the shell does (C9, O9)", async () => {
+    const at = await unit();
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    const sent = at.requests.length;
+    console_.type("--help\r");
+    await console_.prompts(2);
+    expect(console_.stdout()).toMatch(/^Usage: /);
+    const help = console_.stdout().length;
+    console_.type("--version\r");
+    await console_.prompts(3);
+    expect(console_.stdout().slice(help)).toMatch(/^urx [^\n]+\ncommon [^\n]+\nbridge-api-expected 7\nruntime /);
+    const version = console_.stdout().length;
+    console_.type(`channel fader get --channel "1\r`);
+    await console_.prompts(4);
+    expect(console_.stderr()).toContain("urx: invalid_input: A quote is not closed.\n");
+    console_.type(`# ${"a".repeat(16383)}\r`);
+    await console_.prompts(5);
+    // A comment of 16385 bytes runs nothing and refuses nothing; a line of as many bytes is refused.
+    expect(console_.stderr()).not.toContain("longer than");
+    console_.type(`x ${"a".repeat(16383)}\r`);
+    await console_.prompts(6);
+    expect(console_.stderr()).toContain("urx: invalid_input: The line is longer than 16384 bytes.\n");
+    console_.type("channel fader get --json\r");
+    await console_.prompts(7);
+    console_.type("frobnicate --json\r");
+    await console_.prompts(8);
+    // A command without --json keeps its refusal on standard error.
+    console_.type("exit --json\r");
+    await console_.prompts(9);
+    expect(console_.stdout().slice(version).trim().split("\n").map((line) => JSON.parse(line))).toEqual([
+      { type: "result", command: "channel fader get", data: null, error: { code: "invalid_input", message: "`channel fader get` needs --channel. See `channel fader get --help`." } },
+      { type: "result", command: null, data: null, error: { code: "invalid_input", message: expect.stringMatching(/^Unknown command\./) } },
+    ]);
+    expect(console_.stderr()).toMatch(/urx: invalid_input: Unknown argument for `exit`\. See `exit --help`\.\n$/);
+    console_.type("exit\r");
+    expect(await console_.exit).toBe(0);
+    // None of these lines sent the device anything.
+    expect(at.requests.slice(sent)).toEqual([]);
+  });
+
+  it("end the session when standard output does not take the help it asked for (U5)", async () => {
+    const at = await unit();
+    const console_ = await session(at.listPort, [], { fails: { stdout: () => true } });
+    await console_.prompts(1);
+    console_.type("--help\r");
+    expect(await console_.exit).toBe(1);
+    expect((console_.editor().match(/urx> /g) ?? []).length).toBe(1);
+    await expect.poll(() => at.openSockets()).toBe(0);
+  });
+
+  it("run a meter watch on the session's connection until Ctrl+C, then refuse a reduction watch's selection at the prompt", async () => {
+    const at = await unit();
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    console_.type("meter level watch --channel 1 --tap post --json\r");
+    await expect.poll(() => at.requests.includes("<id-a> post /vd/meters/115:0?operation=regist")).toBe(true);
+    at.notify("<id-a>", "/vd/meters/115:0", -125);
+    await expect.poll(() => console_.stdout()).toContain('"type":"observation"');
+    console_.type("\x03");
+    await console_.prompts(2);
+    console_.type("meter reduction watch --json\r");
+    await console_.prompts(3);
+    const lines = console_.stdout().trim().split("\n").map((line) => JSON.parse(line));
+    expect(lines.map((line) => [line.type, line.command, line.data.reading?.value ?? null, line.error?.code ?? null])).toEqual([
+      ["observation", "meter level watch", -12.5, null],
+      ["result", "meter level watch", null, "interrupted"],
+      ["result", "meter reduction watch", null, "invalid_input"],
+    ]);
+    // The watch ran on the session's connection, which it did not close.
+    expect(lines[0].data.device).toEqual({ id: "<id-a>", model: "URX44" });
+    expect(at.requests.filter((request) => request.includes("/vd/meters/"))).toEqual(["<id-a> post /vd/meters/115:0?operation=regist", "<id-a> post /vd/meters/115:0?operation=unregist"]);
+    expect(at.requests.filter((request) => request === "<id-a> get /vd/device")).toHaveLength(1);
+    console_.type("exit\r");
+    expect(await console_.exit).toBe(0);
+  });
+
+  it("end the session with exit 1 when the connection's loss cannot be reported (U5, N1)", async () => {
+    const at = await unit();
+    let failing = false;
+    const console_ = await session(at.listPort, [], { fails: { stderr: () => failing } });
+    await console_.prompts(1);
+    failing = true;
+    await at.close();
+    peer = undefined;
+    // Exit 3 had its line been written.
+    expect(await console_.exit).toBe(1);
+    expect(console_.stderr()).not.toContain("connection_lost");
+  }, 20_000);
+
+  it("end the session when the notice of discarded input cannot be written (U5, U9)", async () => {
+    const at = await unit({ holdReads: ["/vd/parameters/139:0:0"] });
+    const console_ = await session(at.listPort, [], { fails: { stderr: (chunk) => chunk.startsWith("urx: Input received") } });
+    await console_.prompts(1);
+    console_.type("channel fader get --channel 1\r");
+    await expect.poll(() => at.requests.includes(get("139:0:0"))).toBe(true);
+    console_.type("x");
+    at.answerHeld();
+    expect(await console_.exit).toBe(1);
+    expect(console_.stdout()).toMatch(/^channel 1: -6 dB/);
+    expect((console_.editor().match(/urx> /g) ?? []).length).toBe(1);
+    await expect.poll(() => at.openSockets()).toBe(0);
+  });
+});
+
+describe("console startup and switches that end without a connection", () => {
+  it("open no prompt when the addon cannot be used, connecting nothing (U4)", async () => {
+    const at = await unit();
+    const console_ = await session(at.listPort, [], { addon: () => ({ ok: false, problem: "missing" }) });
+    expect(await console_.exit).toBe(1);
+    expect(console_.stderr()).toBe("urx: internal_error: The native addon could not be loaded.\n");
+    expect(at.requests).toEqual([]);
+    expect(console_.editor()).not.toContain("urx> ");
+  });
+
+  it("close the connection and open no prompt when standard error does not take the connected line (U5, U6)", async () => {
+    const at = await unit();
+    const console_ = await session(at.listPort, [], { fails: { stderr: (chunk) => chunk.startsWith("urx: Connected to") } });
+    expect(await console_.exit).toBe(1);
+    expect(console_.editor()).not.toContain("urx> ");
+    expect(at.requests).toContain("<id-a> get /vd/device");
+    await expect.poll(() => at.openSockets()).toBe(0);
+  });
+
+  it("stop the startup when the input ends before the connection is verified (I4)", async () => {
+    const at = await unit({ holdDevice: true });
+    const console_ = await session(at.listPort);
+    await expect.poll(() => at.requests.includes("<id-a> get /vd/device")).toBe(true);
+    console_.end();
+    expect(await console_.exit).toBe(1);
+    expect(console_.stderr()).toContain("urx: input_closed:");
+    expect(console_.editor()).not.toContain("urx> ");
+  });
+
+  it("close a switch's connection to a model this CLI does not support, leaving the session disconnected", async () => {
+    peer = await startPeer([
+      { ...UNIT, parameters: { "895:0:0": 0 } },
+      { id: "<id-b>", model: "URX99", firmware: "1.5.0.1", parameters: { "895:0:0": 0 } },
+    ]);
+    const at = peer;
+    const console_ = await session(at.listPort, ["--device", "<id-a>"]);
+    await console_.prompts(1);
+    console_.type("device use --id <id-b> --json\r");
+    await expect.poll(() => console_.editor()).toContain("urx(disconnected)> ");
+    expect(JSON.parse(console_.stdout())).toMatchObject({ command: "device use", data: { device: null }, error: { code: "unsupported_operation" } });
+    expect(at.requests).toContain("<id-b> get /vd/device");
+    // The URX99's connection was closed; the session holds none.
+    await expect.poll(() => at.openSockets()).toBe(0);
+    console_.type("exit\r");
+    expect(await console_.exit).toBe(0);
+  });
+
+  it("connect nothing when a Ctrl+C comes with the switch's line, leaving the session disconnected (U10)", async () => {
+    const at = await unit();
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    const discoveries = () => at.requests.filter((request) => request.startsWith("list ")).length;
+    expect(discoveries()).toBe(1);
+    console_.type("device use --id <id-a> --json\r\x03");
+    await expect.poll(() => console_.editor()).toContain("urx(disconnected)> ");
+    expect(JSON.parse(console_.stdout())).toMatchObject({ command: "device use", data: { device: null }, error: { code: "interrupted" } });
+    // The session's connection was closed, and no discovery started for the switch.
+    expect(discoveries()).toBe(1);
+    await expect.poll(() => at.openSockets()).toBe(0);
+    console_.type("exit\r");
+    expect(await console_.exit).toBe(0);
+  });
 });

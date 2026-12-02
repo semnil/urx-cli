@@ -88,3 +88,61 @@ describe("an operation's failure among the run's stops (E3)", () => {
     expect(run.stops().map((stop) => stop.code)).toEqual(["interrupted", "device_rejected"]);
   });
 });
+
+/** A run whose standard error fails each line `fails` names, with stage lines when `verbose`. */
+function writing(fails: (line: string) => boolean, verbose = true) {
+  const interrupt = interrupts();
+  const interruption = new CommandInterruption(interrupt.value);
+  const lines: string[] = [];
+  const stderr = { write: (chunk: string, done: (error?: Error | null) => void) => (lines.push(chunk), done(fails(chunk) ? new Error("EPIPE") : null), true) };
+  const run = new CommandRun(new Diagnostics({ stderr, verbose, build, runtime, now: () => 0, interruption }, "settings apply"), interruption);
+  return { run, interrupt, lines };
+}
+
+const output = (onWrite: () => void = () => {}) => {
+  const written: string[] = [];
+  return { written, stream: { write: (chunk: string, done: (error?: Error | null) => void) => (written.push(chunk), onWrite(), done(null), true) } };
+};
+
+describe("a run's stops and its end", () => {
+  it("record anything but an operation's failure as an internal error", () => {
+    const { run } = started();
+    run.stopWith(new Error("not an operation's"));
+    expect(run.stops()).toEqual([{ code: "internal_error", message: "An internal error occurred." }]);
+  });
+
+  it("put a stop found before a Ctrl+C reached the operation before that Ctrl+C", () => {
+    const { run, interrupt } = started();
+    const since = run.mark();
+    interrupt.send();
+    run.stopBefore({ code: "device_rejected", message: "refused" }, since);
+    expect(run.stops().map((stop) => stop.code)).toEqual(["device_rejected", "interrupted"]);
+  });
+
+  it("stop once for standard output's first failure, and keep that failure", () => {
+    const { run } = started();
+    run.outputFailed("output_timeout");
+    run.outputFailed("output_error");
+    expect(run.stops().map((stop) => stop.code)).toEqual(["output_timeout"]);
+    expect(run.outputFailure).toBe("output_timeout");
+  });
+
+  it("let a Ctrl+C once the result is decided set the exit code alone, adding no stop", async () => {
+    const { run, interrupt } = started();
+    const { stream, written } = output(() => interrupt.send());
+    const code = await run.finish(stream, false, "settings apply", () => ({ data: null, human: "done\n" }));
+    expect(written).toEqual(["done\n"]);
+    expect(run.stops()).toEqual([]);
+    expect(code).toBe(130);
+  });
+
+  it("fail a command that otherwise succeeded when a diagnostic after its result could not be written (U5)", async () => {
+    const { run, lines } = writing((line) => line.includes("result output finished"));
+    const { stream, written } = output();
+    const code = await run.finish(stream, false, "settings apply", () => ({ data: null, human: "done\n" }));
+    expect(written).toEqual(["done\n"]);
+    expect(lines.at(-1)).toContain("result output finished");
+    expect(run.stops()).toEqual([]);
+    expect(code).toBe(1);
+  });
+});

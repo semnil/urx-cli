@@ -19,6 +19,8 @@ describe("a command line's arguments (T1)", () => {
     // A `#` inside a line is ordinary text, not a comment.
     expect(tokensOf("--value #1")).toEqual(["--value", "#1"]);
     expect(tokensOf("名前 '名 前'")).toEqual(["名前", "名 前"]);
+    expect(tokensOf("a b \t")).toEqual(["a", "b"]);
+    expect(tokensOf("   ")).toEqual([]);
   });
 
   it("refuse an unterminated quote", () => {
@@ -86,5 +88,7 @@ describe("reading a command file (C9)", () => {
     writeFileSync(over, Buffer.alloc(FILE_BYTES + 1, 0x23));
     expect(await readCommandFile(over)).toEqual({ code: "invalid_input", message: `The command file is larger than ${FILE_BYTES} bytes.` });
     expect(await readCommandFile(join(folder, "missing.txt"))).toEqual({ code: "file_error", message: "The command file could not be opened." });
+    // A folder opens, but cannot be read as a file (Windows refuses to open one).
+    if (process.platform !== "win32") expect(await readCommandFile(folder)).toEqual({ code: "file_error", message: "The command file could not be read." });
   });
 });

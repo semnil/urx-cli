@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { laterFailure, operationFailure } from "./messages.js";
+import { laterFailure, operationFailure, stderrFailure, stdoutFailure } from "./messages.js";
 
 describe("a shared operation's failure message", () => {
   it("say of a send that did not finish only that it was attempted, never that the request was sent", () => {
@@ -27,5 +27,14 @@ describe("a cause found after an operation's first stop", () => {
     // A cleanup failure whose record names no request is placed at its lifecycle phase.
     expect(laterFailure({ code: "connection_lost", phase: "subscription" }).message).toBe("The connection was lost while registering for notifications.");
     expect(laterFailure({ code: "teardown_timeout", phase: "subscription" })).toEqual(operationFailure({ code: "teardown_timeout", phase: "send", progress: null }));
+  });
+});
+
+describe("a failed write of a standard stream", () => {
+  it("name the stream, and the deadline for a timeout", () => {
+    expect(stdoutFailure("output_timeout")).toEqual({ code: "output_timeout", message: "Standard output did not accept the output within 5 seconds." });
+    expect(stdoutFailure("output_error")).toEqual({ code: "output_error", message: "Standard output could not be written." });
+    expect(stderrFailure("output_timeout")).toEqual({ code: "output_timeout", message: "Standard error did not accept the output within 5 seconds." });
+    expect(stderrFailure("output_error")).toEqual({ code: "output_error", message: "Standard error could not be written." });
   });
 });

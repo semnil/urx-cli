@@ -49,6 +49,34 @@ describe("the terminal output at the prompt (U5)", () => {
     expect([written, failures, output.failure]).toEqual([[], ["output_error"], "output_error"]);
   });
 
+  it("report a write the terminal throws on as output_error, once, and write nothing after it", () => {
+    let throws = true;
+    const { target, written } = terminal(() => "accept");
+    const accepting = target.write;
+    target.write = (chunk, callback) => {
+      if (throws) throw new Error("EBADF");
+      return accepting(chunk, callback);
+    };
+    const failures: string[] = [];
+    const output = new EditorOutput(target, (failure) => failures.push(failure));
+    expect(output.write("urx> ")).toBe(false);
+    throws = false;
+    expect(output.write("x")).toBe(false);
+    expect([written, failures, output.failure]).toEqual([[], ["output_error"], "output_error"]);
+  });
+
+  it("stop passing the terminal's events to a listener taken off with off", () => {
+    const { target, events } = terminal(() => "accept");
+    const output = new EditorOutput(target, () => {});
+    let resized = 0;
+    const listener = () => (resized += 1);
+    output.on("resize", listener);
+    events.emit("resize");
+    expect(output.off("resize", listener)).toBe(output);
+    events.emit("resize");
+    expect(resized).toBe(1);
+  });
+
   it("report a write not accepted within the deadline as output_timeout", async () => {
     const { target } = terminal(() => "never");
     const failures: string[] = [];

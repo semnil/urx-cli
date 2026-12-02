@@ -38,4 +38,18 @@ describe("Tab completion at the console prompt (U1)", () => {
   it("complete nothing inside an open quote", () => {
     expect(complete('channel name set --channel 1 --value "Vo')).toEqual([[], ""]);
   });
+
+  it("read a closed quote, a doubled quote inside one and repeated blanks as the console does", () => {
+    // `"Vo""x"` is one closed word, so the next word is an argument name again.
+    expect(complete('channel name set --channel 1 --value "Vo""x" --')).toEqual([["--json"], "--"]);
+    expect(complete("channel name set --value 'a' --")).toEqual([["--channel", "--json"], "--"]);
+    // A doubled quote keeps the quote open: no completion yet.
+    expect(complete('channel name set --channel 1 --value "Vo""')).toEqual([[], ""]);
+    expect(complete("channel  fader \t set  --channel 1  --j")).toEqual([["--json"], "--j"]);
+  });
+
+  it("complete no value after `--name=` for a name the command does not take", () => {
+    expect(complete("channel on set --frobnicate=o")).toEqual([[], "--frobnicate=o"]);
+    expect(complete("channel on set --json=o")).toEqual([[], "--json=o"]);
+  });
 });
