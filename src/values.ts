@@ -468,26 +468,31 @@ export function writablePairs(setting: SettingId, model: Model, target: object):
  * named together, and what a read gives besides.
  */
 function pairValueHelp(setting: SettingId, rule: PairSettingRule): { readonly value: string; readonly placeholder: string } {
-  const groups: { readonly text: string; readonly keys: string[] }[] = [];
-  for (const { key, target, models } of pairDestinations(rule)) {
-    const byModel: { readonly models: Model[]; readonly tokens: readonly string[] }[] = [];
-    for (const model of models) {
-      const tokens = writablePairs(setting, model, target);
-      const same = byModel.find((each) => each.tokens.length === tokens.length && each.tokens.every((token, index) => token === tokens[index]));
-      if (same === undefined) byModel.push({ models: [model], tokens });
-      else same.models.push(model);
-    }
-    const text = byModel.map(({ models: on, tokens }) => `${all(tokens)} on ${on.length === MODELS.length ? "every model" : all(on)}`).join("; ");
-    const group = groups.find((each) => each.text === text);
-    if (group === undefined) groups.push({ text, keys: [key] });
-    else group.keys.push(key);
-  }
-  // A recorder's pairs by their numbers.
-  const where = (keys: readonly string[]) => `${rule.target === "track-pair" ? "track pair " : ""}${all(keys)}`;
+  let value: string | undefined;
   return {
-    value: `${ruleHelp(rule.value).value}. A write takes ${groups.map(({ text, keys }) => `on ${where(keys)}: ${text}`).join("; ")}; another source is refused as unsupported. A read gives ${rule.value.split} where the two sides form no source in order`,
     placeholder: "<source>",
+    get value() { return value ??= describePairs(); },
   };
+
+  function describePairs(): string {
+    const groups: { readonly text: string; readonly keys: string[] }[] = [];
+    for (const { key, target, models } of pairDestinations(rule)) {
+      const byModel: { readonly models: Model[]; readonly tokens: readonly string[] }[] = [];
+      for (const model of models) {
+        const tokens = writablePairs(setting, model, target);
+        const same = byModel.find((each) => each.tokens.length === tokens.length && each.tokens.every((token, index) => token === tokens[index]));
+        if (same === undefined) byModel.push({ models: [model], tokens });
+        else same.models.push(model);
+      }
+      const text = byModel.map(({ models: on, tokens }) => `${all(tokens)} on ${on.length === MODELS.length ? "every model" : all(on)}`).join("; ");
+      const group = groups.find((each) => each.text === text);
+      if (group === undefined) groups.push({ text, keys: [key] });
+      else group.keys.push(key);
+    }
+    // A recorder's pairs by their numbers.
+    const where = (keys: readonly string[]) => `${rule.target === "track-pair" ? "track pair " : ""}${all(keys)}`;
+    return `${ruleHelp(rule.value).value}. A write takes ${groups.map(({ text, keys }) => `on ${where(keys)}: ${text}`).join("; ")}; another source is refused as unsupported. A read gives ${rule.value.split} where the two sides form no source in order`;
+  }
 }
 
 /** The help of a setting's value: one rule's, each band's with the bands that lack it named, or each kind of channel's. */

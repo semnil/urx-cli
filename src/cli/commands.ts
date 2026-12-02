@@ -212,7 +212,7 @@ function valueArguments(setting: SettingBinding): ArgumentSpec[] {
       { name: "side", kind: "value", placeholder: "left|right", description: "The side of that stereo channel to select", required: true },
     ];
   }
-  if (setting.target !== "knob") return [{ name: "value", kind: "value", placeholder: setting.placeholder, description: setting.value, required: true }];
+  if (setting.target !== "knob") return [{ name: "value", kind: "value", get placeholder() { return setting.placeholder; }, get description() { return setting.value; }, required: true }];
   return [
     { name: "function", kind: "value", placeholder: "<function>", description: `The function. ${setting.value}`, required: true },
     { name: "parameter1", kind: "value", placeholder: "<parameter1>", description: "The first parameter, as the triple names it", required: true },
