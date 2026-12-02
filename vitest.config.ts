@@ -20,8 +20,11 @@ const srcAsDist = (): Plugin => {
   return {
     name: "urx-src-as-dist",
     enforce: "pre",
-    configureVitest({ vitest }) {
+    configureVitest({ vitest, defineCacheKeyGenerator }) {
       measuring = vitest.config.coverage.enabled;
+      // A module's cached transform keeps where it resolved to: one cache for each side, so that a run without
+      // coverage never takes a module a coverage run cached from dist/.
+      defineCacheKeyGenerator(() => (measuring ? "urx-src-as-dist" : "urx-src"));
     },
     async resolveId(source, importer, options) {
       if (!measuring) return null;
