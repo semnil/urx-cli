@@ -1,8 +1,10 @@
 import { fileURLToPath } from "node:url";
 import { defineConfig, type Plugin } from "vitest/config";
 
-const SRC = fileURLToPath(new URL("./src/", import.meta.url));
-const DIST = fileURLToPath(new URL("./dist/", import.meta.url));
+/** A folder of the checkout as Vite names a module's path: with `/` between its parts, on Windows too. */
+const folder = (path: string) => fileURLToPath(new URL(path, import.meta.url)).replaceAll("\\", "/");
+const SRC = folder("./src/");
+const DIST = folder("./dist/");
 
 /**
  * Under coverage, a test that imports a module of src/ runs the one tsc built into dist/, as
@@ -10,24 +12,30 @@ const DIST = fileURLToPath(new URL("./dist/", import.meta.url));
  * Measured both ways, as the TypeScript itself and through dist/, a branch comes out as two
  * records that rarely agree on where it and its arms end, and the counts vitest gives the
  * mapped one when both ways ran can be another range's, an arm never taken among them.
- * src/build-info.ts stays as it is: dist/build-info.js is written by scripts/build-info.mjs.
+ * Whether coverage is on is read from vitest's resolved configuration, however it was asked
+ * for. src/build-info.ts stays as it is: dist/build-info.js is written by scripts/build-info.mjs.
  */
-const srcAsDist = (): Plugin => ({
-  name: "urx-src-as-dist",
-  enforce: "pre",
-  async resolveId(source, importer, options) {
-    const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
-    const id = resolved?.id;
-    if (id === undefined || !id.startsWith(SRC) || !id.endsWith(".ts") || id.endsWith(".test.ts") || id.endsWith(".d.ts")) return null;
-    const module = id.slice(SRC.length, -".ts".length);
-    return module === "build-info" ? null : `${DIST}${module}.js`;
-  },
-});
-
-const coverage = process.argv.some((arg) => arg === "--coverage" || arg.startsWith("--coverage."));
+const srcAsDist = (): Plugin => {
+  let measuring = false;
+  return {
+    name: "urx-src-as-dist",
+    enforce: "pre",
+    configureVitest({ vitest }) {
+      measuring = vitest.config.coverage.enabled;
+    },
+    async resolveId(source, importer, options) {
+      if (!measuring) return null;
+      const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
+      const id = resolved?.id;
+      if (id === undefined || !id.startsWith(SRC) || !id.endsWith(".ts") || id.endsWith(".test.ts") || id.endsWith(".d.ts")) return null;
+      const module = id.slice(SRC.length, -".ts".length);
+      return module === "build-info" ? null : `${DIST}${module}.js`;
+    },
+  };
+};
 
 export default defineConfig({
-  plugins: coverage ? [srcAsDist()] : [],
+  plugins: [srcAsDist()],
   test: {
     include: ["src/**/*.test.ts", "test/**/*.test.ts", "scripts/**/*.test.mjs"],
     // `pnpm test:coverage` (CI, macOS) writes coverage/lcov.info, which ci.yml uploads to Codecov.
