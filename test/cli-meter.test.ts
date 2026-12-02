@@ -5,6 +5,8 @@
 // omissions per side (O15), the reception deadlines (M8) and the release of
 // the subscription. Needs `pnpm build` and `pnpm build:native`.
 
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { MeterClock } from "../src/meter.js";
 import { startPeer, type Peer, type PeerUnit } from "./device-center-peer.js";
@@ -846,9 +848,20 @@ describe("a meter watch's selections, rows and endings", () => {
   });
 
   it("load the addon beside the built module when run with the process's own io, and start no discovery once standard error fails (U5)", async () => {
+    // The process's own io names no port, so a discovery would reach the Device Center this machine runs: the addon
+    // the command loads (the one module of that path) has its discovery recorded and answered with no device instead.
+    const addon = createRequire(import.meta.url)(fileURLToPath(new URL("native/urx-native.node", dist))) as { discover: (...args: unknown[]) => Promise<unknown> };
+    const discoveries: unknown[][] = [];
+    const discover = vi.spyOn(addon, "discover").mockImplementation((...args) => (discoveries.push(args), Promise.resolve({ kind: "success", value: [] })));
     const listeners = process.listenerCount("SIGINT");
     const noted = (chunk: string) => chunk.includes("discovery started");
-    const result = await urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--verbose", "--json"], 0, { processIo: true, stderr: (chunk) => (noted(chunk) ? new Error("the reader went away") : null) });
+    let result: Awaited<ReturnType<typeof urx>>;
+    try {
+      result = await urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--verbose", "--json"], 0, { processIo: true, stderr: (chunk) => (noted(chunk) ? new Error("the reader went away") : null) });
+    } finally {
+      discover.mockRestore();
+    }
+    expect(discoveries).toEqual([]);
     expect(result.exit).toBe(1);
     // The addon loaded and checked its identity; the command stopped at the failed line, before any discovery.
     expect(records(result.stdout)).toEqual([expect.objectContaining({ data: expect.objectContaining({ device: null }), error: { code: "output_error", message: "Standard error could not be written." } })]);
