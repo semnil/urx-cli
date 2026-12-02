@@ -76,11 +76,17 @@ const binding = (spec: SettingBinding): SettingBinding => {
   if (settingDefinitions[spec.setting].rule.target !== spec.target) throw new Error(`the target syntax of ${spec.setting} is not its definition's`);
   // A knob assignment is three strings, each its own component (F12-K-A), read and shown apart from the value rules.
   if (spec.target !== "knob" && !isSupportedSetting(spec.setting)) throw new Error(`the value of ${spec.setting} is not one this CLI reads`);
-  return Object.freeze({ ...spec, path: Object.freeze([...spec.path]) });
+  return Object.freeze(Object.defineProperties({}, {
+    ...Object.getOwnPropertyDescriptors(spec),
+    path: { value: Object.freeze([...spec.path]), enumerable: true },
+  })) as SettingBinding;
 };
 
 /** A source pair's binding with the read-only binding of one of its sides or tracks (F07-R-B). */
-const paired = (pair: SettingBinding, side: SettingBinding): SettingBinding => Object.freeze({ ...pair, sideRead: side });
+const paired = (pair: SettingBinding, side: SettingBinding): SettingBinding => Object.freeze(Object.defineProperties({}, {
+  ...Object.getOwnPropertyDescriptors(pair),
+  sideRead: { value: side, enumerable: true },
+})) as SettingBinding;
 
 /**
  * A binding whose `--value` help comes from the shared value rule (its range,
@@ -95,8 +101,8 @@ const ruled = (
   writeNote?: string,
   { identifier = false, effects, notes: paragraphs }: { readonly identifier?: boolean; readonly effects?: string; readonly notes?: readonly string[] } = {},
 ): SettingBinding => {
-  const help = settingValueHelp(setting);
-  const value = identifier ? `${help.value}, as ASCII digits only (leading zeros allowed), with no sign or decimal point` : help.value;
+  let help: ReturnType<typeof settingValueHelp> | undefined;
+  const valueHelp = () => (help ??= settingValueHelp(setting));
   // A condition only a write has, and what a write can do, go with --value, which only set takes.
   const notes = [writeNote, prerequisiteNote(setting), effects].filter((note): note is string => note !== undefined);
   return binding({
@@ -104,8 +110,12 @@ const ruled = (
     setting,
     target,
     summary: `${summary}${modelsNote(setting)}`,
-    value: notes.length === 0 ? value : `${value}. ${notes.join(". ")}`,
-    placeholder: help.placeholder,
+    get value() {
+      const text = valueHelp().value;
+      const value = identifier ? `${text}, as ASCII digits only (leading zeros allowed), with no sign or decimal point` : text;
+      return notes.length === 0 ? value : `${value}. ${notes.join(". ")}`;
+    },
+    get placeholder() { return valueHelp().placeholder; },
     ...(identifier ? { identifier } : {}),
     ...(effects === undefined ? {} : { effects }),
     ...(paragraphs === undefined ? {} : { notes: paragraphs }),
