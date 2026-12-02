@@ -390,3 +390,178 @@ describe("a Ctrl+C, or a failed write, while the output is written (E1, O14, U5)
     }
   });
 });
+
+/**
+ * Runs the built `runFile` on `path` with an io of the test's own: its Ctrl+C,
+ * standard output and error, and an addon that cannot be loaded unless a run
+ * that reaches a device names a listening peer (`listPort`).
+ */
+async function runWith(
+  path: string,
+  options: {
+    readonly json?: boolean;
+    readonly interrupts?: ReturnType<typeof interrupts>;
+    /** Called once the run's Ctrl+C is subscribed, before the run starts. */
+    readonly started?: () => void;
+    readonly stdout?: (chunk: string, done: (error?: Error | null) => void) => void;
+  } = {},
+) {
+  const { runFile } = (await import(new URL("run.js", dist).href)) as typeof import("../src/run.js");
+  const { CommandInterruption } = (await import(new URL("interrupts.js", dist).href)) as typeof import("../src/interrupts.js");
+  const { Diagnostics } = (await import(new URL("diagnostics.js", dist).href)) as typeof import("../src/diagnostics.js");
+  const { BUILD_INFO } = (await import(new URL("build-info.js", dist).href)) as typeof import("../src/build-info.js");
+  const interruption = new CommandInterruption((options.interrupts ?? interrupts()).value);
+  const chunks = { stdout: [] as string[], stderr: [] as string[] };
+  const stderr = { write: (chunk: string, done: (error?: Error | null) => void) => (chunks.stderr.push(chunk), done(null), true) };
+  const runtime = { version: process.versions.node, platform: process.platform, arch: process.arch };
+  const diagnostics = new Diagnostics({ stderr, verbose: false, build: BUILD_INFO, runtime, now: () => performance.now(), interruption }, "run");
+  const stdout = {
+    write: (chunk: string, done: (error?: Error | null) => void) => {
+      chunks.stdout.push(chunk);
+      if (options.stdout === undefined) done(null);
+      else options.stdout(chunk, done);
+      return true;
+    },
+  };
+  const io = { stdout, diagnostics, addon: () => ({ ok: false, problem: "missing" }) as const, interruption };
+  options.started?.();
+  const exit = await runFile(io, { file: path, arguments: new Map() }, options.json ?? true);
+  return { exit, stdout: chunks.stdout.join(""), stderr: chunks.stderr.join("") };
+}
+
+describe("a command file's run before and after its lines (B1, O14, E1)", () => {
+  it("end at a second Ctrl+C before the file is read, with nothing read, run or written", async () => {
+    const signals = interrupts();
+    // The file holds a line that a read would refuse: nothing reports it.
+    const run = await runWith(file("channel fader frobnicate --channel 1\n"), { interrupts: signals, started: () => (signals.send(), signals.send()) });
+    expect(run).toEqual({ exit: 130, stdout: "", stderr: "" });
+  });
+
+  it("report an addon that cannot be loaded as the run's failure, every checked line unrun and no line failed", async () => {
+    const run = await runWith(file("channel on get --channel 1\n# a comment\nchannel on set --channel 2 --value off\n"));
+    expect(run.exit).toBe(1);
+    expect(records(run.stdout)).toEqual([
+      {
+        type: "summary",
+        command: "run",
+        data: { mode: "execute", device: null, commands: [{ line: 1, outcome: "not_run" }, { line: 3, outcome: "not_run" }], failure_line: null },
+        error: { code: "internal_error", message: "The native addon could not be loaded." },
+      },
+    ]);
+  });
+
+  it("tell a person which line failed, after the counts", async () => {
+    const at = await unit();
+    const run = await urx(["run", file("channel on get --channel 1\nchannel fader set --channel 1 --value loud\n")], at.listPort);
+    expect(run.exit).toBe(2);
+    expect(run.stdout).toBe("run: 0 succeeded, 0 failed, 2 not run; line 2 failed\n");
+    expect(run.stderr).toBe("urx: invalid_input: Line 2: --value is not one of the values `channel fader set` takes.\n");
+    expect(at.requests).toEqual([]);
+  });
+
+  it("run on the device --device names", async () => {
+    const at = await unit({ parameters: { "140:0:0": 1 } });
+    const run = await urx(["run", file("channel on get --channel 1\n"), "--device", "<id-a>", "--json"], at.listPort);
+    expect(run.exit).toBe(0);
+    expect(records(run.stdout).at(-1)).toMatchObject({ type: "summary", data: { device: { id: "<id-a>", model: "URX44" }, commands: [{ line: 1, outcome: "succeeded" }] }, error: null });
+    expect(at.requests).toEqual([...CONNECT, get("140:0:0")]);
+  });
+
+  it("end at a second Ctrl+C while the summary is written, writing nothing more", async () => {
+    const signals = interrupts();
+    let summaries = 0;
+    // The summary's write never completes.
+    const pending = runWith(file("# nothing\n"), { interrupts: signals, stdout: () => (summaries += 1) });
+    await vi.waitFor(() => expect(summaries).toBe(1));
+    signals.send();
+    signals.send();
+    const run = await pending;
+    expect(run.exit).toBe(130);
+    expect(run.stderr).toBe("");
+  });
+
+  it("report a summary standard output did not take within 5 seconds, or refused after a Ctrl+C, exiting 1 or 130", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let summaries = 0;
+      const pending = runWith(file("# nothing\n"), { stdout: () => (summaries += 1) });
+      await vi.waitFor(() => expect(summaries).toBe(1));
+      await vi.advanceTimersByTimeAsync(5_000);
+      const late = await pending;
+      expect(late.exit).toBe(1);
+      expect(late.stderr).toBe("urx: output_timeout: Standard output did not accept the output within 5 seconds.\n");
+    } finally {
+      vi.useRealTimers();
+    }
+    const signals = interrupts();
+    const run = await runWith(file("# nothing\n"), {
+      interrupts: signals,
+      stdout: (_chunk, done) => {
+        signals.send();
+        done(Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+      },
+    });
+    expect(run.exit).toBe(130);
+    expect(run.stderr).toBe("urx: output_error: Standard output could not be written.\n");
+  });
+
+  it("report the guard's failed release beside a line whose result could not be written, keeping that line's exit (E3)", async () => {
+    const at = await unit({ parameters: { "140:0:0": 1 }, registrationResponses: { [`${LOCK}?operation=unregist`]: 404 } });
+    const closed = () => Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+    const run = await urx(["run", file("channel on set --channel 1 --value off\nchannel on get --channel 2\n"), "--json"], at.listPort, { stdout: (_chunk, index) => (index === 0 ? closed() : null) });
+    expect(run.exit).toBe(1);
+    // Nothing more is written once standard output failed: no summary.
+    expect(run.stdout).toBe("");
+    expect(run.stderr.split("\n").filter((line) => line.startsWith("urx: "))).toEqual([
+      "urx: Firmware compatibility has not been verified.",
+      "urx: output_error: Standard output could not be written.",
+      "urx: also: device_rejected: The device rejected the request while its response was awaited.",
+    ]);
+    expect(at.requests.filter((line) => line.includes("operation=value"))).toEqual([value("140:0:0")]);
+    expect(at.requests).not.toContain(get("140:0:1"));
+  });
+});
+
+describe("a command file's one Console Lock guard at a Ctrl+C (F20-L-A, I3, U5)", () => {
+  const lines = "channel on set --channel 1 --value off\nchannel on get --channel 2\n";
+
+  it("end at a second Ctrl+C while the guard registers for a write line, or the line's fresh lock read or write awaits its answer, writing nothing more", async () => {
+    const cases = [
+      [{ holdRegistrations: true }, `<id-a> post ${LOCK}?operation=regist`],
+      [{ holdReads: [LOCK] }, `<id-a> get ${LOCK}`],
+      [{ holdWrites: ["/vd/parameters/140:0:0"] }, value("140:0:0")],
+    ] as const;
+    for (const [held, awaited] of cases) {
+      const at = await unit({ parameters: { "140:0:0": 1, "140:0:1": 1 }, ...held });
+      const interrupt = interrupts();
+      const pending = urx(["run", file(lines), "--json"], at.listPort, { interrupts: interrupt });
+      await vi.waitFor(() => expect(at.requests).toContain(awaited));
+      interrupt.send();
+      interrupt.send();
+      const run = await pending;
+      expect(run.exit, awaited).toBe(130);
+      // Neither the line's result nor the summary is written, and the next line never starts.
+      expect(run.stdout, awaited).toBe("");
+      expect(at.requests, awaited).not.toContain(get("140:0:1"));
+      await at.close();
+      peer = undefined;
+    }
+  });
+
+  it("send no value after a Ctrl+C that came while a write line's lock was read, though the read found it off", async () => {
+    const at = await unit({ parameters: { "140:0:0": 1, "140:0:1": 1 }, holdReads: [LOCK] });
+    const interrupt = interrupts();
+    const pending = urx(["run", file(lines), "--json"], at.listPort, { interrupts: interrupt });
+    await vi.waitFor(() => expect(at.requests).toContain(`<id-a> get ${LOCK}`));
+    interrupt.send();
+    const timer = setInterval(() => at.answerHeld(), 10);
+    const run = await pending;
+    clearInterval(timer);
+    expect(run.exit).toBe(130);
+    const [result, summary] = records(run.stdout);
+    expect(result).toMatchObject({ type: "result", data: { outcome: "not_sent", line: 1 }, error: { code: "interrupted" } });
+    expect(summary).toMatchObject({ type: "summary", data: { commands: [{ line: 1, outcome: "failed" }, { line: 2, outcome: "not_run" }], failure_line: 1 }, error: { code: "interrupted" } });
+    expect(at.requests.filter((line) => line.endsWith("operation=value"))).toEqual([]);
+    expect(at.requests.at(-1)).toBe(`<id-a> post ${LOCK}?operation=unregist`);
+  });
+});

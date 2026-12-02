@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CHUNK_BYTES, fileOutput, processOutput, writeChunksWithDeadline, writeWithDeadline, type OutputStream, type ProcessOutput } from "./output.js";
+import { CHUNK_BYTES, fileOutput, processOutput, stdoutFailureLine, writeChunksWithDeadline, writeWithDeadline, type OutputStream, type ProcessOutput } from "./output.js";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -131,6 +131,19 @@ describe("file output", () => {
     expect(await result(fileOutput(1, { write: writer([3, Object.assign(new Error("full"), { code: "ENOSPC" })]).write }), "abcdefgh")).toBeInstanceOf(Error);
     expect(await result(fileOutput(1, { write: writer([0]).write }), "abc")).toBeInstanceOf(Error);
   });
+
+  it("fail with an Error even when the write throws something that is not one", async () => {
+    const failed = await result(
+      fileOutput(1, {
+        write: () => {
+          throw "EIO";
+        },
+      }),
+      "abc",
+    );
+    expect(failed).toBeInstanceOf(Error);
+    expect((failed as Error).message).toBe("EIO");
+  });
 });
 
 describe("process output selection", () => {
@@ -239,5 +252,31 @@ describe("one output operation in bounded writes (O7, F18-Z-A)", () => {
     const stream: OutputStream = { write: (chunk, done) => (written.push(chunk), done(written.length === 1 ? new Error("EPIPE") : null), true) };
     expect(await writeChunksWithDeadline(stream, ["a".repeat(CHUNK_BYTES), "b"])).toBe("output_error");
     expect(written).toHaveLength(1);
+  });
+
+  it("write nothing and succeed when there is nothing to write", async () => {
+    const written: string[] = [];
+    const stream: OutputStream = { write: (chunk, done) => (written.push(chunk), done(), true) };
+    expect(await writeChunksWithDeadline(stream, [])).toBeNull();
+    expect(await writeChunksWithDeadline(stream, ["", ""])).toBeNull();
+    expect(written).toEqual([]);
+  });
+
+  it("report output_error and write nothing held when a piece cannot be produced", async () => {
+    const written: string[] = [];
+    const stream: OutputStream = { write: (chunk, done) => (written.push(chunk), done(), true) };
+    function* pieces() {
+      yield "held";
+      throw new Error("a piece failed");
+    }
+    expect(await writeChunksWithDeadline(stream, pieces())).toBe("output_error");
+    expect(written).toEqual([]);
+  });
+});
+
+describe("the standard-error line of a failed standard output", () => {
+  it("name the deadline for a timeout and the write for an error", () => {
+    expect(stdoutFailureLine("output_timeout")).toBe("urx: standard output did not accept the output within 5 seconds.\n");
+    expect(stdoutFailureLine("output_error")).toBe("urx: standard output could not be written.\n");
   });
 });

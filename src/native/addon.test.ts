@@ -103,6 +103,17 @@ describe("addon loading", () => {
     expect(openAddon(expected, url, () => addonWith(() => reported()))).toMatchObject({ ok: true });
   });
 
+  it("load an addon with every export it requires, and refuse to open one that cannot be loaded or cannot tell its identity", () => {
+    const complete = addonWith(() => reported());
+    expect(loadAddon(url, () => complete)).toEqual({ ok: true, addon: complete });
+    expect(
+      openAddon(expected, url, () => {
+        throw new Error("Cannot find module");
+      }),
+    ).toEqual({ ok: false, problem: "missing" });
+    for (const module of [null, {}, { buildIdentity: "0.1.0" }]) expect(openAddon(expected, url, () => module), JSON.stringify(module)).toEqual({ ok: false, problem: "malformed" });
+  });
+
   it("open only an addon whose identity matches", () => {
     expect(openAddon(expected, url, () => addonWith(() => reported()))).toMatchObject({ ok: true });
     expect(openAddon(expected, url, () => addonWith(() => reported({ bridgeRevision: 9 })))).toEqual({ ok: false, problem: "bridge_mismatch" });

@@ -1746,3 +1746,84 @@ describe("the channel processing settings (F04)", () => {
     expect(at.requests.filter((line) => line.includes("/vd/parameters/"))).toEqual([]);
   });
 });
+
+describe("a write's Console Lock guard at a Ctrl+C (F20-L-A, I3, U5)", () => {
+  const write = "<id-a> post /vd/parameters/140:0:0?operation=value";
+
+  it("end at a second Ctrl+C while the guard registers, writing no result and sending no value", async () => {
+    const at = await unit({ holdRegistrations: true });
+    const interrupt = interrupts();
+    const pending = urx(["channel", "on", "set", "--channel", "1", "--value", "off", "--json"], at.listPort, { interrupts: interrupt });
+    await vi.waitFor(() => expect(at.requests).toContain(`<id-a> post ${LOCK}?operation=regist`));
+    interrupt.send();
+    interrupt.send();
+    const result = await pending;
+    expect(result.exit).toBe(130);
+    expect(result.stdout).toBe("");
+    expect(at.requests).not.toContain(write);
+    expect(at.requests).not.toContain(`<id-a> get ${LOCK}`);
+  });
+
+  it("end at a second Ctrl+C while the write awaits its answer, writing no result", async () => {
+    const at = await unit({ parameters: { "140:0:0": 1 }, holdWrites: ["/vd/parameters/140:0:0"] });
+    const interrupt = interrupts();
+    const pending = urx(["channel", "on", "set", "--channel", "1", "--value", "off", "--json"], at.listPort, { interrupts: interrupt });
+    await vi.waitFor(() => expect(at.requests).toContain(write));
+    interrupt.send();
+    interrupt.send();
+    const result = await pending;
+    expect(result.exit).toBe(130);
+    expect(result.stdout).toBe("");
+    expect(at.requests.filter((line) => line.endsWith("operation=value"))).toEqual([write]);
+  });
+
+  it("send no value after a Ctrl+C that came while the lock was read, though the read found it off, and release the guard", async () => {
+    const at = await unit({ holdReads: [LOCK] });
+    const interrupt = interrupts();
+    const pending = urx(["channel", "on", "set", "--channel", "1", "--value", "off", "--json"], at.listPort, { interrupts: interrupt });
+    await vi.waitFor(() => expect(at.requests).toContain(`<id-a> get ${LOCK}`));
+    interrupt.send();
+    // The sent lock read is answered after the Ctrl+C, with the lock off.
+    const timer = setInterval(() => at.answerHeld(), 10);
+    const result = await pending;
+    clearInterval(timer);
+    expect(result.exit).toBe(130);
+    expect(JSON.parse(result.stdout)).toMatchObject({ data: { outcome: "not_sent" }, error: { code: "interrupted" } });
+    expect(result.stderr).not.toContain("also:");
+    expect(at.requests).toEqual([...CONNECT, `<id-a> post ${LOCK}?operation=regist`, `<id-a> get ${LOCK}`, `<id-a> post ${LOCK}?operation=unregist`]);
+  });
+});
+
+describe("a knob write whose first step is left unanswered (O11, K34, E1)", () => {
+  const knob = ["knob", "assignment", "set", "--bank", "2", "--knob", "c", "--function", "Monitor", "--parameter1", "Monitor 2", "--parameter2", "Level", "--json"];
+  const first = "<id-a> post /vd/parameters/770:0:6?operation=value";
+
+  it("exit 5 for a step whose acceptance is unknown, the later steps not sent", async () => {
+    const at = await unit({ holdWrites: ["/vd/parameters/770:0:6"] });
+    const set = await urx(knob, at.listPort);
+    expect(set.exit).toBe(5);
+    const record = JSON.parse(set.stdout);
+    expect(record.error.code).toBe("response_timeout");
+    expect(record.data.steps.map((step: { outcome: string; error: { code: string } | null }) => [step.outcome, step.error?.code ?? null])).toEqual([
+      ["uncertain", "response_timeout"],
+      ["not_sent", null],
+      ["not_sent", null],
+    ]);
+    expect(at.requests.filter((line) => line.endsWith("operation=value"))).toEqual([first]);
+  });
+
+  it("keep a Ctrl+C's exit 130 when the step it came during is left unanswered", async () => {
+    const at = await unit({ holdWrites: ["/vd/parameters/770:0:6"] });
+    const interrupt = interrupts();
+    const pending = urx(knob, at.listPort, { interrupts: interrupt });
+    await vi.waitFor(() => expect(at.requests).toContain(first));
+    interrupt.send();
+    // The held write is never answered.
+    const set = await pending;
+    expect(set.exit).toBe(130);
+    const record = JSON.parse(set.stdout);
+    expect(record.error.code).toBe("interrupted");
+    expect(record.data.steps.map((step: { outcome: string }) => step.outcome)).toEqual(["uncertain", "not_sent", "not_sent"]);
+    expect(at.requests.filter((line) => line.endsWith("operation=value"))).toEqual([first]);
+  });
+});

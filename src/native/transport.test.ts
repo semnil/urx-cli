@@ -242,6 +242,32 @@ describe("subscriptions through the addon transport", () => {
     transport.prepareSubscription([address], transport.createOperation(), () => {});
     expect(() => transport.prepareSubscription([address], transport.createOperation(), () => {})).toThrow();
     expect(second.calls).toEqual([["release"]]);
+    // A release that throws at once is left to the connection's close; the refusal is the same.
+    const throwing: NativeSubscription = {
+      token: "token-1",
+      activate: () => Promise.resolve(success),
+      release: () => {
+        throw new Error("binding");
+      },
+    };
+    const routed = [subscription("token-1").native, throwing];
+    const again = new AddonTransport(native({ prepareSubscription: () => ({ kind: "success", value: routed.shift() }) }).connection);
+    again.prepareSubscription([address], again.createOperation(), () => {});
+    let thrown: unknown;
+    try {
+      again.prepareSubscription([address], again.createOperation(), () => {});
+    } catch (error) {
+      thrown = error;
+    }
+    expect(operationFailureOf(thrown)).toEqual({ code: "internal_error", phase: "admission", progress: null });
+    // A release that rejects later is not waited for either.
+    let released = 0;
+    const rejecting: NativeSubscription = { token: "token-1", activate: () => Promise.resolve(success), release: () => (released++, Promise.reject(new Error("binding"))) };
+    const pending = [subscription("token-1").native, rejecting];
+    const third = new AddonTransport(native({ prepareSubscription: () => ({ kind: "success", value: pending.shift() }) }).connection);
+    third.prepareSubscription([address], third.createOperation(), () => {});
+    expect(() => third.prepareSubscription([address], third.createOperation(), () => {})).toThrow();
+    expect(released).toBe(1);
   });
 
   it("report a subscription call cancelled by cancelAll with the cause it was cancelled for, and the first cause only", async () => {
@@ -322,6 +348,36 @@ describe("subscriptions through the addon transport", () => {
     // A request phase outside a subscription call is not a record the adapter trusts.
     const admission = { kind: "failure", failure: { kind: "cause", code: "device_rejected", phase: "admission", request: "response" }, cleanup: complete };
     expect(await failureOf(make(admission).activate())).toEqual({ code: "internal_error", phase: "send", progress: null });
+  });
+
+  it("place a registration's failure with no request phase where its cause places it, and keep only a request's cause", async () => {
+    const make = (activation: unknown) => {
+      const sub = subscription("token-1", activation).native;
+      const transport = new AddonTransport(native({ prepareSubscription: () => ({ kind: "success", value: sub }) }).connection);
+      return transport.prepareSubscription([address], transport.createOperation(), () => {});
+    };
+    const failed = (code: string) => ({ kind: "failure", failure: { kind: "cause", code, phase: "subscription", request: null }, cleanup: complete });
+    for (const [code, phase] of [
+      ["invalid_input", "admission"],
+      ["precondition_failed", "admission"],
+      ["not_connected", "admission"],
+      ["send_timeout", "send"],
+      ["teardown_timeout", "send"],
+      ["invalid_response", "response"],
+      ["notification_overflow", "delivery"],
+    ]) {
+      expect(await failureOf(make(failed(code as string)).activate()), code).toEqual({ code, phase, progress: { cleanup: complete } });
+    }
+    // A cause of the connection's own lifecycle is no request's: internal_error, at delivery.
+    expect(await failureOf(make(failed("connection_failed")).activate())).toEqual({ code: "internal_error", phase: "delivery", progress: { cleanup: complete } });
+  });
+
+  it("refuse a subscription call whose binding rejects as internal_error", async () => {
+    const sub: NativeSubscription = { token: "token-1", activate: () => Promise.reject(new Error("binding")), release: () => Promise.reject(new Error("binding")) };
+    const transport = new AddonTransport(native({ prepareSubscription: () => ({ kind: "success", value: sub }) }).connection);
+    const handle = transport.prepareSubscription([address], transport.createOperation(), () => {});
+    expect(await failureOf(handle.activate())).toEqual({ code: "internal_error", phase: "send", progress: null });
+    expect(await failureOf(handle.release())).toEqual({ code: "internal_error", phase: "send", progress: null });
   });
 
   it("report a cancelled activation or admission with the first cause its operation's owner gave cancel", async () => {

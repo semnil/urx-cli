@@ -5,6 +5,8 @@
 // omissions per side (O15), the reception deadlines (M8) and the release of
 // the subscription. Needs `pnpm build` and `pnpm build:native`.
 
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { MeterClock } from "../src/meter.js";
 import { startPeer, type Peer, type PeerUnit } from "./device-center-peer.js";
@@ -38,6 +40,8 @@ function output() {
     chunks,
     started,
     hold: new Set<number>(),
+    /** Writes, by index, that fail as a closed pipe's does. */
+    fail: new Set<number>(),
     release(index: number) {
       held.get(index)?.();
       held.delete(index);
@@ -46,6 +50,10 @@ function output() {
       write: (chunk: string, done: (error?: Error | null) => void) => {
         const index = started.length;
         started.push(performance.now());
+        if (control.fail.has(index)) {
+          done(new Error("EPIPE"));
+          return false;
+        }
         const finish = () => {
           chunks.push(chunk);
           done(null);
@@ -66,6 +74,8 @@ interface Options {
   readonly stderr?: (chunk: string) => Error | null;
   /** The row interval and reception deadline; 5 ms and 300 ms unless a test measures the real ones. */
   readonly timing?: { readonly intervalMs: number; readonly deadlineMs: number; readonly clock?: MeterClock } | null;
+  /** Run as the process runs it, with no device io: its own Ctrl+C, the addon beside the module and Device Center's own list port. */
+  readonly processIo?: boolean;
 }
 
 /**
@@ -119,12 +129,16 @@ async function urx(args: string[], listPort: number, options: Options = {}) {
     },
     build: BUILD_INFO,
     runtime: { version: process.versions.node, platform: process.platform, arch: process.arch },
-    device: {
-      interrupts: options.interrupts?.value ?? { subscribe: () => () => {} },
-      now: () => performance.now(),
-      listPort,
-      ...(options.timing === null ? {} : { meterTiming: options.timing ?? { intervalMs: 5, deadlineMs: 300 } }),
-    },
+    ...(options.processIo === true
+      ? {}
+      : {
+          device: {
+            interrupts: options.interrupts?.value ?? { subscribe: () => () => {} },
+            now: () => performance.now(),
+            listPort,
+            ...(options.timing === null ? {} : { meterTiming: options.timing ?? { intervalMs: 5, deadlineMs: 300 } }),
+          },
+        }),
   });
   return { exit, stdout: stdout.chunks.join(""), stderr: stderr.join("") };
 }
@@ -603,5 +617,275 @@ describe("a meter watch (F10-M-A, M6–M8, O15)", () => {
     interrupt.send();
     const lines = records((await pending).stdout);
     expect(lines[0]?.data).toMatchObject({ target: { engine: "output-insert", band: 2 }, reading: { value: -5.5, state: "finite", unit: "dB" } });
+  });
+});
+
+/**
+ * Counts the readings the watch is handed, wrapping its subscription's handler; the handler itself is unchanged. The
+ * spy is removed by `restore`.
+ */
+async function deliveries() {
+  const { AddonTransport } = (await import(new URL("native/transport.js", dist).href)) as typeof import("../src/native/transport.js");
+  type Routed = Parameters<Parameters<InstanceType<typeof AddonTransport>["prepareMeterSubscription"]>[2]>[0];
+  const { prepareMeterSubscription } = AddonTransport.prototype;
+  let count = 0;
+  const spy = vi.spyOn(AddonTransport.prototype, "prepareMeterSubscription").mockImplementation(function (this: InstanceType<typeof AddonTransport>, addresses, operation, deliver) {
+    return prepareMeterSubscription.call(this, addresses, operation, (routed: Routed) => ((count += 1), deliver(routed)));
+  });
+  return { count: () => count, restore: () => spy.mockRestore() };
+}
+
+describe("a meter watch's selections, rows and endings", () => {
+  it("refuse a reduction watch without exactly one of --channel or --engine, or with a processor or an engine no list has, before looking for a device", async () => {
+    const at = await unit();
+    for (const [args, message] of [
+      [["meter", "reduction", "watch"], "Give exactly one of --channel or --engine."],
+      [["meter", "reduction", "watch", "--channel", "1", "--engine", "input-insert"], "Give exactly one of --channel or --engine."],
+      [["meter", "reduction", "watch", "--channel", "1", "--processor", "limiter"], "--processor takes gate, comp or ducker."],
+      [["meter", "reduction", "watch", "--engine", "side-chain"], "--engine takes input-insert or output-insert."],
+    ] as const) {
+      const result = await urx([...args, "--json"], at.listPort);
+      expect(result.exit, args.join(" ")).toBe(2);
+      expect(records(result.stdout), args.join(" ")).toEqual([expect.objectContaining({ data: expect.objectContaining({ device: null, target: null }), error: { code: "invalid_input", message } })]);
+    }
+    expect(at.requests).toEqual([]);
+  });
+
+  it("show a mono point's readings to a person, over included, on the device --device names", async () => {
+    const at = await unit();
+    const interrupt = interrupts();
+    const stdout = output();
+    const pending = urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--device", "<id-a>"], at.listPort, { interrupts: interrupt, stdout });
+    await until(() => expect(registered(at, "/vd/meters/115:0")).toEqual(["regist"]));
+    at.notify("<id-a>", "/vd/meters/115:0", -125);
+    await until(() => expect(rows(stdout)).toBe(1));
+    at.notify("<id-a>", "/vd/meters/115:0", 32767);
+    await until(() => expect(rows(stdout)).toBe(2));
+    interrupt.send();
+    const result = await pending;
+    expect(result.exit).toBe(130);
+    expect(result.stdout).toMatch(/^channel 1 post: -12\.5 dBFS \(observed [^;]+; omitted so far: 0\)\nchannel 1 post: over \(observed [^;]+; omitted so far: 0\)\nchannel 1 post: watch ended; omitted in total: 0\n$/);
+  });
+
+  it("watch the shared input Insert-FX engine, which takes no band, and end at a reduction reading outside the meter's range", async () => {
+    const at = await unit();
+    const stdout = output();
+    const pending = urx(["meter", "reduction", "watch", "--engine", "input-insert"], at.listPort, { stdout });
+    await until(() => expect(registered(at, "/vd/meters/132:0")).toEqual(["regist"]));
+    at.notify("<id-a>", "/vd/meters/132:0", -55);
+    await until(() => expect(rows(stdout)).toBe(1));
+    // Above 0 dB is no reduction reading.
+    at.notify("<id-a>", "/vd/meters/132:0", 5);
+    const result = await pending;
+    expect(result.exit).toBe(1);
+    expect(result.stdout).toMatch(/^engine input-insert: -5\.5 dB \(observed [^;]+; omitted so far: 0\)\nengine input-insert: watch ended; omitted in total: 0\n$/);
+    expect(result.stderr).toContain("urx: invalid_response: The device sent a engine input-insert reading outside the meter's range.\n");
+    expect(registered(at, "/vd/meters/132:0")).toEqual(["regist", "unregist"]);
+  });
+
+  it("register nothing on a model this CLI does not support, nor for a channel no model has", async () => {
+    peer = await startPeer([UNIT, { id: "<id-b>", model: "URX99", firmware: "1.5.0.1" }]);
+    const unknown = await urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--device", "<id-b>", "--json"], peer.listPort);
+    expect(unknown.exit).toBe(1);
+    expect(records(unknown.stdout)).toEqual([
+      expect.objectContaining({ data: expect.objectContaining({ device: { id: "<id-b>", model: "URX99" } }), error: { code: "unsupported_operation", message: "This CLI does not support the device's model." } }),
+    ]);
+    const nowhere = await urx(["meter", "level", "watch", "--channel", "99", "--tap", "post", "--device", "<id-a>", "--json"], peer.listPort);
+    expect(nowhere.exit).toBe(2);
+    expect(records(nowhere.stdout)[0]?.error).toEqual({ code: "invalid_input", message: "channel 99 post is no meter point." });
+    expect(peer.requests.filter((line) => line.includes("/vd/meters/"))).toEqual([]);
+    await until(() => expect(peer?.openSockets()).toBe(0));
+  });
+
+  it("end at a row standard output does not take, writing nothing to it after (U5, O7)", async () => {
+    const at = await unit();
+    const stdout = output();
+    stdout.fail.add(0);
+    const pending = urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--json"], at.listPort, { stdout });
+    await until(() => expect(registered(at, "/vd/meters/115:0")).toEqual(["regist"]));
+    at.notify("<id-a>", "/vd/meters/115:0", -125);
+    const result = await pending;
+    expect(result.exit).toBe(1);
+    // The failed row was the only write: no row after it, and no result.
+    expect(stdout.started).toHaveLength(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("urx: output_error: Standard output could not be written.\n");
+    expect(registered(at, "/vd/meters/115:0")).toEqual(["regist", "unregist"]);
+  });
+
+  it("write nothing more, and release nothing, after a second Ctrl+C while a row is being written (I3)", async () => {
+    const at = await unit();
+    const interrupt = interrupts();
+    const stdout = output();
+    stdout.hold.add(0);
+    const pending = urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--json"], at.listPort, { interrupts: interrupt, stdout });
+    await until(() => expect(registered(at, "/vd/meters/115:0")).toEqual(["regist"]));
+    at.notify("<id-a>", "/vd/meters/115:0", -125);
+    await until(() => expect(stdout.started).toHaveLength(1));
+    interrupt.send();
+    interrupt.send();
+    const result = await pending;
+    expect(result.exit).toBe(130);
+    expect(stdout.started).toHaveLength(1);
+    expect(registered(at, "/vd/meters/115:0")).toEqual(["regist"]);
+  });
+
+  it("finish the row being written at a Ctrl+C, then write the reading that came meanwhile, before the release", async () => {
+    const at = await unit();
+    const interrupt = interrupts();
+    const stdout = output();
+    stdout.hold.add(0);
+    const handed = await deliveries();
+    try {
+      const pending = urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--json"], at.listPort, { interrupts: interrupt, stdout });
+      await until(() => expect(registered(at, "/vd/meters/115:0")).toEqual(["regist"]));
+      at.notify("<id-a>", "/vd/meters/115:0", -100);
+      await until(() => expect(stdout.started).toHaveLength(1));
+      at.notify("<id-a>", "/vd/meters/115:0", -200);
+      await until(() => expect(handed.count()).toBe(2));
+      interrupt.send();
+      stdout.release(0);
+      const result = await pending;
+      expect(result.exit).toBe(130);
+      const lines = records(result.stdout);
+      expect(lines.map((line) => [line.type, line.data.reading?.value ?? null, line.data.omitted_total.value])).toEqual([
+        ["observation", -10, 0],
+        ["observation", -20, 0],
+        ["result", null, 0],
+      ]);
+      expect(registered(at, "/vd/meters/115:0")).toEqual(["regist", "unregist"]);
+    } finally {
+      handed.restore();
+    }
+  });
+
+  it("write the last row once its interval has passed at a Ctrl+C, end at its failed output, and write nothing at a second Ctrl+C (M7, U5, I3)", async () => {
+    for (const ending of ["written", "failed", "abandoned"] as const) {
+      const at = await unit();
+      const interrupt = interrupts();
+      const stdout = output();
+      if (ending === "failed") stdout.fail.add(1);
+      const handed = await deliveries();
+      try {
+        const pending = urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--json"], at.listPort, { interrupts: interrupt, stdout, timing: { intervalMs: 1000, deadlineMs: 5000 } });
+        await until(() => expect(registered(at, "/vd/meters/115:0")).toEqual(["regist"]));
+        at.notify("<id-a>", "/vd/meters/115:0", -100);
+        await until(() => expect(rows(stdout)).toBe(1));
+        // Within the interval: the watch holds this reading for the next row.
+        at.notify("<id-a>", "/vd/meters/115:0", -200);
+        await until(() => expect(handed.count()).toBe(2));
+        interrupt.send();
+        if (ending === "abandoned") {
+          // The watch ends in the same turn as the Ctrl+C; by the next, it waits for the rest of the interval.
+          await new Promise((resolve) => setImmediate(resolve));
+          interrupt.send();
+        }
+        const result = await pending;
+        expect(result.exit, ending).toBe(130);
+        const lines = records(result.stdout);
+        if (ending === "written") {
+          expect(lines.map((line) => [line.type, line.data.reading?.value ?? null])).toEqual([
+            ["observation", -10],
+            ["observation", -20],
+            ["result", null],
+          ]);
+        } else {
+          // The last row was not written, or failed, and no result follows it.
+          expect(lines.map((line) => line.data.reading?.value ?? null), ending).toEqual([-10]);
+          expect(stdout.started, ending).toHaveLength(ending === "failed" ? 2 : 1);
+        }
+        if (ending === "failed") expect(result.stderr).toContain("output_error: Standard output could not be written.");
+        expect(registered(at, "/vd/meters/115:0"), ending).toEqual(ending === "abandoned" ? ["regist"] : ["regist", "unregist"]);
+      } finally {
+        handed.restore();
+      }
+      await at.close();
+      peer = undefined;
+    }
+  });
+
+  it("take nothing from a reading that arrives after a Ctrl+C, while the row being written finishes", async () => {
+    const at = await unit();
+    const interrupt = interrupts();
+    const stdout = output();
+    stdout.hold.add(0);
+    const handed = await deliveries();
+    try {
+      const pending = urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--json"], at.listPort, { interrupts: interrupt, stdout });
+      await until(() => expect(registered(at, "/vd/meters/115:0")).toEqual(["regist"]));
+      at.notify("<id-a>", "/vd/meters/115:0", -100);
+      await until(() => expect(stdout.started).toHaveLength(1));
+      interrupt.send();
+      // The subscription is released only after the row being written, so this reading still reaches the watch.
+      at.notify("<id-a>", "/vd/meters/115:0", -200);
+      await until(() => expect(handed.count()).toBe(2));
+      stdout.release(0);
+      const result = await pending;
+      expect(result.exit).toBe(130);
+      const lines = records(result.stdout);
+      expect(lines.map((line) => [line.type, line.data.reading?.value ?? null, line.data.omitted_total.value])).toEqual([
+        ["observation", -10, 0],
+        ["result", null, 0],
+      ]);
+      expect(registered(at, "/vd/meters/115:0")).toEqual(["regist", "unregist"]);
+    } finally {
+      handed.restore();
+    }
+  });
+
+  it("stop waiting at a second Ctrl+C while the registration is unanswered, starting no watch and releasing nothing (I3)", async () => {
+    const at = await unit({ holdIf: (method) => method === "regist" });
+    const interrupt = interrupts();
+    const stdout = output();
+    const pending = urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--json"], at.listPort, { interrupts: interrupt, stdout });
+    await until(() => expect(registered(at, "/vd/meters/115:0")).toEqual(["regist"]));
+    interrupt.send();
+    interrupt.send();
+    const result = await pending;
+    expect(result.exit).toBe(130);
+    expect(stdout.started).toEqual([]);
+    expect(registered(at, "/vd/meters/115:0")).toEqual(["regist"]);
+  });
+
+  it("load the addon beside the built module when run with the process's own io, and start no discovery once standard error fails (U5)", async () => {
+    // The process's own io names no port, so a discovery would reach the Device Center this machine runs: the addon
+    // the command loads (the one module of that path) has its discovery recorded and answered with no device instead.
+    const addon = createRequire(import.meta.url)(fileURLToPath(new URL("native/urx-native.node", dist))) as { discover: (...args: unknown[]) => Promise<unknown> };
+    const discoveries: unknown[][] = [];
+    const discover = vi.spyOn(addon, "discover").mockImplementation((...args) => (discoveries.push(args), Promise.resolve({ kind: "success", value: [] })));
+    const listeners = process.listenerCount("SIGINT");
+    const noted = (chunk: string) => chunk.includes("discovery started");
+    let result: Awaited<ReturnType<typeof urx>>;
+    try {
+      result = await urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--verbose", "--json"], 0, { processIo: true, stderr: (chunk) => (noted(chunk) ? new Error("the reader went away") : null) });
+    } finally {
+      discover.mockRestore();
+    }
+    expect(discoveries).toEqual([]);
+    expect(result.exit).toBe(1);
+    // The addon loaded and checked its identity; the command stopped at the failed line, before any discovery.
+    expect(records(result.stdout)).toEqual([expect.objectContaining({ data: expect.objectContaining({ device: null }), error: { code: "output_error", message: "Standard error could not be written." } })]);
+    expect(result.stderr).not.toContain("discovery finished");
+    expect(process.listenerCount("SIGINT")).toBe(listeners);
+  });
+
+  it("report what a registration a Ctrl+C cancelled could not undo, once, beside the interruption (K10, E3)", async () => {
+    for (const release of [200, 404]) {
+      const at = await unit({ holdIf: (method) => method === "regist", registrationResponses: { "/vd/meters/125:0?operation=unregist": release } });
+      const interrupt = interrupts();
+      const pending = urx(["meter", "level", "watch", "--bus", "stereo", "--tap", "post", "--json"], at.listPort, { interrupts: interrupt });
+      await until(() => expect(registered(at, "/vd/meters/125:0")).toEqual(["regist"]));
+      interrupt.send();
+      // The left side's registration is answered after the cancellation; the right side's is never sent.
+      at.answerHeld();
+      const result = await pending;
+      expect(result.exit).toBe(130);
+      expect(records(result.stdout)).toEqual([expect.objectContaining({ type: "result", data: expect.objectContaining({ omitted_total: { left: 0, right: 0 } }), error: { code: "interrupted", message: "Interrupted." } })]);
+      expect(at.requests.filter((line) => line.includes("/vd/meters/"))).toEqual(["<id-a> post /vd/meters/125:0?operation=regist", "<id-a> post /vd/meters/125:0?operation=unregist"]);
+      const also = result.stderr.split("\n").filter((line) => line.startsWith("urx: also: "));
+      expect(also, `release ${release}`).toEqual(release === 200 ? [] : ["urx: also: device_rejected: The device rejected the request while its response was awaited."]);
+      await at.close();
+      peer = undefined;
+    }
   });
 });

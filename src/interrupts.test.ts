@@ -19,6 +19,23 @@ describe("Ctrl+C while a command listens", () => {
     again();
     expect(counts).toEqual([1, 2, 1]);
   });
+
+  it("keep listening until the last of several handlers is taken off, and take one off only once", () => {
+    const target = new EventEmitter();
+    const interrupts = processInterrupts(target as unknown as NodeJS.Process);
+    const counts: string[] = [];
+    const first = interrupts.subscribe((count) => counts.push(`first ${count}`));
+    const second = interrupts.subscribe((count) => counts.push(`second ${count}`));
+    expect(target.listenerCount("SIGINT")).toBe(1);
+    target.emit("SIGINT");
+    first();
+    first();
+    expect(target.listenerCount("SIGINT")).toBe(1);
+    target.emit("SIGINT");
+    second();
+    expect(target.listenerCount("SIGINT")).toBe(0);
+    expect(counts).toEqual(["first 1", "second 1", "second 2"]);
+  });
 });
 
 describe("a command's waits (I3)", () => {

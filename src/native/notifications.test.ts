@@ -87,10 +87,14 @@ describe("notification routing (K12, K37)", () => {
       batch("b", [record(["t"], { kind: "numeric", paramId: 1, x: "0", y: "0", value: 1 })]),
       batch("b", [record(["t"], { kind: "text", paramId: 1, x: "0", y: "0", value: 1 })]),
       batch("b", [record(["t"], { kind: "meter", meterId: 1, x: "0", value: "1", extra: 1 })]),
+      batch("b", [record(["t"], { kind: "meter", meterId: -1, x: "0", value: "1" })]),
+      batch("b", [record(["t"], { kind: "level", meterId: 1, x: "0", value: "1" })]),
       batch("b", [record(["t"], { kind: "bulk-change" })]),
       batch("b", [record(["t"], { kind: "other" })]),
       { ...batch("b", [record(["t"])]), extra: 1 },
       batch("b", [record(["t"])], "1.0"),
+      batch("b", [null]),
+      batch("b", [{ recipients: ["t"], receivedAtMs: at }]),
     ];
     for (const raw of invalid) {
       const { router, received, adopted, closes } = routed(["t"]);
@@ -160,6 +164,17 @@ describe("notification routing (K12, K37)", () => {
     const route = router.route("u", () => {});
     route.stop();
     expect(() => router.route("u", () => {})).not.toThrow();
+  });
+
+  it("leave a token's new route in place when its stopped route is stopped again", () => {
+    const { router, received } = routed([]);
+    const old = router.route("t", () => {});
+    old.stop();
+    router.route("t", (routed) => received.push(["t", routed])).start();
+    old.stop();
+    router.receive(batch("b", [record(["t"])]));
+    expect(received).toHaveLength(1);
+    expect(() => router.route("t", () => {})).toThrow();
   });
 });
 

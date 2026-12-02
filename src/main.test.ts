@@ -1,6 +1,13 @@
+import { spawnSync } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 import { main, type Io } from "./main.js";
+import { addonFailure } from "./messages.js";
 import type { OutputStream } from "./output.js";
+
+// A device command loads every device command's module. The meter watch and the command file have no unit tests of
+// their own: they run through the built CLI (test/), and the device commands here never reach them.
+vi.mock("./meter.js", () => ({ runMeter: vi.fn() }));
+vi.mock("./run.js", () => ({ runFile: vi.fn() }));
 
 const capture = (fail?: Error) => {
   const chunks: string[] = [];
@@ -107,5 +114,71 @@ describe("one-shot invocation", () => {
     expect(run.stderr()).toBe("urx: invalid_input: `urx console` needs a terminal for its input and for standard error.\n");
     expect(addon).not.toHaveBeenCalled();
     expect(terminal.input.on).not.toHaveBeenCalled();
+  });
+
+  it("exit 1 when an input error's JSON result cannot be written to stdout, saying so on stderr", async () => {
+    const run = io(new Error("EPIPE"));
+    expect(await main(["channel", "fader", "get", "--json"], run.value)).toBe(1);
+    expect(run.stderr()).toBe("urx: standard output could not be written.\n");
+  });
+
+  it("run a device command on the process's own Ctrl+C when no device io is given, with the addon beside the module", async () => {
+    const run = io();
+    const listeners = process.listenerCount("SIGINT");
+    expect(await main(["device", "list", "--json"], run.value)).toBe(1);
+    // The build here names no urx-device commit, so the addon is refused before any discovery: as missing beside src/,
+    // and, beside dist/ (which a coverage run loads instead), as one whose source cannot be verified.
+    const record = JSON.parse(run.stdout());
+    expect(record).toMatchObject({ type: "result", command: "device list", data: { devices: null }, error: { code: "internal_error" } });
+    expect([addonFailure("missing"), addonFailure("unverifiable")]).toContainEqual(record.error);
+    expect(run.stderr()).toBe("");
+    // The command listened to SIGINT only while it ran.
+    expect(process.listenerCount("SIGINT")).toBe(listeners);
+  });
+
+  it("refuse `urx console` on the process's own standard input, which is not a terminal under the test runner (U5)", async () => {
+    // The test runner's workers read their standard input from a pipe.
+    expect(process.stdin.isTTY).not.toBe(true);
+    const run = io();
+    const addon = vi.fn();
+    expect(await main(["console"], { ...run.value, device: { interrupts: { subscribe: () => () => {} }, now: () => 0, addon } })).toBe(2);
+    expect(run.stderr()).toBe("urx: invalid_input: `urx console` needs a terminal for its input and for standard error.\n");
+    expect(addon).not.toHaveBeenCalled();
+  });
+
+  it("refuse `urx console` with no device io on the process's own standard input, which is not a terminal under the test runner (U5)", async () => {
+    expect(process.stdin.isTTY).not.toBe(true);
+    const run = io();
+    const listeners = process.listenerCount("SIGINT");
+    expect(await main(["console"], run.value)).toBe(2);
+    expect(run.stdout()).toBe("");
+    expect(run.stderr()).toBe("urx: invalid_input: `urx console` needs a terminal for its input and for standard error.\n");
+    expect(process.listenerCount("SIGINT")).toBe(listeners);
+  });
+
+  it("stop waiting for a device command's modules at a second Ctrl+C (I3), loading no addon and writing nothing", async () => {
+    const run = io();
+    const handlers = new Set<(count: number) => void>();
+    const addon = vi.fn();
+    const pending = main(["device", "list", "--json"], { ...run.value, device: { interrupts: { subscribe: (handler) => (handlers.add(handler), () => handlers.delete(handler)) }, now: () => 0, addon } });
+    // Both arrive while the modules are still being loaded: main has not yet returned to the event loop.
+    for (const count of [1, 2]) for (const handler of [...handlers]) handler(count);
+    expect(await pending).toBe(130);
+    expect(addon).not.toHaveBeenCalled();
+    expect(run.stdout()).toBe("");
+    expect(run.stderr()).toBe("");
+    expect(handlers.size).toBe(0);
+  });
+
+  it("run nothing when the module is loaded by another program, whatever that program's first argument is", () => {
+    // The built module, in a process whose argv[1] is absent (`node -e`) or names no file.
+    const url = new URL("../dist/main.js", import.meta.url).href;
+    const script = `await import(${JSON.stringify(url)}); process.stdout.write("loaded\\n");`;
+    for (const args of [[], ["/nonexistent/urx-entry-point"]]) {
+      const child = spawnSync(process.execPath, ["--input-type=module", "-e", script, ...args], { encoding: "utf8" });
+      expect(child.status, args.join(" ")).toBe(0);
+      expect(child.stdout).toBe("loaded\n");
+      expect(child.stderr).toBe("");
+    }
   });
 });

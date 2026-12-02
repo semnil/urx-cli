@@ -38,6 +38,13 @@ describe("the result record (O9)", () => {
     expect(line).toBe('{"type":"result","command":"device list","data":{"devices":[{"model":"名前\\u0001"}]},"error":null}\n');
     expect(JSON.parse(line)).toEqual({ type: "result", command: "device list", data: { devices: [{ model: "名前\u0001" }] }, error: null });
   });
+
+  it("write in pieces an array member that has no JSON form as null, as the whole line does", () => {
+    const record = { type: "result" as const, command: "device list", data: { values: [1, undefined, () => 0, Symbol("s"), "x"] }, error: null };
+    const line = [...jsonLinePieces(record)].join("");
+    expect(line).toBe(jsonLine(record));
+    expect(line).toContain('"values":[1,null,null,null,"x"]');
+  });
 });
 
 describe("display escaping", () => {

@@ -3,7 +3,22 @@ import { describe, expect, it } from "vitest";
 import { renderHelp } from "./cli/help.js";
 import { parse } from "./cli/parse.js";
 import { SETTING_BINDINGS, settingCommandOf } from "./cli/settings.js";
-import { effectValueRuleOf, isSupported, isSupportedSetting, pairDestinations, pairRuleOf, parseValue, sameValue, settingValueHelp, valueJson, valueRuleOf, valueText } from "./values.js";
+import {
+  effectCandidateRules,
+  effectValueHelp,
+  effectValueRuleOf,
+  isSupported,
+  isSupportedSetting,
+  pairDestinations,
+  pairRuleOf,
+  parseValue,
+  ruleHelp,
+  sameValue,
+  settingValueHelp,
+  valueJson,
+  valueRuleOf,
+  valueText,
+} from "./values.js";
 
 const rule = (id: keyof typeof BASIC_RULES) => {
   const value = (BASIC_RULES[id] as { value: unknown }).value;
@@ -587,5 +602,20 @@ describe("the source pair help against urx-device (F07-R-B)", () => {
       }
       expect(help).toContain("A read gives split where the two sides form no source in order");
     }
+  });
+});
+
+describe("the value help of a rule and of an effect parameter (K35, F06-F)", () => {
+  it("name a choice of one token as that token alone, and a choice of more with a final or", () => {
+    expect(ruleHelp({ kind: "choice", choices: ["thru"] })).toEqual({ value: "thru", placeholder: "thru" });
+    expect(ruleHelp({ kind: "choice", choices: ["off", "low", "high"] })).toEqual({ value: "off, low or high", placeholder: "off|low|high" });
+  });
+
+  it("give no candidate rules and no effect help for a setting that is no effect parameter", () => {
+    expect(effectCandidateRules("channel.fader", "rev-x-hall", "decay")).toEqual([]);
+    expect(() => effectValueHelp("channel.fader")).toThrow("channel.fader is not an effect parameter");
+    // An effect parameter's candidates: the named parameter of every effect that has it, where no effect is the rule's.
+    expect(effectCandidateRules("bus.fx.parameter", "chorus", "reverb-time")).toHaveLength(6);
+    expect(effectValueHelp("bus.fx.parameter").value).toMatch(/^The parameter's value\. For rev-x-hall, rev-x-room and rev-x-plate: reverb-time, /);
   });
 });

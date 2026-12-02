@@ -741,3 +741,88 @@ describe("settings files across models (F18-M-A)", () => {
     }
   });
 });
+
+describe("an application at a Ctrl+C or a write left unanswered (I3, K34, E1)", () => {
+  const params = currentOf("URX44");
+  const bytes = fileBytes(chunkBytes("CURRENT", params));
+
+  /** The parameter path the application's first write goes to, from a run that accepts every write. */
+  async function firstWrite(): Promise<string> {
+    const probe = await unit("URX44", deviceValuesOf(params));
+    await urx(["settings", "apply", file(bytes), "--json"], probe.listPort);
+    const [first] = writesOf(probe.requests);
+    await probe.close();
+    peer = undefined;
+    return (first as string).slice("<id-a> post ".length).split("?")[0] as string;
+  }
+
+  it("end at a second Ctrl+C while the guard registers, or the first write awaits its answer, writing no result", async () => {
+    const path = await firstWrite();
+    for (const held of [{ holdRegistrations: true }, { holdWrites: [path] }]) {
+      const at = await unit("URX44", deviceValuesOf(params), held);
+      const signals = interrupts();
+      const running = urx(["settings", "apply", file(bytes), "--json"], at.listPort, { interrupts: signals });
+      const awaited = "holdWrites" in held ? `<id-a> post ${path}?operation=value` : `<id-a> post ${LOCK}?operation=regist`;
+      await vi.waitFor(() => expect(at.requests).toContain(awaited));
+      signals.send();
+      signals.send();
+      const run = await running;
+      expect(run.exit, awaited).toBe(130);
+      expect(run.stdout, awaited).toBe("");
+      // No write after the one awaited.
+      expect(writesOf(at.requests), awaited).toEqual("holdWrites" in held ? [awaited] : []);
+      await at.close();
+      peer = undefined;
+    }
+  }, 60_000);
+
+  it("report a first write left unanswered as uncertain with exit 5, and tell a person its acceptance is unknown", async () => {
+    const path = await firstWrite();
+    // The write is sent and its answer never comes.
+    const at = await unit("URX44", deviceValuesOf(params), { holdWrites: [path] });
+    const run = await urx(["settings", "apply", file(bytes), "--json"], at.listPort);
+    expect(run.exit).toBe(5);
+    const [result] = records(run.stdout);
+    expect(result?.error?.code).toBe("response_timeout");
+    const outcomes = (result?.data.steps as { outcome: string }[]).map((step) => step.outcome);
+    expect(outcomes[0]).toBe("uncertain");
+    expect(outcomes.slice(1).every((outcome) => outcome === "not_sent")).toBe(true);
+    const human = await urx(["settings", "apply", file(bytes)], at.listPort);
+    expect(human.exit).toBe(5);
+    const lines = human.stdout.split("\n");
+    expect(lines[1]).toMatch(/^.+: whether the device received and accepted .+ is unknown$/);
+    expect(lines.slice(2, outcomes.length + 1).every((line) => line.endsWith(" not sent"))).toBe(true);
+    expect(lines.at(-2)).toMatch(new RegExp(`^settings apply: 0 accepted, 0 rejected, 1 uncertain, ${outcomes.length - 1} not sent, \\d+ not applied$`));
+    expect(writesOf(at.requests)).toEqual([`<id-a> post ${path}?operation=value`, `<id-a> post ${path}?operation=value`]);
+  }, 60_000);
+
+  it("keep a Ctrl+C's exit 130 when the write it came during is left unanswered (E1)", async () => {
+    const path = await firstWrite();
+    const at = await unit("URX44", deviceValuesOf(params), { holdWrites: [path] });
+    const signals = interrupts();
+    const running = urx(["settings", "apply", file(bytes), "--json"], at.listPort, { interrupts: signals });
+    await vi.waitFor(() => expect(writesOf(at.requests)).toHaveLength(1));
+    signals.send();
+    // The held write is never answered.
+    const run = await running;
+    expect(run.exit).toBe(130);
+    const [result] = records(run.stdout);
+    expect(result?.error?.code).toBe("interrupted");
+    expect((result?.data.steps as { outcome: string }[])[0]?.outcome).toBe("uncertain");
+  }, 60_000);
+
+  it("end at a second Ctrl+C while a command file's guard registers for its apply line, writing nothing", async () => {
+    const at = await unit("URX44", deviceValuesOf(params), { holdRegistrations: true });
+    file(bytes, "setup.urxf");
+    const signals = interrupts();
+    const running = urx(["run", file("settings apply setup.urxf\nchannel fader get --channel 1\n", "commands.urx"), "--json"], at.listPort, { interrupts: signals });
+    await vi.waitFor(() => expect(at.requests).toContain(`<id-a> post ${LOCK}?operation=regist`));
+    signals.send();
+    signals.send();
+    const run = await running;
+    expect(run.exit).toBe(130);
+    expect(run.stdout).toBe("");
+    expect(writesOf(at.requests)).toEqual([]);
+    expect(at.requests).not.toContain("<id-a> get /vd/parameters/139:0:0");
+  }, 30_000);
+});
