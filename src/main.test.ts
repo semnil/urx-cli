@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 import { main, type Io } from "./main.js";
+import { addonFailure } from "./messages.js";
 import type { OutputStream } from "./output.js";
 
 // A device command loads every device command's module. The meter watch and the command file have no unit tests of
@@ -121,11 +122,15 @@ describe("one-shot invocation", () => {
     expect(run.stderr()).toBe("urx: standard output could not be written.\n");
   });
 
-  it("run a device command on the process's own Ctrl+C when no device io is given, with the addon beside the module, which src/ does not hold", async () => {
+  it("run a device command on the process's own Ctrl+C when no device io is given, with the addon beside the module", async () => {
     const run = io();
     const listeners = process.listenerCount("SIGINT");
     expect(await main(["device", "list", "--json"], run.value)).toBe(1);
-    expect(JSON.parse(run.stdout())).toMatchObject({ type: "result", command: "device list", data: { devices: null }, error: { code: "internal_error", message: "The native addon could not be loaded." } });
+    // The build here names no urx-device commit, so the addon is refused before any discovery: as missing beside src/,
+    // and, beside dist/ (which a coverage run loads instead), as one whose source cannot be verified.
+    const record = JSON.parse(run.stdout());
+    expect(record).toMatchObject({ type: "result", command: "device list", data: { devices: null }, error: { code: "internal_error" } });
+    expect([addonFailure("missing"), addonFailure("unverifiable")]).toContainEqual(record.error);
     expect(run.stderr()).toBe("");
     // The command listened to SIGINT only while it ran.
     expect(process.listenerCount("SIGINT")).toBe(listeners);
