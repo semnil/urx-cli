@@ -114,6 +114,8 @@ describe("a setting command's target and value, checked before discovery (B2, C1
       [["channel", "ssmcs", "eq", "band", "q", "set", "--channel", "1", "--band", "low", "--value", "loud"], { channel: 1, band: "low" }],
       // An FX return parameter the effect lacks (F06-F).
       [["bus", "fx", "parameter", "set", "--bus", "fx-1", "--effect", "mono-delay", "--parameter", "reverb-time", "--value", "1"], { bus: "fx-1", effect: "mono-delay", parameter: "reverb-time" }],
+      // An Insert-FX effect the bus domain names but does not take (F06-P-A), with a value none of its effects reads.
+      [["bus", "insert-fx", "parameter", "set", "--bus", "stereo", "--effect", "clean", "--parameter", "ratio", "--value", "loud"], { bus: "stereo", effect: "clean", parameter: "ratio" }],
     ];
     for (const [tokens, target] of cases) {
       const unread = command(...tokens);

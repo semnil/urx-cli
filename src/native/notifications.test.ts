@@ -87,6 +87,8 @@ describe("notification routing (K12, K37)", () => {
       batch("b", [record(["t"], { kind: "numeric", paramId: 1, x: "0", y: "0", value: 1 })]),
       batch("b", [record(["t"], { kind: "text", paramId: 1, x: "0", y: "0", value: 1 })]),
       batch("b", [record(["t"], { kind: "meter", meterId: 1, x: "0", value: "1", extra: 1 })]),
+      batch("b", [record(["t"], { kind: "meter", meterId: -1, x: "0", value: "1" })]),
+      batch("b", [record(["t"], { kind: "level", meterId: 1, x: "0", value: "1" })]),
       batch("b", [record(["t"], { kind: "bulk-change" })]),
       batch("b", [record(["t"], { kind: "other" })]),
       { ...batch("b", [record(["t"])]), extra: 1 },

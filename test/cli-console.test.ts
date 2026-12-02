@@ -45,6 +45,8 @@ async function session(
     readonly addon?: () => AddonCheck;
     /** Picks the writes to standard output and standard error that fail as a closed pipe's do. */
     readonly fails?: { readonly stdout?: (chunk: string) => boolean; readonly stderr?: (chunk: string) => boolean };
+    /** The terminal's own Ctrl+C once, just after the nth listener (1-based) to it subscribes. */
+    readonly signalAt?: number;
   } = {},
 ) {
   const { main } = (await import(new URL("main.js", dist).href)) as typeof import("../src/main.js");
@@ -81,13 +83,21 @@ async function session(
   }) as typeof editor.write;
   const signals = new Set<(count: number) => void>();
   let signalled = 0;
+  let subscriptions = 0;
   const exit = main(["console", ...args], {
     stdout: stream("stdout"),
     stderr: stream("stderr"),
     build: BUILD_INFO,
     runtime: { version: process.versions.node, platform: process.platform, arch: process.arch },
     device: {
-      interrupts: { subscribe: (handler) => (signals.add(handler), () => signals.delete(handler)) },
+      interrupts: {
+        subscribe: (handler) => {
+          signals.add(handler);
+          subscriptions += 1;
+          if (subscriptions === options.signalAt) queueMicrotask(() => handler(++signalled));
+          return () => signals.delete(handler);
+        },
+      },
       now: () => performance.now(),
       listPort,
       watchIntervalMs: 50,
@@ -825,6 +835,27 @@ describe("lines the console answers itself, and its endings on failed output", (
     expect(await console_.exit).toBe(1);
     expect(console_.stdout()).toMatch(/^channel 1: -6 dB/);
     expect((console_.editor().match(/urx> /g) ?? []).length).toBe(1);
+    await expect.poll(() => at.openSockets()).toBe(0);
+  });
+});
+
+describe("the console's terminal and its final close (U5, I3, N2)", () => {
+  it("exit 1 when the refusal of a session without a terminal cannot be written (U5)", async () => {
+    const at = await unit();
+    const console_ = await session(at.listPort, [], { terminal: false, fails: { stderr: () => true } });
+    expect(await console_.exit).toBe(1);
+    expect(console_.stdout()).toBe("");
+    expect(at.requests).toEqual([]);
+  });
+
+  it("end a session with 130 at a Ctrl+C while the connection closes after exit, still closing it (I3, N2)", async () => {
+    const at = await unit();
+    // The startup listens first; the second listener is the final close's, which gets the Ctrl+C.
+    const console_ = await session(at.listPort, [], { signalAt: 2 });
+    await console_.prompts(1);
+    console_.type("exit\r");
+    expect(await console_.exit).toBe(130);
+    expect(console_.stderr()).toBe(`${FIRMWARE}urx: Connected to URX44 <id-a>.\nurx: interrupted: Interrupted.\n`);
     await expect.poll(() => at.openSockets()).toBe(0);
   });
 });

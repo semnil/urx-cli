@@ -2064,6 +2064,39 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     expectAsRead(state(), values);
   });
 
+  it("lists two side-effect settings each of whose writes changes the other, though no line of them runs first without changing the other", async () => {
+    const values = fullUnit("URX22");
+    const mode = keyOf("URX22", "channel.processing-mode", { channel: 1 }) as string;
+    const preset = keyOf("URX22", "channel.ssmcs.preset", { channel: 1 }) as string;
+    const otherMode = otherRaw("URX22", "channel.processing-mode", { channel: 1 }, values[mode] as number | string);
+    const otherPreset = otherRaw("URX22", "channel.ssmcs.preset", { channel: 1 }, values[preset] as number | string);
+    // Every write of either, its write back of the value read included, moves the other: the two cannot both be put back.
+    const { peer, writes } = await unit("URX22", values, {
+      onWrite: (key, _value, parameters) => {
+        const held = parameters as Map<string, number | string>;
+        if (key === mode) {
+          held.set(preset, otherPreset);
+          peer?.notify("<id-a>", `/vd/parameters/${preset}`, otherPreset);
+        }
+        if (key === preset) {
+          held.set(mode, otherMode);
+          peer?.notify("<id-a>", `/vd/parameters/${mode}`, otherMode);
+        }
+      },
+    });
+    const run = await urx(["self-test", "--json"], peer.listPort);
+    expect(run.exit).toBe(6);
+    const record = result(run.stdout);
+    // The second write back writes the preset, then the mode, which moves the preset again.
+    expect(rewritten(record, writes)).toEqual([preset, mode]);
+    expect(record.data.restored).toBe(false);
+    // The mode, which no other write changed last, comes first; its line moves the preset, whose line follows.
+    expect((record.data.restore_lines as string[]).filter((line) => /^channel (processing-mode|ssmcs preset) /.test(line))).toEqual([
+      expect.stringMatching(/^channel processing-mode set --channel=1 /),
+      expect.stringMatching(/^channel ssmcs preset set --channel=1 /),
+    ]);
+  });
+
   it("puts the line of a setting a group of side-effect settings changes after the whole group", async () => {
     const values = fullUnit("URX22");
     const mode = keyOf("URX22", "channel.processing-mode", { channel: 1 }) as string;
@@ -3121,6 +3154,8 @@ describe("a self-test stopped while a request is unanswered (ST-5, I3)", { timeo
     readonly presses: 1 | 2;
     readonly values?: Readonly<Record<string, number | string>>;
     readonly settings?: Partial<PeerUnit>;
+    /** An item the stop leaves with this verdict. */
+    readonly item?: { readonly setting: string; readonly target: Record<string, string | number>; readonly verdict: string | null };
   }
   const stops: readonly Stop[] = [
     { label: "the recorder state's read before the capture", model: "URX44V", at: "get 836:0:0", count: 1, presses: 1 },
@@ -3129,6 +3164,16 @@ describe("a self-test stopped while a request is unanswered (ST-5, I3)", { timeo
     { label: "a source pair's capture read as stored", model: "URX44V", at: `get ${mainLeft}`, count: 1, presses: 2 },
     // An LCD selection of no stereo channel is read again as the unit stores it, before any write (ST-29).
     { label: "the read as stored of a value its write cannot give back", model: "URX22", at: "get 762:0:0", count: 2, presses: 1, values: { "762:0:0": 0 } },
+    // FX 1's REV-X Room Size, read a third time by the Reverb Time's plan, which reads it of the unit.
+    // The Reverb Time is left untested: its plan was stopped, not refused.
+    {
+      label: "a read a test write's plan makes",
+      model: "URX22",
+      at: "get 681:0:12",
+      count: 3,
+      presses: 1,
+      item: { setting: "bus.fx.parameter", target: { bus: "fx-1", effect: "rev-x-hall", parameter: "reverb-time" }, verdict: null },
+    },
     { label: "the guard's registration", model: "URX22", at: "regist 895:0:0", count: 1, presses: 2 },
     { label: "the guard's lock read", model: "URX22", at: "get 895:0:0", count: 1, presses: 1 },
     { label: "a test write", model: "URX22", at: `post ${pan}`, count: 1, presses: 2 },
@@ -3137,7 +3182,7 @@ describe("a self-test stopped while a request is unanswered (ST-5, I3)", { timeo
     // A name held as a preset is never written, and read once more at the end (ST-30).
     { label: "the final read of a name held as a preset", model: "URX22", at: `get ${name}`, count: 2, presses: 2, values: { [name]: 3 } },
   ];
-  for (const { label, model, at, count, presses, values: extra, settings } of stops) {
+  for (const { label, model, at, count, presses, values: extra, settings, item } of stops) {
     it(`exits 130 at ${presses === 1 ? "Ctrl+C" : "a second Ctrl+C"} while ${label} is unanswered, ${presses === 1 ? "writing nothing" : "with no result and nothing more sent"}`, async () => {
       const values = { ...fullUnit(model), ...extra };
       const signal = interrupts();
@@ -3170,6 +3215,7 @@ describe("a self-test stopped while a request is unanswered (ST-5, I3)", { timeo
         // Stopped before the first write: nothing was written, and nothing after the held read was read.
         expect(writesOf(stopped.requests), label).toEqual([]);
         expect(readsOf(stopped.requests.slice(held)), label).toEqual([]);
+        if (item !== undefined) expect(itemOf(record, item.setting, item.target)?.verdict, label).toBe(item.verdict);
         expectAsRead(state(), values);
       }
     });

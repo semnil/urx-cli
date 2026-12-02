@@ -146,6 +146,16 @@ describe("one-shot invocation", () => {
     expect(addon).not.toHaveBeenCalled();
   });
 
+  it("refuse `urx console` with no device io on the process's own standard input, which is not a terminal under the test runner (U5)", async () => {
+    expect(process.stdin.isTTY).not.toBe(true);
+    const run = io();
+    const listeners = process.listenerCount("SIGINT");
+    expect(await main(["console"], run.value)).toBe(2);
+    expect(run.stdout()).toBe("");
+    expect(run.stderr()).toBe("urx: invalid_input: `urx console` needs a terminal for its input and for standard error.\n");
+    expect(process.listenerCount("SIGINT")).toBe(listeners);
+  });
+
   it("stop waiting for a device command's modules at a second Ctrl+C (I3), loading no addon and writing nothing", async () => {
     const run = io();
     const handlers = new Set<(count: number) => void>();
