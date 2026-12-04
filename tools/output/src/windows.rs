@@ -75,7 +75,7 @@ fn rename_held(held: &File, to: &Path) -> Result<(), u32> {
     let record = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
     // SAFETY: `buffer` is large enough and aligned for the record and the name that follows it.
     unsafe {
-        (*record).Anonymous.ReplaceIfExists = false;
+        (*record).Anonymous.ReplaceIfExists = 0;
         (*record).RootDirectory = std::ptr::null_mut();
         (*record).FileNameLength = (name.len() * std::mem::size_of::<u16>()) as u32;
         std::ptr::copy_nonoverlapping(
