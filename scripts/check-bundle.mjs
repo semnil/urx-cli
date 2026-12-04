@@ -99,9 +99,9 @@ try {
     if (!common.startsWith(${JSON.stringify(join(copy, "app"))})) throw new Error("the common package was loaded from " + common);
     `,
   ]);
-  // Away from any bundle the launcher starts nothing: exit 1, empty stdout, one line on stderr. Its
-  // bundle would be `scratch`, which has no release manifest, so an installation on this machine,
-  // complete or not, cannot make it start Node; the launcher's own tests cover the installation states.
+  // Away from any bundle the launcher starts nothing: exit 1, empty stdout, one line on stderr. The
+  // folder it is in is not named `bin`, so it finds no bundle of its own and stops there, before it
+  // looks at any installation on this machine; the launcher's own tests cover the installation states.
   const away = join(scratch, "away");
   mkdirSync(away);
   cpSync(join(copy, "bin", `urx${platform.exe}`), join(away, `urx${platform.exe}`));
