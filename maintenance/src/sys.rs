@@ -132,9 +132,10 @@ pub fn entry_at(parent: &Fd, name: &CStr) -> io::Result<Option<Entry>> {
 }
 
 /// Whether an access control entry of the folder at `path`, links resolved,
-/// lets a group, or a user other than root and `owner`, change it
-/// (`shares_writes`).
-pub fn shares_writes(path: &Path, owner: u32) -> io::Result<bool> {
+/// lets a group, or a user other than root and `owner`, change it or what is
+/// made inside it, an entry only for what is made inside it included: what
+/// maintenance makes in the folder takes such an entry with it.
+pub fn shares_writes_or_passes_them_on(path: &Path, owner: u32) -> io::Result<bool> {
     let real = std::fs::canonicalize(path)?;
     let named = c_name(real.as_os_str().as_bytes())?;
     let id = {
@@ -144,15 +145,16 @@ pub fn shares_writes(path: &Path, owner: u32) -> io::Result<bool> {
             std::os::unix::fs::MetadataExt::ino(&found),
         )
     };
-    acl::shares_writes_named(&named, id, owner)
+    acl::shares_writes_named(&named, id, owner, true)
 }
 
 /// macOS access control lists (`acl(3)`): an object's extended entries, its
-/// own and those it inherited. An allow entry that applies to the object (an
-/// entry only for what a folder makes inside it does not), for a group or a
-/// user other than root and the object's owner, and grants any right that
-/// changes the object or what a folder holds shares its writes: the POSIX
-/// mode alone does not show it.
+/// own and those it inherited. An allow entry for a group or a user other
+/// than root and the object's owner that grants any right that changes the
+/// object or what a folder holds shares its writes: the POSIX mode alone does
+/// not show it. An entry only for what a folder makes inside it does not
+/// apply to the folder itself, and counts only where what is made inside
+/// counts too (`made_inside`).
 #[cfg(target_os = "macos")]
 mod acl {
     use super::Fd;
@@ -223,7 +225,7 @@ mod acl {
         io::Error::other("an access control entry could not be read")
     }
 
-    fn shares(acl: Option<Owned>, owner: u32) -> io::Result<bool> {
+    fn shares(acl: Option<Owned>, owner: u32, made_inside: bool) -> io::Result<bool> {
         let Some(acl) = acl else {
             return Ok(false);
         };
@@ -245,7 +247,7 @@ mod acl {
                 if acl_get_flagset_np(entry, &mut flags) != 0 {
                     return Err(failed());
                 }
-                if acl_get_flag_np(flags, ACL_ENTRY_ONLY_INHERIT) == 1 {
+                if !made_inside && acl_get_flag_np(flags, ACL_ENTRY_ONLY_INHERIT) == 1 {
                     continue;
                 }
                 let mut set = std::ptr::null_mut();
@@ -275,6 +277,7 @@ mod acl {
         shares(
             list(unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) })?,
             owner,
+            false,
         )
     }
 
@@ -302,16 +305,22 @@ mod acl {
         }
         path.extend_from_slice(name.to_bytes());
         let named = CString::new(path).map_err(|_| failed())?;
-        shares_writes_named(&named, id, owner)
+        shares_writes_named(&named, id, owner, false)
     }
 
     /// The object at `path`, not following a link at its end, confirmed to
     /// be the object `id` after its list is read.
-    pub fn shares_writes_named(path: &CStr, id: (u64, u64), owner: u32) -> io::Result<bool> {
+    pub fn shares_writes_named(
+        path: &CStr,
+        id: (u64, u64),
+        owner: u32,
+        made_inside: bool,
+    ) -> io::Result<bool> {
         // SAFETY: `path` is NUL-terminated.
         let shared = shares(
             list(unsafe { acl_get_link_np(path.as_ptr(), ACL_TYPE_EXTENDED) })?,
             owner,
+            made_inside,
         )?;
         let found = std::fs::symlink_metadata(std::ffi::OsStr::from_bytes(path.to_bytes()))?;
         let read = (
@@ -347,7 +356,12 @@ mod acl {
         Ok(false)
     }
 
-    pub fn shares_writes_named(_path: &CStr, _id: (u64, u64), _owner: u32) -> io::Result<bool> {
+    pub fn shares_writes_named(
+        _path: &CStr,
+        _id: (u64, u64),
+        _owner: u32,
+        _made_inside: bool,
+    ) -> io::Result<bool> {
         Ok(false)
     }
 }

@@ -1172,6 +1172,7 @@ fn an_access_control_entry_that_lets_no_one_else_change_a_parent_stops_nothing()
     let user = own_name();
     for entry in [
         "group:everyone allow list,search,readattr,readextattr,readsecurity".to_owned(),
+        "group:everyone allow list,search,readextattr,file_inherit,directory_inherit".to_owned(),
         "user:nobody deny add_file,delete_child".to_owned(),
         format!("user:{user} allow add_file,add_subdirectory,delete_child"),
     ] {
@@ -1182,6 +1183,9 @@ fn an_access_control_entry_that_lets_no_one_else_change_a_parent_stops_nothing()
         allow(&at, &entry);
         install(&scene.layout, &source, &expected, true, &never).unwrap();
         assert!(launcher_accepts(&scene), "{entry}");
+        // The same check passes a repair and a removal while the entry stays.
+        install(&scene.layout, &source, &expected, true, &never).unwrap();
+        assert!(launcher_accepts(&scene), "{entry}");
         uninstall(&scene.layout, true, &never).unwrap();
         assert!(!scene.layout.root.exists(), "{entry}");
     }
@@ -1189,35 +1193,75 @@ fn an_access_control_entry_that_lets_no_one_else_change_a_parent_stops_nothing()
 
 #[cfg(target_os = "macos")]
 #[test]
-fn a_folder_of_the_installation_s_that_inherits_an_entry_letting_others_change_it_is_not_the_installation_s(
-) {
-    // The entry is only for what is made inside the parent: the parent itself stays the owner's alone.
-    let inherited = "group:everyone allow add_file,add_subdirectory,delete_child,file_inherit,directory_inherit,only_inherit";
-    {
+fn an_entry_a_parent_passes_on_to_what_is_made_in_it_stops_every_run_before_any_change() {
+    // Only for what is made inside: the folder itself stays the owner's alone, and what the installer makes there
+    // would take the entry with it.
+    let passed_on =
+        "group:everyone allow writeextattr,directory_inherit,only_inherit,limit_inherit";
+    // A first installation under a parent with the entry, and one whose missing parent would take it from above.
+    for (folder, existing) in [("usr/local/lib", true), ("usr/local", false)] {
         let scene = scene();
         let (source, expected) = release(&scene, "image", "0.1.0", &[]);
-        let at = scene.base.join("usr/local/lib");
+        let at = scene.base.join(folder);
         fs::create_dir_all(&at).unwrap();
-        allow(&at, inherited);
-        assert!(install(&scene.layout, &source, &expected, true, &never).is_err());
-        assert!(!launcher_accepts(&scene));
+        allow(&at, passed_on);
+        assert_eq!(
+            install(&scene.layout, &source, &expected, true, &never),
+            Err(Problem::Exposed(fs::canonicalize(&at).unwrap())),
+            "{folder}"
+        );
+        assert_eq!(
+            scene.base.join("usr/local/lib").exists(),
+            existing,
+            "{folder}"
+        );
+        assert!(!scene.layout.root.exists(), "{folder}");
+        assert!(!scene.layout.maintenance.exists(), "{folder}");
     }
-    // Given such an entry, a folder of an installation made without it is not the installation's any more.
-    let later = scene();
-    let (source, expected) = release(&later, "image", "0.1.0", &[]);
-    install(&later.layout, &source, &expected, true, &never).unwrap();
+    // An update and a repair stop before the record changes, keeping the installation that runs.
+    let scene = scene();
+    let (source, expected) = release(&scene, "image", "0.1.0", &[]);
+    install(&scene.layout, &source, &expected, true, &never).unwrap();
+    let at = scene.base.join("usr/local/lib");
+    allow(&at, passed_on);
+    let exposed = Err(Problem::Exposed(fs::canonicalize(&at).unwrap()));
+    let before = fs::read(scene.layout.maintenance.join("state.json")).unwrap();
+    let (newer, newer_expected) = release(&scene, "newer", "0.2.0", &[]);
+    for (tree, digest) in [(&newer, &newer_expected), (&source, &expected)] {
+        assert_eq!(install(&scene.layout, tree, digest, true, &never), exposed);
+        assert_eq!(
+            fs::read(scene.layout.maintenance.join("state.json")).unwrap(),
+            before
+        );
+        assert_eq!(walk(&scene.layout.root), files_of(&scene, "image"));
+        assert!(launcher_accepts(&scene));
+    }
+    assert_eq!(uninstall(&scene.layout, true, &never), exposed);
+    assert_eq!(
+        fs::read(scene.layout.maintenance.join("state.json")).unwrap(),
+        before
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_folder_of_the_installation_s_given_an_entry_letting_others_change_it_is_not_the_installation_s(
+) {
+    let scene = scene();
+    let (source, expected) = release(&scene, "image", "0.1.0", &[]);
+    install(&scene.layout, &source, &expected, true, &never).unwrap();
     allow(
-        &later.layout.root.join("bin"),
+        &scene.layout.root.join("bin"),
         "group:everyone allow add_file",
     );
-    assert!(install(&later.layout, &source, &expected, true, &never).is_err());
+    assert!(install(&scene.layout, &source, &expected, true, &never).is_err());
     // A removal stops at that folder too, keeping it and its record (`removing`), for the same command to finish.
-    assert!(uninstall(&later.layout, true, &never).is_err());
+    assert!(uninstall(&scene.layout, true, &never).is_err());
     assert_eq!(
-        state_of(&later).map(|state| state.phase),
+        state_of(&scene).map(|state| state.phase),
         Some(Phase::Removing)
     );
-    assert!(later.layout.root.join("bin").is_dir());
+    assert!(scene.layout.root.join("bin").is_dir());
 }
 
 #[test]

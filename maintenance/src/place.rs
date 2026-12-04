@@ -343,7 +343,9 @@ pub fn open_root(layout: &Layout, create: bool) -> Result<Option<Fd>, Problem> {
 /// Checks that only root (the layout's owner) can change the folder the root
 /// is in and the one the maintenance folder is in, and every folder above
 /// them up to the layout's top, links resolved, by its mode or by an access
-/// control entry (`sys::shares_writes`): the installation's names are
+/// control entry, and that none passes such an entry on to what maintenance
+/// makes in it (`sys::shares_writes_or_passes_them_on`), all before any
+/// change: the installation's names are
 /// made, swapped and removed there, so anyone else who could write one could
 /// change them between a check and the change it guards. As far as the
 /// folders exist; a missing one is made by root.
@@ -371,7 +373,8 @@ pub fn check_not_exposed(layout: &Layout) -> Result<(), Problem> {
             let mode = std::os::unix::fs::MetadataExt::mode(&found);
             if (owner != 0 && owner != layout.owner)
                 || mode & 0o022 != 0
-                || sys::shares_writes(folder, layout.owner).map_err(|_| exposed())?
+                || sys::shares_writes_or_passes_them_on(folder, layout.owner)
+                    .map_err(|_| exposed())?
             {
                 return Err(exposed());
             }
