@@ -606,6 +606,36 @@ describe("a meter watch (F10-M-A, M6–M8, O15)", () => {
     ]);
   });
 
+  it("release a subscription whose registration was refused, which sends nothing more, so its route and token name do not outlive it (K10, K37)", async () => {
+    const at = await unit({ registrationResponses: { "/vd/meters/115:0?operation=regist": 404 } });
+    const { AddonTransport } = (await import(new URL("native/transport.js", dist).href)) as typeof import("../src/native/transport.js");
+    const { prepareMeterSubscription } = AddonTransport.prototype;
+    const releases: Promise<unknown>[] = [];
+    const spy = vi.spyOn(AddonTransport.prototype, "prepareMeterSubscription").mockImplementation(function (this: InstanceType<typeof AddonTransport>, ...args) {
+      const subscription = prepareMeterSubscription.apply(this, args);
+      const release = subscription.release.bind(subscription);
+      return Object.assign(Object.create(subscription) as typeof subscription, {
+        activate: subscription.activate.bind(subscription),
+        release: () => {
+          const released = release();
+          releases.push(released.then(() => "released", () => "failed"));
+          return released;
+        },
+      });
+    });
+    let result: Awaited<ReturnType<typeof urx>>;
+    try {
+      result = await urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--json"], at.listPort);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(result.exit).toBe(4);
+    expect(records(result.stdout)).toEqual([expect.objectContaining({ type: "result", error: expect.objectContaining({ code: "device_rejected" }) })]);
+    expect(await Promise.all(releases)).toEqual(["released"]);
+    expect(result.stderr).not.toContain("urx: also:");
+    expect(at.requests.filter((line) => line.includes("/vd/meters/"))).toEqual(["<id-a> post /vd/meters/115:0?operation=regist"]);
+  });
+
   it("watch a shared Insert-FX engine by its engine and band alone", async () => {
     const at = await unit();
     const interrupt = interrupts();

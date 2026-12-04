@@ -414,10 +414,12 @@ async function watch(
         deliver,
       );
       const activating = subscription;
-      // A failed activation has released what it registered (K10); its own cleanup's failure goes beside it.
+      // A failed activation has released what it registered (K10); its own cleanup's failure goes beside it. Its
+      // release, which sends nothing then, ends its route and frees its token's name; its outcome is not this watch's.
       const activated = await run.interruption.race(
         activating.activate().catch((error: unknown) => {
           subscription = null;
+          void activating.release().catch(() => {});
           throw error;
         }),
       );
