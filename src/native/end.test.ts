@@ -21,6 +21,32 @@ describe("a connection's own end (K37)", () => {
     expect(told).toEqual(["kept connection_lost", "late connection_lost"]);
   });
 
+  it("know the end the connection recorded before its notice comes, telling it then and taking no later notice (K37)", () => {
+    const end = new ConnectionEnd();
+    const told: string[] = [];
+    end.onEnded((cause) => told.push(cause));
+    // Not yet bound to a connection, or bound to one that has not ended: nothing is known.
+    expect(end.known()).toBeNull();
+    let recorded: unknown = null;
+    let reads = 0;
+    end.bind(() => ((reads += 1), recorded));
+    expect(end.known()).toBeNull();
+    recorded = undefined;
+    expect(end.known()).toBeNull();
+    recorded = "connection_lost";
+    expect(end.known()).toBe("connection_lost");
+    expect(told).toEqual(["connection_lost"]);
+    // Once known, the record is not read again, and the notice that comes after tells nothing more.
+    expect(end.known()).toBe("connection_lost");
+    expect(reads).toBe(3);
+    end.receive("connection_lost");
+    expect(told).toEqual(["connection_lost"]);
+    // A recorded value that is no cause is an internal error, as a notice's is.
+    const other = new ConnectionEnd();
+    other.bind(() => "lost");
+    expect(other.known()).toBe("internal_error");
+  });
+
   it("take a value that is no cause as an internal error", () => {
     for (const value of [undefined, 3, "lost", ""]) {
       const end = new ConnectionEnd();

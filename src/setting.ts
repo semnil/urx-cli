@@ -537,8 +537,9 @@ export class SettingCommand {
         // A connection that ends of itself ends the watch with its own cause (E2): the pause ends, no read follows,
         // and a read refused for want of the connection is that end. A read the end failed in flight keeps its own.
         const unwatch = ended?.onEnded(() => pause.wake());
+        // The end is read as the connection recorded it, which it is before its notice comes.
         const lost = (): boolean => {
-          const cause = ended?.cause ?? null;
+          const cause = ended?.known() ?? null;
           if (cause !== null) run.stop(failure(cause));
           return cause !== null;
         };
@@ -556,8 +557,8 @@ export class SettingCommand {
             await run.interruption.race(pause.for(io.watchIntervalMs ?? WATCH_INTERVAL_MS));
           }
         } catch (error) {
-          const cause = ended?.cause ?? null;
-          if (cause !== null && operationFailureOf(error)?.code === "not_connected") run.stop(failure(cause));
+          const cause = operationFailureOf(error)?.code === "not_connected" ? (ended?.known() ?? null) : null;
+          if (cause !== null) run.stop(failure(cause));
           else stopped(error);
         } finally {
           unwatch?.();

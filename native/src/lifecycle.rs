@@ -18,7 +18,7 @@ use urx_device_transport::discovery::{
 use urx_device_transport::lifecycle::{self, Cause, Cleanup, CleanupState, Failure, Phase};
 
 use crate::records::{CleanupRecord, DeviceRecord, DiscoveryRecord, FailureRecord, UnitRecord};
-use crate::requests::SharedSlots;
+use crate::requests::{RequestCauseName, SharedSlots};
 use crate::subscriptions::{Delivery, Handlers};
 
 /// Whole discovery (N2).
@@ -210,6 +210,20 @@ impl Connection {
         match self.inner.firmware() {
             SystemFirmware::Version(version) => Either::A(version.clone()),
             SystemFirmware::Absent | SystemFirmware::Unreadable => Either::B(Null),
+        }
+    }
+
+    /// The cause the connection ended with of itself, as the transport
+    /// recorded it before completing what waited at that end, or null while
+    /// it has not ended of itself (K37); a close the CLI makes is no such
+    /// end. The end handler is told only once those completions have run, so
+    /// a request they refused can be answered before it: reading the record
+    /// tells its cause then. It reads the record alone and sends nothing.
+    #[napi]
+    pub fn terminal(&self) -> Either<RequestCauseName, Null> {
+        match self.inner.terminal() {
+            Some(cause) => Either::A(cause.into()),
+            None => Either::B(Null),
         }
     }
 

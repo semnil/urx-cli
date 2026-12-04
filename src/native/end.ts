@@ -22,6 +22,27 @@ const ENDS: ReadonlySet<string> = new Set<CauseCode>([
 export class ConnectionEnd {
   #cause: CauseCode | null = null;
   readonly #listeners = new Set<(cause: CauseCode) => void>();
+  /** Reads the cause the transport recorded, which it has before it tells the end (`bind`). */
+  #recorded: (() => unknown) | null = null;
+
+  /** Reads the end the connection recorded through `recorded`, once it is open. */
+  bind(recorded: () => unknown): void {
+    this.#recorded = recorded;
+  }
+
+  /**
+   * The cause the connection ended with of itself, or null: the one told,
+   * or else the one the connection has recorded, which it is told now. The
+   * transport completes what waited at the end before it tells the end, so a
+   * request refused for want of the connection can be answered first.
+   */
+  known(): CauseCode | null {
+    if (this.#cause === null && this.#recorded !== null) {
+      const recorded = this.#recorded();
+      if (recorded !== null && recorded !== undefined) this.receive(recorded);
+    }
+    return this.#cause;
+  }
 
   /**
    * The function the addon calls with the end's cause. It never throws: a

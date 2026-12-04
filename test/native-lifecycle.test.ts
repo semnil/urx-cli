@@ -2,7 +2,7 @@
 // production transport, against a controlled local peer (K30). Needs
 // `pnpm build` and `pnpm build:native`.
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { startPeer, type Peer, type PeerUnit } from "./device-center-peer.js";
 
 const dist = new URL("../dist/", import.meta.url);
@@ -113,6 +113,26 @@ describe("the connection lifecycle through the addon", () => {
     expect(await device.closeConnection(opened.value.connection)).toEqual({ kind: "success", value: null });
     // With nothing subscribed, closing sends nothing.
     expect(peer.requests.slice(beforeClose)).toEqual([]);
+  });
+
+  it("report the end a connection recorded of itself, and none for one the CLI closed (K37)", async () => {
+    const { addon, device } = await modules();
+    peer = await startPeer(units({ id: "<id-a>", model: "URX44", firmware: "1.5.0.1" }));
+    const control = new addon.Control();
+    expect((await device.discoverDevices(addon, control, false, peer.listPort)).kind).toBe("success");
+    const lost = await device.openDevice(addon, control, "<id-a>");
+    const closed = await device.openDevice(addon, control, "<id-a>");
+    if (lost.kind !== "success" || closed.kind !== "success") throw new Error(JSON.stringify([lost, closed]));
+    expect([lost.value.connection.terminal(), closed.value.connection.terminal()]).toEqual([null, null]);
+    expect(await device.closeConnection(closed.value.connection)).toEqual({ kind: "success", value: null });
+    expect(closed.value.connection.terminal()).toBeNull();
+    // The unit's socket drops: the connection ends of itself with a lost link, recorded and then told.
+    await peer.close();
+    peer = undefined;
+    await vi.waitFor(() => expect(lost.value.ended.cause).toBe("connection_lost"), { timeout: 5000 });
+    expect(lost.value.connection.terminal()).toBe("connection_lost");
+    expect(closed.value.connection.terminal()).toBeNull();
+    await device.closeConnection(lost.value.connection);
   });
 
   it("refuse a connection whose firm_list the version cannot be read from, closing it (D15-B, R1-F-A)", async () => {

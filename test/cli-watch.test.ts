@@ -5,6 +5,8 @@
 // ends of a watch: Ctrl+C, a failed read and a failed output. Needs
 // `pnpm build` and `pnpm build:native`.
 
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { startPeer, type Peer, type PeerUnit } from "./device-center-peer.js";
 
@@ -104,6 +106,21 @@ async function unit(settings: Partial<PeerUnit> = {}) {
 
 /** Waits for `check`, long enough for the first command of a run to load the CLI and the addon. */
 const until = (check: () => void) => vi.waitFor(check, { timeout: 5000 });
+
+/**
+ * Holds each connection's end notice back by `ms`, as the addon may hand it to JavaScript after a request the end
+ * refused. The spy is removed by `restore`.
+ */
+function lateEndNotices(ms: number) {
+  const addon = createRequire(import.meta.url)(fileURLToPath(new URL("native/urx-native.node", dist))) as {
+    openConnection: (id: string, control: unknown, handlers: { readonly ended: (cause: unknown) => void }) => Promise<unknown>;
+  };
+  const { openConnection } = addon;
+  const spy = vi.spyOn(addon, "openConnection").mockImplementation((id, control, handlers) =>
+    openConnection.call(addon, id, control, { ...handlers, ended: (cause: unknown) => void setTimeout(() => handlers.ended(cause), ms) }),
+  );
+  return { restore: () => spy.mockRestore() };
+}
 
 /** The GETs of `path` the unit has received. */
 const reads = (at: Peer, path: string) => at.requests.filter((line) => line === `<id-a> get ${path}`).length;
@@ -253,6 +270,25 @@ describe("a setting watch (M1, M3, M4, O15)", () => {
     expect(lines.map((line) => line.type)).toEqual(when === "between reads" ? ["observation", "result"] : ["result"]);
     expect(lines.at(-1)?.error.code).toBe("connection_lost");
     expect(result.stderr).not.toContain("urx: also:");
+  });
+
+  it("end with the connection's loss as its cause when a read is refused for want of the connection before the loss's notice comes (E2, K37)", async () => {
+    const at = await unit({ parameters: { "139:0:0": -600 } });
+    const late = lateEndNotices(1000);
+    const stdout = output();
+    try {
+      const pending = urx(["channel", "fader", "watch", "--channel", "1", "--json"], at.listPort, { stdout, intervalMs: 200 });
+      await until(() => expect(stdout.chunks).toHaveLength(1));
+      // The next read goes out within the interval, after the end and before its notice.
+      await at.close();
+      peer = undefined;
+      const result = await pending;
+      expect(result.exit).toBe(3);
+      expect(records(result.stdout).at(-1)?.error.code).toBe("connection_lost");
+      expect(result.stderr).not.toContain("urx: also:");
+    } finally {
+      late.restore();
+    }
   });
 
   it("end when a row cannot be written, cancelling the read in flight and writing nothing more (U5, O7)", async () => {

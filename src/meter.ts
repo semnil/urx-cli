@@ -444,10 +444,14 @@ async function watch(
       }
     }
   } catch (error) {
-    // A registration the connection's end left unsent is refused for want of the connection: that end is the cause.
-    const end = connectionEnd.cause;
-    if (end !== null && !ending && operationFailureOf(error)?.code === "not_connected") lose(end);
-    else stopped(error, true);
+    // A registration the connection's end left unsent is refused for want of the connection: that end is the cause,
+    // read as the connection recorded it when its notice has not come yet.
+    // Reading the recorded end tells it, which stops the watch: whether it was ending already is read before.
+    const endingBefore = ending;
+    const end = operationFailureOf(error)?.code === "not_connected" ? connectionEnd.known() : null;
+    if (end === null) stopped(error, true);
+    else if (endingBefore) run.stop(failure(end));
+    else lose(end);
   }
   stop(null);
   // On the way out: the row being written, then one every side has a new reading for; a lone new side is omitted.
@@ -468,10 +472,11 @@ async function watch(
   // A watch the connection's end stopped has no subscription left to release.
   if (subscription !== null && !run.interruption.abandoned && lostWith === null) {
     const released = await run.interruption.race(subscription.release().then(() => null, (error: unknown) => error));
-    // A release refused for want of the connection, which ended while the watch was ending, reports that end.
-    const end = connectionEnd.cause;
+    // A release refused for want of the connection, which ended while the watch was ending, reports that end, as
+    // the connection recorded it when its notice has not come yet.
     if (released !== ABANDONED && released !== null) {
-      if (end !== null && operationFailureOf(released)?.code === "not_connected") run.stop(failure(end));
+      const end = operationFailureOf(released)?.code === "not_connected" ? connectionEnd.known() : null;
+      if (end !== null) run.stop(failure(end));
       else stopped(released);
     }
   }

@@ -665,6 +665,21 @@ async function deliveries() {
   return { count: () => count, restore: () => spy.mockRestore() };
 }
 
+/**
+ * Holds each connection's end notice back by `ms`, as the addon may hand it to JavaScript after the requests the end
+ * refused (the transport tells the end once what waited at it is completed). The spy is removed by `restore`.
+ */
+function lateEndNotices(ms: number) {
+  const addon = createRequire(import.meta.url)(fileURLToPath(new URL("native/urx-native.node", dist))) as {
+    openConnection: (id: string, control: unknown, handlers: { readonly ended: (cause: unknown) => void }) => Promise<unknown>;
+  };
+  const { openConnection } = addon;
+  const spy = vi.spyOn(addon, "openConnection").mockImplementation((id, control, handlers) =>
+    openConnection.call(addon, id, control, { ...handlers, ended: (cause: unknown) => void setTimeout(() => handlers.ended(cause), ms) }),
+  );
+  return { restore: () => spy.mockRestore() };
+}
+
 describe("a meter watch's selections, rows and endings", () => {
   it("refuse a reduction watch without exactly one of --channel or --engine, or with a processor or an engine no list has, before looking for a device", async () => {
     const at = await unit();
@@ -834,8 +849,9 @@ describe("a meter watch's selections, rows and endings", () => {
     }
   });
 
-  it("report a connection lost while a Ctrl+C ends the watch beside the interruption, as the loss it is (E2, E3)", async () => {
+  it.each(["before", "after"] as const)("report a connection lost while a Ctrl+C ends the watch beside the interruption, as the loss it is, its notice coming %s the release's refusal (E2, E3)", async (notice) => {
     const at = await unit();
+    const late = notice === "after" ? lateEndNotices(1000) : null;
     const interrupt = interrupts();
     const stdout = output();
     stdout.hold.add(0);
@@ -850,6 +866,7 @@ describe("a meter watch's selections, rows and endings", () => {
     await new Promise((resolve) => setTimeout(resolve, 300));
     stdout.release(0);
     const result = await pending;
+    late?.restore();
     expect(result.exit).toBe(130);
     expect(records(result.stdout).at(-1)).toMatchObject({ type: "result", error: { code: "interrupted" } });
     expect(result.stderr.split("\n").filter((line) => line.startsWith("urx: also: "))).toEqual([`urx: also: connection_lost: The connection was lost.`]);
@@ -908,8 +925,9 @@ describe("a meter watch's selections, rows and endings", () => {
     },
   );
 
-  it("report the connection's loss, not the refusal of a registration it left unsent, when the connection ends before the registration goes out (E2, K37)", async () => {
+  it.each(["before", "after"] as const)("report the connection's loss, not the refusal of a registration it left unsent, when the connection ends before the registration goes out, its notice coming %s that refusal (E2, K37)", async (notice) => {
     const at = await unit();
+    const late = notice === "after" ? lateEndNotices(1000) : null;
     const { AddonTransport } = (await import(new URL("native/transport.js", dist).href)) as typeof import("../src/native/transport.js");
     const { prepareMeterSubscription } = AddonTransport.prototype;
     const spy = vi.spyOn(AddonTransport.prototype, "prepareMeterSubscription").mockImplementation(function (this: InstanceType<typeof AddonTransport>, ...args) {
@@ -929,6 +947,7 @@ describe("a meter watch's selections, rows and endings", () => {
       result = await urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--json"], at.listPort, { timing: { intervalMs: 5, deadlineMs: 60_000 } });
     } finally {
       spy.mockRestore();
+      late?.restore();
       peer = undefined;
     }
     expect(result.exit).toBe(3);
