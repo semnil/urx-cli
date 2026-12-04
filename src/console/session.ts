@@ -15,7 +15,7 @@ import { renderHelp } from "../cli/help.js";
 import { identifiedCommand, parse } from "../cli/parse.js";
 import { settingCommandOf } from "../cli/settings.js";
 import { renderVersion, type Runtime } from "../cli/version.js";
-import { LINE_BYTES, tokensOf } from "../command-file.js";
+import { ignoredLine, LINE_BYTES, tokensOf } from "../command-file.js";
 import { CommandRun } from "../command-run.js";
 import { connect, disconnect, type Connected } from "../connect.js";
 import { Diagnostics } from "../diagnostics.js";
@@ -363,8 +363,7 @@ class Session {
    * the oldest goes past the latest 100.
    */
   #remember(line: string): void {
-    const trimmed = line.trim();
-    if (trimmed === "" || trimmed.startsWith("#") || this.#history[0] === line) return;
+    if (ignoredLine(line) || this.#history[0] === line) return;
     this.#history.unshift(line);
     if (this.#history.length > HISTORY_ENTRIES) this.#history.length = HISTORY_ENTRIES;
   }
@@ -374,8 +373,7 @@ class Session {
     const io = this.#io;
     const refuse = async (message: string): Promise<number | null> => this.#written(await writeWithDeadline(io.stderr, failureLine({ code: "invalid_input", message })));
     // A comment or a blank line runs nothing (C9).
-    const trimmed = line.trimStart();
-    if (trimmed === "" || trimmed.startsWith("#")) return null;
+    if (ignoredLine(line)) return null;
     if (Buffer.byteLength(line, "utf8") > LINE_BYTES) return refuse(`The line is longer than ${LINE_BYTES} bytes.`);
     const tokens = tokensOf(line);
     if (tokens === undefined) return refuse("A quote is not closed.");

@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { COMMANDS, FILE_BYTES, LINE_BYTES, linesOf, readCommandFile, tokensOf } from "./command-file.js";
+import { COMMANDS, FILE_BYTES, ignoredLine, LINE_BYTES, linesOf, readCommandFile, tokensOf } from "./command-file.js";
 
 const bytes = (text: string) => new TextEncoder().encode(text);
 
@@ -43,6 +43,22 @@ describe("a command file's lines (B1, C9, O14)", () => {
     });
     expect(linesOf(bytes(""))).toEqual({ commands: [], inventory: [], invalid: null });
     expect(linesOf(bytes("# only a comment\n\n"))).toEqual({ commands: [], inventory: [], invalid: null });
+  });
+
+  it("skip a line of any Unicode white space, and a comment after it, as the console does, while arguments still split at spaces and Tabs only", () => {
+    const text = linesOf(bytes("\u3000\n\u3000# note\n\u00a0\t# another\n\u2003\u3000\r\n\u3000channel on get\nchannel\u3000on get\n\uFEFF\n"));
+    expect(text).toEqual({
+      commands: [
+        { line: 5, tokens: ["\u3000channel", "on", "get"] },
+        { line: 6, tokens: ["channel\u3000on", "get"] },
+        // A BOM past the first is no white space: it is text, as anywhere but the file's start.
+        { line: 7, tokens: ["\uFEFF"] },
+      ],
+      inventory: [5, 6, 7],
+      invalid: null,
+    });
+    for (const line of ["", " ", "\t", "\u3000", "\u00a0", "\u3000#", "#", " \u3000 # x"]) expect(ignoredLine(line), JSON.stringify(line)).toBe(true);
+    for (const line of ["x", "\u3000x", "\uFEFF", "\uFEFF#", "x # y"]) expect(ignoredLine(line), JSON.stringify(line)).toBe(false);
   });
 
   it("find the first invalid line, keep every command line in the inventory, and tokenize none after it", () => {
