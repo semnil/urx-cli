@@ -99,6 +99,15 @@ function deadlineClock(start: number) {
         timer.run();
       }
     },
+    /** Runs every timer whatever the time, as a system timer that runs before the deadline on the connection's clock. */
+    runAll: () => {
+      for (const [id, timer] of [...timers]) {
+        timers.delete(id);
+        timer.run();
+      }
+    },
+    /** How many timers are waiting. */
+    waiting: () => timers.size,
     clock: {
       now: () => ((reads += 1), time),
       receipt: () => time,
@@ -229,6 +238,39 @@ describe("a meter watch (F10-M-A, M6–M8, O15)", () => {
     // The release was answered: nothing is reported beside the timeout.
     expect(registered(at, "/vd/meters/115:0")).toEqual(["regist", "unregist"]);
     expect(result.stderr).not.toContain("also:");
+  });
+
+  it("give no deadline to a side that has neither a reading nor the registration's answer when a timer runs before the other side's deadline (M8)", async () => {
+    // Only the registration's reply is held. The deadlines run on a clock the test sets, and the left side's timer runs
+    // before its deadline on that clock, as a system timer can run before the connection's clock reaches it.
+    const at = await unit({ holdIf: (operation) => operation === "regist" });
+    const interrupt = interrupts();
+    const stdout = output();
+    const time = deadlineClock(1_000_000);
+    const pending = urx(["meter", "level", "watch", "--bus", "stereo", "--tap", "post", "--json"], at.listPort, { interrupts: interrupt, stdout, timing: { intervalMs: 5, deadlineMs: 1000, clock: time.clock } });
+    await until(() => expect(registered(at, "/vd/meters/125:0")).toEqual(["regist"]));
+    // The left reading, received at the clock's start, starts the left side's deadline.
+    at.notify("<id-a>", "/vd/meters/125:0", -100);
+    await until(() => expect(time.waiting()).toBe(1));
+    // 500 ms later neither side is past a deadline: the left side is timed again and the right side, without a start, not.
+    time.set(1_000_500);
+    const reads = time.reads();
+    time.runAll();
+    await until(() => expect(time.reads()).toBeGreaterThanOrEqual(reads + 2));
+    expect(time.waiting()).toBe(1);
+    // The registration, one reply per side, is answered 600 ms after the start, which starts the right side's deadline.
+    time.set(1_000_600);
+    at.answerHeld();
+    await until(() => expect(registered(at, "/vd/meters/125:1")).toEqual(["regist"]));
+    at.answerHeld();
+    await until(() => expect(time.waiting()).toBe(2));
+    at.notify("<id-a>", "/vd/meters/125:1", -200);
+    await until(() => expect(rows(stdout)).toBe(1));
+    interrupt.send();
+    const result = await pending;
+    expect(result.exit).toBe(130);
+    expect(records(result.stdout).at(-1)).toMatchObject({ type: "result", error: { code: "interrupted" } });
+    expect(result.stderr).not.toContain("meter_timeout");
   });
 
   it("take a stop that comes while a deadline's timer waits for the readings received before it as the watch's end, not a gap (M8)", async () => {

@@ -73,7 +73,7 @@ export interface MeterTiming {
  * The deadlines' clock on the connection's monotonic clock, which its readings' receipt times are on (M8). A time
  * the addon cannot give is `invalid`'s to report; the clock then stays at the last time it gave.
  */
-function connectionClock(monotonicNow: () => unknown, invalid: () => void): MeterClock {
+export function connectionClock(monotonicNow: () => unknown, invalid: () => void): MeterClock {
   let last = 0;
   return {
     now: () => {
