@@ -71,9 +71,10 @@ pub(crate) fn pending(name: &CStr, tag: &str) -> CString {
     CString::new(bytes).unwrap_or_default()
 }
 
-/// A folder or file maintenance made: the owner's, and writable by no one else.
+/// A folder or file maintenance made: the owner's, and writable by no one
+/// else, by its mode or by an access control entry, its own or inherited.
 pub(crate) fn is_ours(entry: &Entry, kind: Kind, owner: u32) -> bool {
-    entry.kind == kind && entry.owner == owner && entry.mode & 0o022 == 0
+    entry.kind == kind && entry.owner == owner && entry.mode & 0o022 == 0 && !entry.shared
 }
 
 /// The maintenance folder, open, under the gate (K21): held until dropped,
@@ -106,18 +107,27 @@ pub fn hold(layout: &Layout, access: Access) -> Result<Option<Held>, Problem> {
     let unusable = || Problem::Maintenance(path.clone());
     let (parent_path, folder_name) = split(path);
     let parent = sys::open_system_folder(parent_path).map_err(|_| unusable())?;
-    let folder = match sys::entry_at(&parent, &folder_name).map_err(|_| unusable())? {
-        None if create => {
-            let folder =
-                sys::make_folder_at(&parent, &folder_name, 0o755).map_err(|_| unusable())?;
-            sys::sync(parent.raw()).map_err(|_| unusable())?;
-            folder
+    // What another run made between the look and the make is looked at once more (`made_meanwhile`).
+    let mut looked_again = false;
+    let folder = loop {
+        match sys::entry_at(&parent, &folder_name).map_err(|_| unusable())? {
+            None if create => {
+                before_making(&parent, &folder_name);
+                match sys::make_folder_at(&parent, &folder_name, 0o755) {
+                    Ok(folder) => {
+                        sys::sync(parent.raw()).map_err(|_| unusable())?;
+                        break folder;
+                    }
+                    Err(error) if made_meanwhile(&error, &mut looked_again) => continue,
+                    Err(_) => return Err(unusable()),
+                }
+            }
+            None => return Ok(None),
+            Some(entry) if is_ours(&entry, Kind::Folder, layout.owner) => {
+                break sys::open_folder_at(&parent, &folder_name).map_err(|_| unusable())?
+            }
+            Some(_) => return Err(unusable()),
         }
-        None => return Ok(None),
-        Some(entry) if is_ours(&entry, Kind::Folder, layout.owner) => {
-            sys::open_folder_at(&parent, &folder_name).map_err(|_| unusable())?
-        }
-        Some(_) => return Err(unusable()),
     };
     // The folder opened is the one checked.
     if !is_ours(
@@ -128,21 +138,32 @@ pub fn hold(layout: &Layout, access: Access) -> Result<Option<Held>, Problem> {
         return Err(unusable());
     }
     let gate_name = name(GATE);
-    let gate = match sys::entry_at(&folder, &gate_name).map_err(|_| unusable())? {
-        None if create => {
-            let gate = sys::create_file_at(&folder, &gate_name).map_err(|_| unusable())?;
-            sys::set_mode(&gate, 0o644).map_err(|_| unusable())?;
-            sys::sync(std::os::unix::io::AsRawFd::as_raw_fd(&gate)).map_err(|_| unusable())?;
-            sys::sync(folder.raw()).map_err(|_| unusable())?;
-            gate
-        }
-        None => return Ok(None),
-        Some(_) => {
-            let (gate, entry) = sys::open_file_at(&folder, &gate_name).map_err(|_| unusable())?;
-            if !is_ours(&entry, Kind::File, layout.owner) || entry.size != 0 {
-                return Err(unusable());
+    let mut looked_again = false;
+    let gate = loop {
+        match sys::entry_at(&folder, &gate_name).map_err(|_| unusable())? {
+            None if create => {
+                before_making(&folder, &gate_name);
+                match sys::create_file_at(&folder, &gate_name) {
+                    Ok(gate) => {
+                        sys::set_mode(&gate, 0o644).map_err(|_| unusable())?;
+                        sys::sync(std::os::unix::io::AsRawFd::as_raw_fd(&gate))
+                            .map_err(|_| unusable())?;
+                        sys::sync(folder.raw()).map_err(|_| unusable())?;
+                        break gate;
+                    }
+                    Err(error) if made_meanwhile(&error, &mut looked_again) => continue,
+                    Err(_) => return Err(unusable()),
+                }
             }
-            gate
+            None => return Ok(None),
+            Some(_) => {
+                let (gate, entry) =
+                    sys::open_file_at(&folder, &gate_name).map_err(|_| unusable())?;
+                if !is_ours(&entry, Kind::File, layout.owner) || entry.size != 0 {
+                    return Err(unusable());
+                }
+                break gate;
+            }
         }
     };
     let fd = std::os::unix::io::AsRawFd::as_raw_fd(&gate);
@@ -172,6 +193,38 @@ pub fn hold(layout: &Layout, access: Access) -> Result<Option<Held>, Problem> {
         path: path.clone(),
         owner: layout.owner,
     }))
+}
+
+/// Whether making a name failed because something was put there after it
+/// was found missing, the first time: another run of the first installation,
+/// not yet holding the gate, makes the same folder and gate. What is there is
+/// then judged as if it had been found: what that run makes is what
+/// maintenance makes, and its hold on the gate makes this run Busy.
+fn made_meanwhile(error: &std::io::Error, looked_again: &mut bool) -> bool {
+    if error.raw_os_error() != Some(libc::EEXIST) || *looked_again {
+        return false;
+    }
+    *looked_again = true;
+    true
+}
+
+// Where a test makes a name first, as a concurrent run would, between the
+// look that finds it missing and the make.
+#[cfg(test)]
+type Making = Box<dyn Fn(&Fd, &CStr)>;
+
+#[cfg(test)]
+thread_local! {
+    static MAKING: std::cell::RefCell<Option<Making>> = const { std::cell::RefCell::new(None) };
+}
+
+fn before_making(_parent: &Fd, _name: &CStr) {
+    #[cfg(test)]
+    MAKING.with(|making| {
+        if let Some(making) = making.borrow().as_ref() {
+            making(_parent, _name);
+        }
+    });
 }
 
 /// The longest state record read.
@@ -289,11 +342,17 @@ pub fn open_root(layout: &Layout, create: bool) -> Result<Option<Fd>, Problem> {
 
 /// Checks that only root (the layout's owner) can change the folder the root
 /// is in and the one the maintenance folder is in, and every folder above
-/// them up to the layout's top, links resolved: the installation's names are
+/// them up to the layout's top, links resolved, by its mode or by an access
+/// control entry (`sys::shares_writes`), before any change. A run that is
+/// `making` (an installation, a repair, an update or its preview) makes a
+/// folder in the root's nearest existing parent, and the maintenance folder
+/// in its parent when it is missing: an entry there only for what is made
+/// inside that reaches what the run makes stops it too, since what it makes
+/// would take the entry with it. The installation's names are
 /// made, swapped and removed there, so anyone else who could write one could
 /// change them between a check and the change it guards. As far as the
 /// folders exist; a missing one is made by root.
-pub fn check_not_exposed(layout: &Layout) -> Result<(), Problem> {
+pub fn check_not_exposed(layout: &Layout, making: bool) -> Result<(), Problem> {
     let top = std::fs::canonicalize(&layout.top).unwrap_or_else(|_| layout.top.clone());
     for place in [&layout.root, &layout.maintenance] {
         let Some(parent) = place.parent() else {
@@ -307,16 +366,22 @@ pub fn check_not_exposed(layout: &Layout) -> Result<(), Problem> {
         };
         let real = std::fs::canonicalize(existing)
             .map_err(|_| Problem::Exposed(existing.to_path_buf()))?;
+        let made_in_existing =
+            making && (place == &layout.root || std::fs::symlink_metadata(place).is_err());
         for folder in real.ancestors() {
             if !folder.starts_with(&top) {
                 break;
             }
-            let found =
-                std::fs::metadata(folder).map_err(|_| Problem::Exposed(folder.to_path_buf()))?;
+            let exposed = || Problem::Exposed(folder.to_path_buf());
+            let found = std::fs::metadata(folder).map_err(|_| exposed())?;
             let owner = std::os::unix::fs::MetadataExt::uid(&found);
             let mode = std::os::unix::fs::MetadataExt::mode(&found);
-            if (owner != 0 && owner != layout.owner) || mode & 0o022 != 0 {
-                return Err(Problem::Exposed(folder.to_path_buf()));
+            if (owner != 0 && owner != layout.owner)
+                || mode & 0o022 != 0
+                || sys::shares_writes(folder, layout.owner, made_in_existing && folder == real)
+                    .map_err(|_| exposed())?
+            {
+                return Err(exposed());
             }
         }
     }
@@ -555,5 +620,114 @@ pub fn check_reachable(layout: &Layout, installed: bool) -> Result<(), Problem> 
         Ok(None) => Ok(()),
         Ok(Some(index)) => Err(Problem::Unreachable(checks[index].0.clone())),
         Err(_) => Err(Problem::Unreachable(layout.root.clone())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::io::AsRawFd;
+
+    /// A layout in a folder of the test's own, with the test's user as the owner.
+    fn layout(label: &str) -> Layout {
+        let base = std::env::temp_dir().join(format!(
+            "urx-maintenance-place-{}-{label}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("Library")).unwrap();
+        Layout {
+            root: base.join("usr/local/lib/urx-cli"),
+            link: base.join("usr/local/bin/urx"),
+            maintenance: base.join("Library/urx-cli-maintenance"),
+            owner: sys::effective_user(),
+            top: base,
+        }
+    }
+
+    /// Runs `hold` for a first installation while `making` puts things in place right before each name is made.
+    fn racing(
+        layout: &Layout,
+        making: impl Fn(&Fd, &CStr) + 'static,
+    ) -> Result<Option<Held>, Problem> {
+        MAKING.with(|slot| *slot.borrow_mut() = Some(Box::new(making)));
+        let held = hold(layout, Access::Write { create: true });
+        MAKING.with(|slot| *slot.borrow_mut() = None);
+        held
+    }
+
+    /// Makes `name` in `parent` as maintenance does, once: the folder, or the empty gate.
+    fn make_as_maintenance(parent: &Fd, name: &CStr) -> Option<std::fs::File> {
+        if name.to_bytes() == GATE.as_bytes() {
+            let gate = sys::create_file_at(parent, name).unwrap();
+            sys::set_mode(&gate, 0o644).unwrap();
+            Some(gate)
+        } else {
+            sys::make_folder_at(parent, name, 0o755).unwrap();
+            None
+        }
+    }
+
+    #[test]
+    fn a_folder_and_gate_another_first_installation_made_meanwhile_are_taken_as_maintenance_s() {
+        let layout = layout("taken");
+        let made = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = std::rc::Rc::clone(&made);
+        let held = racing(&layout, move |parent, name| {
+            count.set(count.get() + 1);
+            make_as_maintenance(parent, name);
+        });
+        assert!(matches!(held, Ok(Some(_))), "{held:?}");
+        // The folder and the gate were each made meanwhile, and taken as they were.
+        assert_eq!(made.get(), 2);
+        assert_eq!(fs::read(layout.maintenance.join(GATE)).unwrap(), b"");
+        drop(held);
+        let _ = fs::remove_dir_all(&layout.top);
+    }
+
+    #[test]
+    fn a_first_installation_that_another_one_is_holding_meanwhile_is_busy() {
+        let layout = layout("busy");
+        let holding = std::rc::Rc::new(std::cell::RefCell::new(None::<std::fs::File>));
+        let gate = std::rc::Rc::clone(&holding);
+        let held = racing(&layout, move |parent, name| {
+            if let Some(file) = make_as_maintenance(parent, name) {
+                // SAFETY: the file is open; the lock does not wait.
+                assert_eq!(
+                    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                    0
+                );
+                *gate.borrow_mut() = Some(file);
+            }
+        });
+        assert!(matches!(held, Err(Problem::Busy)), "{held:?}");
+        assert!(holding.borrow().is_some());
+        let _ = fs::remove_dir_all(&layout.top);
+    }
+
+    #[test]
+    fn something_else_put_where_the_folder_or_gate_goes_meanwhile_still_stops_it() {
+        for (label, foreign_folder) in [("folder", true), ("gate", false)] {
+            let layout = layout(label);
+            let (folder, gate) = (layout.maintenance.clone(), layout.maintenance.join(GATE));
+            let held = racing(&layout, move |parent, name| {
+                if name.to_bytes() == GATE.as_bytes() {
+                    // A folder, not a file, where the gate goes.
+                    fs::create_dir(&gate).unwrap();
+                } else if foreign_folder {
+                    // A file, not a folder, where the maintenance folder goes.
+                    fs::write(&folder, b"x").unwrap();
+                } else {
+                    make_as_maintenance(parent, name);
+                }
+            });
+            assert_eq!(
+                held.map(|_| ()),
+                Err(Problem::Maintenance(layout.maintenance.clone())),
+                "{label}"
+            );
+            let _ = fs::remove_dir_all(&layout.top);
+        }
     }
 }
