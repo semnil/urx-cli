@@ -313,14 +313,16 @@ async function watch(
   });
   // A connection that ends of itself ends the watch with its cause at once: meter silence is no proof of a lost
   // connection, and an actual loss keeps its own cause (M8, E2). A request that end failed first already holds it.
-  // Once the watch is ending for another cause, an end, such as one its own cleanup's failure made, is no stop of its
-  // own: the release then reports it.
+  // While the registration is unanswered its own outcome reports an end, such as one its cleanup's failure made, and
+  // once the watch is ending for another cause the release does: neither is a stop of the end's own.
   let lostWith: CauseCode | null = null;
-  const unwatch = connectionEnd.onEnded((cause) => {
-    if (ending) return;
+  let registering = false;
+  const lose = (cause: CauseCode) => {
+    if (ending || registering) return;
     lostWith = cause;
     stop(run.stops().some((each) => each.code === cause) ? null : failure(cause));
-  });
+  };
+  const unwatch = connectionEnd.onEnded(lose);
 
   const row = (): string => {
     const shown = sides.map((each) => each.latest as NonNullable<Side["latest"]>);
@@ -416,13 +418,18 @@ async function watch(
       const activating = subscription;
       // A failed activation has released what it registered (K10); its own cleanup's failure goes beside it. Its
       // release, which sends nothing then, ends its route and frees its token's name; its outcome is not this watch's.
-      const activated = await run.interruption.race(
-        activating.activate().catch((error: unknown) => {
-          subscription = null;
-          void activating.release().catch(() => {});
-          throw error;
-        }),
-      );
+      registering = true;
+      const activated = await run.interruption
+        .race(
+          activating.activate().catch((error: unknown) => {
+            subscription = null;
+            void activating.release().catch(() => {});
+            throw error;
+          }),
+        )
+        .finally(() => (registering = false));
+      // A connection that ended while the registration that succeeded was answered ends the watch now.
+      if (connectionEnd.cause !== null) lose(connectionEnd.cause);
       if (activated !== ABANDONED && run.first() === null && !ending) {
         started();
         // The first readings have 3 seconds from the end of the registration (M8).
@@ -437,9 +444,7 @@ async function watch(
       }
     }
   } catch (error) {
-    // A registration the connection's end failed, unsent or lost, is that end, which is the stop already.
-    const code = operationFailureOf(error)?.code;
-    if (lostWith === null || (code !== lostWith && code !== "not_connected")) stopped(error, true);
+    stopped(error, true);
   }
   stop(null);
   // On the way out: the row being written, then one every side has a new reading for; a lone new side is omitted.
