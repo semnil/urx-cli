@@ -46,6 +46,8 @@ export async function runFile(io: SettingIo, request: RunRequest, json: boolean)
   let stdoutBroken = false;
   /** Whether the failed line's result reported a Ctrl+C, so the run's own stop for it is not reported again. */
   let lineInterrupted = false;
+  /** Whether the failed line's result reported its error, so the summary does not report it again (E3). */
+  let lineReported = false;
   const fail = (cause: ResultError, line: number | null) => {
     error ??= cause;
     if (failureLine_ === null) failureLine_ = line;
@@ -113,6 +115,7 @@ export async function runFile(io: SettingIo, request: RunRequest, json: boolean)
           stdoutBroken = result.stdoutBroken;
           if (result.failed !== null) fail(result.failed.error, result.failed.line);
           lineInterrupted = result.failed?.interrupted ?? false;
+          lineReported = result.failed?.reported ?? false;
           exit = result.exit;
         }
       }
@@ -142,7 +145,7 @@ export async function runFile(io: SettingIo, request: RunRequest, json: boolean)
   const summary = { type: "summary" as const, command: "run", data: { mode, device: device === null ? null : { id: device.id, model: device.model }, commands, failure_line: failureLine_ }, error };
   const written = await interruption.race(writeWithDeadline(io.stdout, json ? jsonLine(summary) : summaryText(commands, failureLine_)));
   if (written === ABANDONED) return EXIT.interrupted;
-  if (!json && error !== null) await diagnostics.line(failureLine(error));
+  if (!json && error !== null && !lineReported) await diagnostics.line(failureLine(error));
   for (const stop of later) await diagnostics.additional(stop);
   if (written !== null) {
     await diagnostics.line(failureLine({ code: written, message: written === "output_timeout" ? "Standard output did not accept the output within 5 seconds." : "Standard output could not be written." }));
@@ -152,11 +155,16 @@ export async function runFile(io: SettingIo, request: RunRequest, json: boolean)
   return interruption.interrupted ? EXIT.interrupted : exit;
 }
 
-/** The line that failed: its number, its error, and whether its result reported a Ctrl+C, as its error or beside it. */
+/**
+ * The line that failed: its number, its error, whether its result reported a
+ * Ctrl+C, as its error or beside it, and whether its result reported that
+ * error on standard error to a person.
+ */
 interface FailedLine {
   readonly line: number;
   readonly error: ResultError;
   readonly interrupted: boolean;
+  readonly reported: boolean;
 }
 
 /** A summary for a person (O14): the counts, and the line that failed. */
@@ -243,6 +251,8 @@ async function runLines(
       line,
       error: own ?? { code: "internal_error", message: "An internal error occurred." },
       interrupted: lineRun.stops().some((stop) => stop.code === "interrupted"),
+      // A person's line result reports its own error on standard error (E3).
+      reported: !json && own !== null,
     };
     // After an earlier line's success, a failure that is no interruption, a failed write of this line's result
     // included, is a partial success (E1).

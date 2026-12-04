@@ -459,6 +459,15 @@ describe("a command file's run before and after its lines (B1, O14, E1)", () => 
     expect(at.requests).toEqual([]);
   });
 
+  it("tell a person which line failed as it ran, its error once: the line's result reports it, and the summary does not again (E3)", async () => {
+    const at = await unit({ parameters: { "139:0:0": -600 }, writeResponse: 500 });
+    const run = await urx(["run", file("channel fader get --channel 1\nchannel fader set --channel 1 --value=-10\n")], at.listPort);
+    expect(run.exit).toBe(6);
+    expect(run.stdout.split("\n").at(-2)).toBe("run: 1 succeeded, 1 failed, 0 not run; line 2 failed");
+    expect(run.stderr.match(/^urx: device_rejected: /gm)).toHaveLength(1);
+    expect(run.stderr).not.toContain("urx: also:");
+  });
+
   it("run on the device --device names", async () => {
     const at = await unit({ parameters: { "140:0:0": 1 } });
     const run = await urx(["run", file("channel on get --channel 1\n"), "--device", "<id-a>", "--json"], at.listPort);
