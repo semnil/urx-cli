@@ -22,6 +22,8 @@ export interface NativeControl {
 export interface NativeConnection extends NativeRequests, NativeNotifications {
   /** The System firmware the opening read; null when the unit reports none. An unreadable version refuses the opening with invalid_response (D15-B, R1-F-A). */
   readonly firmware: string | null;
+  /** The cause the connection ended with of itself, as the transport recorded it, or null (K37). */
+  terminal(): unknown;
   close(): Promise<unknown>;
 }
 
@@ -109,6 +111,8 @@ export async function openDevice(addon: LifecycleAddon, control: NativeControl, 
   );
   if (outcome.kind === "failure") return outcome;
   notifications.bind(outcome.value);
+  const connection = outcome.value;
+  ended.bind(() => connection.terminal());
   return { kind: "success", value: { connection: outcome.value, notifications, ended } };
 }
 

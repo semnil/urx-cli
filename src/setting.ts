@@ -33,6 +33,7 @@ import type { Diagnostics } from "./diagnostics.js";
 import { ABANDONED, type CommandInterruption } from "./interrupts.js";
 import { failure, laterFailure, operationFailure } from "./messages.js";
 import type { AddonCheck } from "./native/addon.js";
+import type { ConnectionEnd } from "./native/end.js";
 import { AddonTransport } from "./native/transport.js";
 import type { OutputFailure, OutputStream } from "./output.js";
 import { baseExitCode, EXIT, jsonLine, type CauseCode, type ResultError } from "./result.js";
@@ -312,7 +313,7 @@ export async function runSetting(io: SettingIo, request: SettingRequest, json: b
     const transport = new AddonTransport(connection, notifications);
     await run.note("execution", "started");
     const executing = run.mark();
-    await setting.execute(run, io, json, transport, null);
+    await setting.execute(run, io, json, transport, null, connected.opened.ended);
     await run.ended("execution", executing);
   });
   return run.finish(io.stdout, json, setting.command, (error) => setting.outcome(error), (error) => setting.exit(error));
@@ -487,9 +488,10 @@ export class SettingCommand {
   /**
    * Runs the command on `transport`'s connection: one context, its read,
    * watch, write or dry run, and nothing once the run has stopped. `shared`
-   * is a command file's, whose write lines take its one guard.
+   * is a command file's, whose write lines take its one guard. `ended` is the
+   * connection's own end, which a watch ends with (E2).
    */
-  async execute(run: CommandRun, io: SettingIo, json: boolean, transport: AddonTransport, shared: SharedRun | null): Promise<void> {
+  async execute(run: CommandRun, io: SettingIo, json: boolean, transport: AddonTransport, shared: SharedRun | null, ended: ConnectionEnd | null = null): Promise<void> {
     const device = this.device as VerifiedDevice;
     const { binding, verb, target, knob, command, where } = this;
     const context = new OperationContext(transport, device.model);
@@ -532,11 +534,20 @@ export class SettingCommand {
           pause.wake();
         });
         this.#watching = output;
+        // A connection that ends of itself ends the watch with its own cause (E2): the pause ends, no read follows,
+        // and a read refused for want of the connection is that end. A read the end failed in flight keeps its own.
+        const unwatch = ended?.onEnded(() => pause.wake());
+        // The end is read as the connection recorded it, which it is before its notice comes.
+        const lost = (): boolean => {
+          const cause = ended?.known() ?? null;
+          if (cause !== null) run.stop(failure(cause));
+          return cause !== null;
+        };
         try {
           // The first read is the initial observation; later ones are output only when their value
           // changed from the previous read's, whatever their observation times (M1, M4).
           let previous: string | undefined;
-          while (run.first() === null) {
+          while (run.first() === null && !lost()) {
             const read = await run.interruption.race(readSetting(context, binding.setting as never, target as never));
             // A read that completes once the watch is ending is not adopted.
             if (read === ABANDONED || run.first() !== null) break;
@@ -546,7 +557,11 @@ export class SettingCommand {
             await run.interruption.race(pause.for(io.watchIntervalMs ?? WATCH_INTERVAL_MS));
           }
         } catch (error) {
-          stopped(error);
+          const cause = operationFailureOf(error)?.code === "not_connected" ? (ended?.known() ?? null) : null;
+          if (cause !== null) run.stop(failure(cause));
+          else stopped(error);
+        } finally {
+          unwatch?.();
         }
         // On the way out: the row being written, then the one held for output (O7).
         await output.drain();

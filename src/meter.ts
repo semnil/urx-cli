@@ -25,12 +25,13 @@ import { CommandRun } from "./command-run.js";
 import { onConnection, type ConsoleCommand, type VerifiedDevice } from "./connect.js";
 import type { Diagnostics } from "./diagnostics.js";
 import { ABANDONED, type CommandInterruption } from "./interrupts.js";
-import { laterFailure, operationFailure } from "./messages.js";
+import { failure, laterFailure, operationFailure } from "./messages.js";
 import type { AddonCheck } from "./native/addon.js";
+import type { ConnectionEnd } from "./native/end.js";
 import type { RoutedNotification } from "./native/notifications.js";
 import { AddonTransport } from "./native/transport.js";
 import { writeWithDeadline, type OutputStream } from "./output.js";
-import { jsonLine, type ResultError } from "./result.js";
+import { jsonLine, type CauseCode, type ResultError } from "./result.js";
 import { alternatives, numberOf } from "./setting.js";
 
 /** The fixed least time between two rows (M7). */
@@ -228,7 +229,7 @@ export async function runMeter(io: MeterIo, request: MeterRequest, json: boolean
         const cleanup = registering ? cleanupFailureOf(failed.progress) : undefined;
         if (cleanup !== undefined && (cleanup.code !== failed.later?.code || cleanup.phase !== failed.later?.phase)) run.stop(laterFailure(cleanup));
       };
-      await watch(run, io, json, command, { id: connected.device.id, model: connected.device.model }, target, where, unit, sides, decode, intervalMs, deadlineMs, transport, operation, stopped, () => {
+      await watch(run, io, json, command, { id: connected.device.id, model: connected.device.model }, target, where, unit, sides, decode, intervalMs, deadlineMs, transport, connected.opened.ended, operation, stopped, () => {
         watching = true;
       });
       operation.finish();
@@ -267,8 +268,9 @@ const readingText = (unit: string, latest: NonNullable<Side["latest"]>): string 
 
 /**
  * Subscribes to the point, writes its rows until Ctrl+C, a reception gap, an
- * invalid reading or an output failure stops it, then writes the last row
- * every side has a new reading for, and releases the subscription.
+ * invalid reading, an output failure or the connection's own end stops it,
+ * then writes the last row every side has a new reading for, and releases the
+ * subscription while the connection lasts.
  */
 async function watch(
   run: CommandRun,
@@ -284,6 +286,7 @@ async function watch(
   intervalMs: number,
   deadlineMs: number,
   transport: AddonTransport,
+  connectionEnd: ConnectionEnd,
   operation: ReturnType<AddonTransport["createOperation"]>,
   stopped: (error: unknown, registering?: boolean) => void,
   started: () => void,
@@ -308,6 +311,18 @@ async function watch(
     operation.cancel(cause);
     stop(null);
   });
+  // A connection that ends of itself ends the watch with its cause at once: meter silence is no proof of a lost
+  // connection, and an actual loss keeps its own cause (M8, E2).
+  // While the registration is unanswered its own outcome reports an end, such as one its cleanup's failure made, and
+  // once the watch is ending for another cause the release does: neither is a stop of the end's own.
+  let lostWith: CauseCode | null = null;
+  let registering = false;
+  const lose = (cause: CauseCode) => {
+    if (ending || registering) return;
+    lostWith = cause;
+    stop(failure(cause));
+  };
+  const unwatch = connectionEnd.onEnded(lose);
 
   const row = (): string => {
     const shown = sides.map((each) => each.latest as NonNullable<Side["latest"]>);
@@ -401,13 +416,20 @@ async function watch(
         deliver,
       );
       const activating = subscription;
-      // A failed activation has released what it registered (K10); its own cleanup's failure goes beside it.
-      const activated = await run.interruption.race(
-        activating.activate().catch((error: unknown) => {
-          subscription = null;
-          throw error;
-        }),
-      );
+      // A failed activation has released what it registered (K10); its own cleanup's failure goes beside it. Its
+      // release, which sends nothing then, ends its route and frees its token's name; its outcome is not this watch's.
+      registering = true;
+      const activated = await run.interruption
+        .race(
+          activating.activate().catch((error: unknown) => {
+            subscription = null;
+            void activating.release().catch(() => {});
+            throw error;
+          }),
+        )
+        .finally(() => (registering = false));
+      // A connection that ended while the registration that succeeded was answered ends the watch now.
+      if (connectionEnd.cause !== null) lose(connectionEnd.cause);
       if (activated !== ABANDONED && run.first() === null && !ending) {
         started();
         // The first readings have 3 seconds from the end of the registration (M8).
@@ -422,7 +444,14 @@ async function watch(
       }
     }
   } catch (error) {
-    stopped(error, true);
+    // A registration the connection's end left unsent is refused for want of the connection: that end is the cause,
+    // read as the connection recorded it when its notice has not come yet.
+    // Reading the recorded end tells it, which stops the watch: whether it was ending already is read before.
+    const endingBefore = ending;
+    const end = operationFailureOf(error)?.code === "not_connected" ? connectionEnd.known() : null;
+    if (end === null) stopped(error, true);
+    else if (endingBefore) run.stop(failure(end));
+    else lose(end);
   }
   stop(null);
   // On the way out: the row being written, then one every side has a new reading for; a lone new side is omitted.
@@ -439,9 +468,17 @@ async function watch(
     if (each.fresh) each.omitted += 1;
     each.fresh = false;
   }
-  if (subscription !== null && !run.interruption.abandoned) {
+  unwatch();
+  // A watch the connection's end stopped has no subscription left to release.
+  if (subscription !== null && !run.interruption.abandoned && lostWith === null) {
     const released = await run.interruption.race(subscription.release().then(() => null, (error: unknown) => error));
-    if (released !== ABANDONED && released !== null) stopped(released);
+    // A release refused for want of the connection, which ended while the watch was ending, reports that end, as
+    // the connection recorded it when its notice has not come yet.
+    if (released !== ABANDONED && released !== null) {
+      const end = operationFailureOf(released)?.code === "not_connected" ? connectionEnd.known() : null;
+      if (end !== null) run.stop(failure(end));
+      else stopped(released);
+    }
   }
 }
 

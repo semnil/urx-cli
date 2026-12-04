@@ -33,6 +33,7 @@ const CONNECTION_METHODS = [
   "adoptNotifications",
   "notificationCutoff",
   "hasAdoptedNotifications",
+  "terminal",
 ] as const;
 
 /** What the JavaScript expects the addon to have been built from. */
