@@ -10,10 +10,11 @@ afterEach(() => {
 /** An input over a fake terminal: what the editor receives, and the events. */
 function keyboard() {
   const source = Object.assign(new PassThrough(), { setRawMode: vi.fn() });
-  const events = { interrupts: 0, refused: 0, ended: [] as string[] };
+  const events = { interrupts: 0, refused: 0, reasons: [] as string[], ended: [] as string[], lineBytes: 0 };
   const input = new ConsoleInput(source, {
     interrupt: () => (events.interrupts += 1),
-    pasteRefused: () => (events.refused += 1),
+    pasteRefused: (reason) => ((events.refused += 1), events.reasons.push(reason)),
+    lineBytes: () => events.lineBytes,
     ended: (cause) => events.ended.push(cause),
   });
   const received: string[] = [];
@@ -89,7 +90,31 @@ describe("typed input and a paste at the prompt (U8)", () => {
     source.write(PASTE_END);
     await settle();
     expect(events.refused).toBe(1);
+    expect(events.reasons).toEqual(["long"]);
     expect(edited()).toBe("");
+    input.close();
+  });
+
+  it("measure a paste with the line being edited, refusing only the paste that would take the line past the bound (C9)", async () => {
+    const { source, input, events, edited, settle } = keyboard();
+    events.lineBytes = 10_000;
+    // The line's bytes and the paste's, its trailing line break removed, exactly at the bound: inserted.
+    const fits = "名".repeat(2128);
+    expect(Buffer.byteLength(fits, "utf8") + 10_000).toBe(LINE_BYTES);
+    source.write(`${PASTE_START}${fits}\r\n${PASTE_END}`);
+    await settle();
+    expect(edited()).toBe(`${PASTE_START}${fits}${PASTE_END}`);
+    expect(events.refused).toBe(0);
+    // One byte more is refused whole, as a paste too long, and nothing reaches the line.
+    events.lineBytes = 10_001;
+    source.write(`${PASTE_START}${fits}${PASTE_END}`);
+    await settle();
+    expect(events.reasons).toEqual(["long"]);
+    expect(edited()).toBe(`${PASTE_START}${fits}${PASTE_END}`);
+    // A line break is the reason a paste goes, even with a long line.
+    source.write(`${PASTE_START}a\nb${PASTE_END}`);
+    await settle();
+    expect(events.reasons).toEqual(["long", "control"]);
     input.close();
   });
 });

@@ -450,13 +450,33 @@ describe("a command file's run before and after its lines (B1, O14, E1)", () => 
     ]);
   });
 
-  it("tell a person which line failed, after the counts", async () => {
+  it("tell a person which line the check before the run found invalid, after the counts, as no line that ran", async () => {
     const at = await unit();
     const run = await urx(["run", file("channel on get --channel 1\nchannel fader set --channel 1 --value loud\n")], at.listPort);
     expect(run.exit).toBe(2);
-    expect(run.stdout).toBe("run: 0 succeeded, 0 failed, 2 not run; line 2 failed\n");
+    expect(run.stdout).toBe("run: 0 succeeded, 0 failed, 2 not run; line 2 is invalid, so nothing ran\n");
     expect(run.stderr).toBe("urx: invalid_input: Line 2: --value is not one of the values `channel fader set` takes.\n");
     expect(at.requests).toEqual([]);
+    // A line past the line bound is no command, and the count shows no line for it.
+    const long = await urx(["run", file(`#${"a".repeat(16_384)}\n`)], at.listPort);
+    expect(long.exit).toBe(2);
+    expect(long.stdout).toBe("run: 0 succeeded, 0 failed, 0 not run; line 1 is invalid, so nothing ran\n");
+  });
+
+  it("tell a person which line failed as it ran, its error once: the line's result reports it, and the summary does not again (E3)", async () => {
+    const at = await unit({ parameters: { "139:0:0": -600 }, writeResponse: 500 });
+    const run = await urx(["run", file("channel fader get --channel 1\nchannel fader set --channel 1 --value=-10\n")], at.listPort);
+    expect(run.exit).toBe(6);
+    expect(run.stdout.split("\n").at(-2)).toBe("run: 1 succeeded, 1 failed, 0 not run; line 2 failed");
+    expect(run.stderr.match(/^urx: device_rejected: /gm)).toHaveLength(1);
+    expect(run.stderr).not.toContain("urx: also:");
+  });
+
+  it("point a line that is no command to the help as the shell asks for it", async () => {
+    const at = await unit();
+    const run = await urx(["run", file("channel on get --channel 1\nbogus\n")], at.listPort);
+    expect(run.exit).toBe(2);
+    expect(run.stderr).toBe("urx: invalid_input: Line 2: Unknown command. See `urx --help`.\n");
   });
 
   it("run on the device --device names", async () => {

@@ -64,7 +64,9 @@ export function identifiedCommand(tokens: readonly string[]): CommandSpec | unde
 export function parse(tokens: readonly string[], mode: Mode): ParseResult {
   const prefix = commandPrefix(mode);
   const error = (message: string): ParseResult => ({ kind: "error", message });
-  const helpHint = (path: readonly string[]) => `See \`${prefix}${[...path, "--help"].join(" ")}\`.`;
+  // A command file's reader is at the shell, where help is asked for with `urx`: a file's line takes no --help.
+  const helpPrefix = mode === "command-file" ? "urx " : prefix;
+  const helpHint = (path: readonly string[]) => `See \`${helpPrefix}${[...path, "--help"].join(" ")}\`.`;
 
   // A bare `urx` shows the root help; an empty console or command-file line runs nothing.
   if (tokens.length === 0) return mode === "one-shot" ? { kind: "help", path: [] } : { kind: "empty" };

@@ -15,7 +15,7 @@ import { renderHelp } from "../cli/help.js";
 import { identifiedCommand, parse } from "../cli/parse.js";
 import { settingCommandOf } from "../cli/settings.js";
 import { renderVersion, type Runtime } from "../cli/version.js";
-import { LINE_BYTES, tokensOf } from "../command-file.js";
+import { ignoredLine, LINE_BYTES, tokensOf } from "../command-file.js";
 import { CommandRun } from "../command-run.js";
 import { connect, disconnect, type Connected } from "../connect.js";
 import { Diagnostics } from "../diagnostics.js";
@@ -157,7 +157,8 @@ export async function runConsole(io: ConsoleIo, args: ReadonlyMap<string, string
   // terminal reading lines would hold a line typed but not ended until the prompt took it.
   const input = new ConsoleInput(terminal.input, {
     interrupt: () => keys.press(),
-    pasteRefused: () => session?.pasteRefused(),
+    pasteRefused: (reason) => session?.pasteRefused(reason),
+    lineBytes: () => session?.lineBytes() ?? 0,
     ended: (cause) => (session === null ? startup.stop(cause) : session.inputEnded(cause)),
   });
   input.setBusy(true);
@@ -248,13 +249,20 @@ class Session {
     return this.#done;
   }
 
-  /** A refused paste (U8): one input-error line, then the prompt again with the line as it was. */
-  pasteRefused(): void {
+  /** A refused paste (U8, C9): one input-error line, then the prompt again with the line as it was. */
+  pasteRefused(reason: "control" | "long"): void {
     if (this.#ending || this.#closing) return;
     const output = this.#output;
     output.write("\r\x1b[K");
-    output.write(failureLine({ code: "invalid_input", message: "The paste holds a line break or a control character; nothing was inserted." }));
+    const message =
+      reason === "control" ? "The paste holds a line break or a control character; nothing was inserted." : `The paste would make the line longer than ${LINE_BYTES} bytes; nothing was inserted.`;
+    output.write(failureLine({ code: "invalid_input", message }));
     this.#editor.prompt(true);
+  }
+
+  /** The UTF-8 bytes of the line being edited. */
+  lineBytes(): number {
+    return Buffer.byteLength(this.#editor.line, "utf8");
   }
 
   /**
@@ -359,12 +367,11 @@ class Session {
 
   /**
    * Records a submitted line before it is parsed or run (U7): as typed, but
-   * not a blank line, a comment, or the same line as the one just before;
-   * the oldest goes past the latest 100.
+   * not a blank line, a comment, a line past the line bound (C9), or the same
+   * line as the one just before; the oldest goes past the latest 100.
    */
   #remember(line: string): void {
-    const trimmed = line.trim();
-    if (trimmed === "" || trimmed.startsWith("#") || this.#history[0] === line) return;
+    if (ignoredLine(line) || Buffer.byteLength(line, "utf8") > LINE_BYTES || this.#history[0] === line) return;
     this.#history.unshift(line);
     if (this.#history.length > HISTORY_ENTRIES) this.#history.length = HISTORY_ENTRIES;
   }
@@ -374,8 +381,7 @@ class Session {
     const io = this.#io;
     const refuse = async (message: string): Promise<number | null> => this.#written(await writeWithDeadline(io.stderr, failureLine({ code: "invalid_input", message })));
     // A comment or a blank line runs nothing (C9).
-    const trimmed = line.trimStart();
-    if (trimmed === "" || trimmed.startsWith("#")) return null;
+    if (ignoredLine(line)) return null;
     if (Buffer.byteLength(line, "utf8") > LINE_BYTES) return refuse(`The line is longer than ${LINE_BYTES} bytes.`);
     const tokens = tokensOf(line);
     if (tokens === undefined) return refuse("A quote is not closed.");

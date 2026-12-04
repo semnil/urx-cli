@@ -43,6 +43,17 @@ describe("help and version invocation (H4, H5)", () => {
     for (const mode of MODES) expect(kind(parse([""], mode)), mode).toBe("error");
   });
 
+  it("point a refused line to the help it names as each place asks for it: the shell's and a command file's with `urx`, the console's without (H1)", () => {
+    const message = (tokens: string[], mode: (typeof MODES)[number]) => {
+      const result = parse(tokens, mode);
+      return result.kind === "error" ? result.message : "";
+    };
+    expect(message(["bogus"], "command-file")).toBe("Unknown command. See `urx --help`.");
+    expect(message(["channel", "on", "get", "--bogus"], "command-file")).toBe("Unknown argument for `channel on get`. See `urx channel on get --help`.");
+    expect(message(["channel", "on", "get", "--bogus"], "one-shot")).toBe("Unknown argument for `urx channel on get`. See `urx channel on get --help`.");
+    expect(message(["channel", "on", "get", "--bogus"], "console")).toBe("Unknown argument for `channel on get`. See `channel on get --help`.");
+  });
+
   it("accept help and version in the console, and neither in a command file", () => {
     expect(parse(["--version"], "console")).toEqual({ kind: "version" });
     expect(parse(["device", "list", "--help"], "console")).toEqual({ kind: "help", path: ["device", "list"] });

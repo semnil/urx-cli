@@ -52,6 +52,13 @@ export async function readCommandFile(path: string): Promise<Uint8Array | FileFa
 
 const BOM = [0xef, 0xbb, 0xbf];
 
+/**
+ * Whether a line runs nothing, in a command file and in the console alike:
+ * one of Unicode white space alone, or a comment, `#` after any of it. The
+ * arguments of a line that runs are still separated by spaces and Tabs (T1).
+ */
+export const ignoredLine = (text: string): boolean => /^\p{White_Space}*(?:#|$)/u.test(text);
+
 /** The file's lines, or why it has none: text that is not UTF-8, or more commands than the bound. */
 export function linesOf(bytes: Uint8Array): CommandText | FileFailure {
   const body = bytes.length >= 3 && BOM.every((byte, i) => bytes[i] === byte) ? bytes.subarray(3) : bytes;
@@ -71,9 +78,8 @@ export function linesOf(bytes: Uint8Array): CommandText | FileFailure {
   for (const [index, raw] of physical.entries()) {
     const line = index + 1;
     const content = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-    const blank = /^[ \t]*$/.test(content);
-    const comment = !blank && /^[ \t]*#/.test(content);
-    if (!blank && !comment) {
+    const ignored = ignoredLine(content);
+    if (!ignored) {
       inventory.push(line);
       if (inventory.length > COMMANDS) return { code: "invalid_input", message: `The command file has more than ${COMMANDS} commands.` };
     }
@@ -82,7 +88,7 @@ export function linesOf(bytes: Uint8Array): CommandText | FileFailure {
       invalid ??= { line, message: `Line ${line} is longer than ${LINE_BYTES} bytes.` };
       continue;
     }
-    if (blank || comment || invalid !== null) continue;
+    if (ignored || invalid !== null) continue;
     const tokens = tokensOf(content);
     if (tokens === undefined) invalid = { line, message: `Line ${line} has a quote that is not closed.` };
     else commands.push({ line, tokens });

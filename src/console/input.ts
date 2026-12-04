@@ -39,8 +39,14 @@ export interface TerminalSource {
 export interface InputEvents {
   /** Ctrl+C while a command runs. */
   interrupt(): void;
-  /** A paste at the prompt that was refused whole. */
-  pasteRefused(): void;
+  /**
+   * A paste at the prompt that was refused whole: one holding a line break or
+   * a control character, or one that would make the line longer than C9's
+   * bound.
+   */
+  pasteRefused(reason: "control" | "long"): void;
+  /** The UTF-8 bytes of the line being edited, which a paste is measured with (C9). */
+  lineBytes(): number;
   /** The input ended or failed: nothing more can be read. */
   ended(cause: "input_closed" | "input_error"): void;
 }
@@ -251,8 +257,13 @@ export class ConsoleInput {
     // Exactly one trailing line break is removed: CRLF, LF or CR (U8).
     if (text.endsWith("\r\n")) text = text.slice(0, -2);
     else if (text.endsWith("\n") || text.endsWith("\r")) text = text.slice(0, -1);
-    if (tooLong || CONTROL.test(text) || Buffer.byteLength(text, "utf8") > LINE_BYTES) {
-      this.#events.pasteRefused();
+    if (CONTROL.test(text)) {
+      this.#events.pasteRefused("control");
+      return;
+    }
+    // The paste is measured with the line it goes into; the line is kept as it was (C9).
+    if (tooLong || this.#events.lineBytes() + Buffer.byteLength(text, "utf8") > LINE_BYTES) {
+      this.#events.pasteRefused("long");
       return;
     }
     // Inside the editor's own paste boundaries a Tab is inserted as text, not taken as completion.
