@@ -833,6 +833,30 @@ describe("a meter watch's selections, rows and endings", () => {
     }
   });
 
+  it.each(["after a reading", "while the registration is unanswered"] as const)(
+    "end at once with the connection's loss as its cause, not a reception gap, and release nothing on the lost connection, when it is lost %s (M8, E2, K37)",
+    async (when) => {
+      const at = await unit(when === "after a reading" ? {} : { holdIf: (method) => method === "regist" });
+      const stdout = output();
+      // A minute's deadline: only the connection's own end can stop the watch within the test.
+      const pending = urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--json"], at.listPort, { stdout, timing: { intervalMs: 5, deadlineMs: 60_000 } });
+      await until(() => expect(registered(at, "/vd/meters/115:0")).toEqual(["regist"]));
+      if (when === "after a reading") {
+        at.notify("<id-a>", "/vd/meters/115:0", -125);
+        await until(() => expect(rows(stdout)).toBe(1));
+      }
+      await at.close();
+      peer = undefined;
+      const result = await pending;
+      expect(result.exit).toBe(3);
+      const lines = records(result.stdout);
+      expect(lines.map((line) => line.type)).toEqual(when === "after a reading" ? ["observation", "result"] : ["result"]);
+      expect(lines.at(-1)?.error.code).toBe("connection_lost");
+      expect(result.stderr).not.toContain("urx: also:");
+      expect(registered(at, "/vd/meters/115:0")).toEqual(["regist"]);
+    },
+  );
+
   it("stop waiting at a second Ctrl+C while the registration is unanswered, starting no watch and releasing nothing (I3)", async () => {
     const at = await unit({ holdIf: (method) => method === "regist" });
     const interrupt = interrupts();

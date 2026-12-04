@@ -238,6 +238,23 @@ describe("a setting watch (M1, M3, M4, O15)", () => {
     expect(reads(at, FADER)).toBe(2);
   });
 
+  it.each(["between reads", "while a read is unanswered"] as const)("end with the connection's loss as its cause when the connection is lost %s (E2, K37)", async (when) => {
+    const at = await unit(when === "between reads" ? { parameters: { "139:0:0": -600 } } : { holdReads: [FADER] });
+    const stdout = output();
+    // Between reads the watch waits a minute for its next read: the loss ends that wait.
+    const pending = urx(["channel", "fader", "watch", "--channel", "1", "--json"], at.listPort, { stdout, ...(when === "between reads" ? { intervalMs: 60_000 } : {}) });
+    if (when === "between reads") await until(() => expect(stdout.chunks).toHaveLength(1));
+    else await until(() => expect(reads(at, FADER)).toBe(1));
+    await at.close();
+    peer = undefined;
+    const result = await pending;
+    expect(result.exit).toBe(3);
+    const lines = records(result.stdout);
+    expect(lines.map((line) => line.type)).toEqual(when === "between reads" ? ["observation", "result"] : ["result"]);
+    expect(lines.at(-1)?.error.code).toBe("connection_lost");
+    expect(result.stderr).not.toContain("urx: also:");
+  });
+
   it("end when a row cannot be written, cancelling the read in flight and writing nothing more (U5, O7)", async () => {
     const at = await unit({ readSequences: { [FADER]: [-100, -200, -300] }, holdReads: [FADER] });
     const stdout = output();
