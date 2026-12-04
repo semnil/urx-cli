@@ -359,11 +359,11 @@ class Session {
 
   /**
    * Records a submitted line before it is parsed or run (U7): as typed, but
-   * not a blank line, a comment, or the same line as the one just before;
-   * the oldest goes past the latest 100.
+   * not a blank line, a comment, a line past the line bound (C9), or the same
+   * line as the one just before; the oldest goes past the latest 100.
    */
   #remember(line: string): void {
-    if (ignoredLine(line) || this.#history[0] === line) return;
+    if (ignoredLine(line) || Buffer.byteLength(line, "utf8") > LINE_BYTES || this.#history[0] === line) return;
     this.#history.unshift(line);
     if (this.#history.length > HISTORY_ENTRIES) this.#history.length = HISTORY_ENTRIES;
   }
