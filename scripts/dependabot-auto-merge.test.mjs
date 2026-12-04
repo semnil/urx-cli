@@ -88,6 +88,9 @@ const NAPI_DERIVE_PATCH = dependency("napi-derive", "cargo", PATCH, "3.7.1", "3.
 const NAPI_BUILD_MINOR = dependency("napi-build", "cargo", MINOR, "2.6.0", "2.7.0");
 const SERDE_JSON_PATCH = dependency("serde_json", "cargo", PATCH, "1.0.154", "1.0.155");
 const LIBC_PATCH = dependency("libc", "cargo", PATCH, "0.2.191", "0.2.192");
+// Cargo treats every 0.0.x as incompatible with the others, though Dependabot labels the step a patch.
+const CRATE_BELOW_0_1_PATCH = dependency("a-crate", "cargo", PATCH, "0.0.1", "0.0.2");
+const NPM_BELOW_0_1_PATCH = dependency("an-npm-package", "npm_and_yarn", PATCH, "0.0.1", "0.0.2");
 const SHA2_MINOR = dependency("sha2", "cargo", MINOR, "0.10.9", "0.11.0");
 const WINDOWS_SYS_MINOR = dependency("windows-sys", "cargo", MINOR, "0.61.2", "0.62.0");
 const SETUP_NODE_MINOR = dependency("actions/setup-node", "github_actions", MINOR, "7.1.0", "7.2.0");
@@ -229,6 +232,8 @@ describe.skipIf(!toolsAvailable)("the decision", () => {
     ["a minor update of an npm package below 1.0", [NPM_BELOW_1_MINOR]],
     ["a minor update of a crate at 1.0 or above", [NAPI_MINOR]],
     ["a patch update of a crate below 1.0", [LIBC_PATCH]],
+    // The 0.0.x exception is cargo's alone too.
+    ["a patch update of an npm package below 0.1", [NPM_BELOW_0_1_PATCH]],
     ["a minor update of an action", [SETUP_NODE_MINOR]],
     ["the napi group", [NAPI_MINOR, NAPI_DERIVE_PATCH, NAPI_BUILD_MINOR]],
     ["several updates that each qualify", [SERDE_JSON_PATCH, LIBC_PATCH, TYPES_NODE_PATCH]],
@@ -241,6 +246,8 @@ describe.skipIf(!toolsAvailable)("the decision", () => {
 
   const disables = [
     ["a minor update of a crate below 1.0", [SHA2_MINOR]],
+    ["a patch update of a crate below 0.1", [CRATE_BELOW_0_1_PATCH]],
+    ["a qualifying patch update beside a patch of a crate below 0.1", [LIBC_PATCH, CRATE_BELOW_0_1_PATCH]],
     ["a major update", [VITEST_MAJOR]],
     ["the napi group with a major update in it", [NAPI_MAJOR, NAPI_DERIVE_PATCH]],
     ["an update with no version", [ACTION_SHA]],

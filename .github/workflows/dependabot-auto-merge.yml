@@ -5,8 +5,10 @@ name: Dependabot auto-merge
 # auto-merge (merge commit) pinned to the head commit it read, so a run for an older head cannot
 # enable it for a newer one; the merge then waits for the checks the main ruleset requires. A
 # minor update of a cargo crate below 1.0 does not count: Cargo treats a 0.x minor as
-# incompatible, while Dependabot labels it semver-minor. The exception is cargo's alone; a minor
-# update of an npm package below 1.0 counts. The napi crates count like any other crate: they
+# incompatible, while Dependabot labels it semver-minor. Nor does a patch update of a cargo crate
+# below 0.1: Cargo treats every 0.0.x as incompatible with the others, while Dependabot labels the
+# step semver-patch. The exceptions are cargo's alone; a minor or patch update of an npm package
+# below 1.0 counts. The napi crates count like any other crate: they
 # arrive together in one pull request (the `napi` group in .github/dependabot.yml), and the
 # addon's build and tests in ci.yml check that the versions in it work together.
 # It enables auto-merge only when the pull request is one commit, that commit is the head the
@@ -102,7 +104,8 @@ jobs:
           else
             eligible=$(printf '%s' "$UPDATED" | jq -r '
               length > 0 and all(.[];
-                .updateType == "version-update:semver-patch"
+                (.updateType == "version-update:semver-patch"
+                  and (.packageEcosystem != "cargo" or ((.prevVersion // "") | test("^0\\.0\\.") | not)))
                 or (.updateType == "version-update:semver-minor"
                   and (.packageEcosystem // "") != ""
                   and (.packageEcosystem != "cargo" or ((.prevVersion // "") | test("^[1-9][0-9]*\\.")))))')

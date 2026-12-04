@@ -15,8 +15,14 @@ The `urx` command: operate a connected YAMAHA URX22, URX44 or URX44V and inspect
 | --- | --- |
 | `src` | The `urx` command: arguments, terminal and JSON output, exit codes and process lifecycle |
 | `native` | The Node-API addon over the urx-device transport (Rust, napi-rs) |
+| `launcher` | The installed `urx` program (Rust): it checks the installation and starts the bundled Node with the command |
+| `maintenance` | The macOS installer `urx-install` and removal tool `urx-uninstall` (Rust) |
+| `installer` | The Windows installer (Inno Setup) |
+| `tools/output` | `urx-output` (Rust), which publishes a build's output whole or not at all |
 | `vendor/urx-device` | The shared library, at the commit this repository adopts |
 | `scripts` | Repository tooling: `build-inputs.mjs` checks the build inputs, `build-info.mjs` embeds the versions and commits into the build, `build-native.mjs` builds the addon, `version.mjs` keeps the copies of the CLI version in step |
+| `test` | The integration tests, through the built command and the addon, against a local Device Center peer |
+| `notices` | License texts recorded for third-party crates whose packages hold none |
 | `build-inputs.json` | The exact Node, pnpm, Rust and Inno Setup versions and the Node archive and Inno Setup installer hashes a build uses |
 
 ## Building and testing

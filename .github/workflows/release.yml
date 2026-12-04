@@ -279,7 +279,9 @@ jobs:
       - name: Sign ad hoc without the signing secrets
         if: needs.signing-material.outputs.signed != 'true'
         run: echo 'URX_SIGNING_IDENTITY=-' >> "$GITHUB_ENV"
+      # A Developer ID signature takes a time stamp from Apple's server.
       - name: Sign the programs
+        timeout-minutes: 10
         run: node scripts/sign-macos.mjs programs "$RUNNER_TEMP/in/dist-release"
       - run: COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -C "$RUNNER_TEMP/in" -cf "$RUNNER_TEMP/macos-release-signed.tar" dist-release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -367,7 +369,9 @@ jobs:
       - name: Sign ad hoc without the signing secrets
         if: needs.signing-material.outputs.signed != 'true'
         run: echo 'URX_SIGNING_IDENTITY=-' >> "$GITHUB_ENV"
+      # A Developer ID signature takes a time stamp from Apple's server.
       - name: Sign urx-install
+        timeout-minutes: 10
         run: node scripts/sign-macos.mjs installer "$RUNNER_TEMP/in/dist-installer"
       - run: COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -C "$RUNNER_TEMP/in" -cf "$RUNNER_TEMP/macos-installer-signed.tar" dist-installer
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

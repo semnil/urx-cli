@@ -15,8 +15,14 @@
 | --- | --- |
 | `src` | `urx` コマンド: 引数・端末と JSON の出力・終了コード・プロセスの始まりと終わり |
 | `native` | urx-device の通信の上に作る Node-API のアドオン (Rust、napi-rs) |
+| `launcher` | インストールされる `urx` のプログラム (Rust)。インストールを確かめてから、同梱の Node でコマンドを動かす |
+| `maintenance` | macOS のインストーラ `urx-install` と削除の道具 `urx-uninstall` (Rust) |
+| `installer` | Windows のインストーラ (Inno Setup) |
+| `tools/output` | `urx-output` (Rust)。ビルドの出力を、全部そろった形でだけ置く |
 | `vendor/urx-device` | 共通ライブラリ。このリポジトリが取り込んだコミットのもの |
 | `scripts` | リポジトリの道具: `build-inputs.mjs` はビルドの入力を確かめ、`build-info.mjs` は版とコミットをビルドに埋め込み、`build-native.mjs` はアドオンを組み立て、`version.mjs` は CLI の版の写しをそろえる |
+| `test` | 結合テスト。組み立てたコマンドとアドオンを通し、手元で応答する Device Center の代わりを相手にする |
+| `notices` | パッケージにライセンスの文が無い第三者のクレートのために、このリポジトリが記録したライセンスの文 |
 | `build-inputs.json` | ビルドに使う Node・pnpm・Rust・Inno Setup の正確な版と、Node のアーカイブと Inno Setup のインストーラのハッシュ |
 
 ## ビルドとテスト

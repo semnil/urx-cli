@@ -124,6 +124,8 @@ function exposures(workflow) {
       const signs = run.length === 1 && (run[0] === "bash scripts/signing-keychain.sh" || /^node scripts\/sign-macos\.mjs\s/.test(run[0]));
       if (namesSecret(step) && !signs) found.push(`${label} holds a secret`);
       if (step.env?.URX_SIGNING_IDENTITY !== undefined) found.push(`${label} names the signing identity in its env`);
+      // A Developer ID signature takes a time stamp from Apple's server, outside GitHub (AGENTS.md, Repository checks).
+      if (run.some((command) => /^node scripts\/sign-macos\.mjs\s/.test(command)) && step["timeout-minutes"] === undefined) found.push(`${label} signs with no timeout of its own`);
     }
     // The identity is the keychain step's, made only with the signing material, or `-`, named only without it, before any signing.
     const steps = job.steps ?? [];
@@ -248,6 +250,7 @@ describe("the release workflow's signing material", () => {
       expect(exposures(mutated((w) => delete stepOf(w, job, adhoc).if))).toContain(`${job} signs ad hoc other than only without the signing material`);
       expect(exposures(mutated((w) => (stepOf(w, job, keychain).if = "always()")))).toContain(`${job} makes the signing keychain other than only with the signing material`);
       expect(exposures(mutated((w) => w.jobs[job].steps.push(w.jobs[job].steps.splice(w.jobs[job].steps.findIndex(adhoc), 1)[0])))).toContain(`${job} signs before its identity is named`);
+      expect(exposures(mutated((w) => delete stepOf(w, job, sign)["timeout-minutes"]))).toContain(`${signLabel} signs with no timeout of its own`);
     }
   });
 
