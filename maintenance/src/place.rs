@@ -343,13 +343,16 @@ pub fn open_root(layout: &Layout, create: bool) -> Result<Option<Fd>, Problem> {
 /// Checks that only root (the layout's owner) can change the folder the root
 /// is in and the one the maintenance folder is in, and every folder above
 /// them up to the layout's top, links resolved, by its mode or by an access
-/// control entry, and that none passes such an entry on to what maintenance
-/// makes in it (`sys::shares_writes_or_passes_them_on`), all before any
-/// change: the installation's names are
+/// control entry (`sys::shares_writes`), before any change. A run that is
+/// `making` (an installation, a repair, an update or its preview) makes a
+/// folder in the root's nearest existing parent, and the maintenance folder
+/// in its parent when it is missing: an entry there only for what is made
+/// inside that reaches what the run makes stops it too, since what it makes
+/// would take the entry with it. The installation's names are
 /// made, swapped and removed there, so anyone else who could write one could
 /// change them between a check and the change it guards. As far as the
 /// folders exist; a missing one is made by root.
-pub fn check_not_exposed(layout: &Layout) -> Result<(), Problem> {
+pub fn check_not_exposed(layout: &Layout, making: bool) -> Result<(), Problem> {
     let top = std::fs::canonicalize(&layout.top).unwrap_or_else(|_| layout.top.clone());
     for place in [&layout.root, &layout.maintenance] {
         let Some(parent) = place.parent() else {
@@ -363,6 +366,8 @@ pub fn check_not_exposed(layout: &Layout) -> Result<(), Problem> {
         };
         let real = std::fs::canonicalize(existing)
             .map_err(|_| Problem::Exposed(existing.to_path_buf()))?;
+        let made_in_existing =
+            making && (place == &layout.root || std::fs::symlink_metadata(place).is_err());
         for folder in real.ancestors() {
             if !folder.starts_with(&top) {
                 break;
@@ -373,7 +378,7 @@ pub fn check_not_exposed(layout: &Layout) -> Result<(), Problem> {
             let mode = std::os::unix::fs::MetadataExt::mode(&found);
             if (owner != 0 && owner != layout.owner)
                 || mode & 0o022 != 0
-                || sys::shares_writes_or_passes_them_on(folder, layout.owner)
+                || sys::shares_writes(folder, layout.owner, made_in_existing && folder == real)
                     .map_err(|_| exposed())?
             {
                 return Err(exposed());

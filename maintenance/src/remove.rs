@@ -97,7 +97,7 @@ pub(crate) fn prune(layout: &Layout, root: &Fd, path: &str) -> Result<(), Proble
 /// installed one is gone.
 pub fn uninstall(layout: &Layout, apply: bool, stop: &dyn Fn() -> bool) -> Result<Report, Problem> {
     // The names removed are in these folders: no one but root may be able to change them.
-    place::check_not_exposed(layout)?;
+    place::check_not_exposed(layout, false)?;
     let held = place::hold(
         layout,
         if apply {

@@ -80,7 +80,7 @@ pub fn install(
     stop: &dyn Fn() -> bool,
 ) -> Result<Report, Problem> {
     let source = source::verify(source_path, expected)?;
-    place::check_not_exposed(layout)?;
+    place::check_not_exposed(layout, true)?;
     place::check_reachable(layout, false)?;
     // The root's parent, opened once: every name below is acted on through this descriptor.
     let parent_now = place::root_parent(layout, false)?;

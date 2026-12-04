@@ -1191,44 +1191,66 @@ fn an_access_control_entry_that_lets_no_one_else_change_a_parent_stops_nothing()
     }
 }
 
+/// Write rights for others, only for what is made inside a folder, with the inheritance `how`.
+#[cfg(target_os = "macos")]
+fn passed_on(how: &str) -> String {
+    format!("group:everyone allow writeextattr,add_file,{how},only_inherit")
+}
+
 #[cfg(target_os = "macos")]
 #[test]
-fn an_entry_a_parent_passes_on_to_what_is_made_in_it_stops_every_run_before_any_change() {
-    // Only for what is made inside: the folder itself stays the owner's alone, and what the installer makes there
-    // would take the entry with it.
-    let passed_on =
-        "group:everyone allow writeextattr,directory_inherit,only_inherit,limit_inherit";
-    // A first installation under a parent with the entry, and one whose missing parent would take it from above.
-    for (folder, existing) in [("usr/local/lib", true), ("usr/local", false)] {
+fn an_entry_a_parent_passes_on_to_what_an_installation_makes_stops_it_before_any_change() {
+    // The folder itself stays the owner's alone; what the installer makes there would take the entry with it.
+    for (folder, how, missing_lib) in [
+        // The work folder made in the root's parent takes it.
+        ("usr/local/lib", "directory_inherit,limit_inherit", false),
+        // The missing root's parent made in `usr/local` takes it.
+        ("usr/local", "directory_inherit,limit_inherit", true),
+        // The missing maintenance folder made in its parent takes it.
+        ("Library", "directory_inherit", false),
+    ] {
         let scene = scene();
         let (source, expected) = release(&scene, "image", "0.1.0", &[]);
         let at = scene.base.join(folder);
         fs::create_dir_all(&at).unwrap();
-        allow(&at, passed_on);
+        if !missing_lib {
+            fs::create_dir_all(scene.base.join("usr/local/lib")).unwrap();
+        }
+        allow(&at, &passed_on(how));
+        let exposed = Err(Problem::Exposed(fs::canonicalize(&at).unwrap()));
         assert_eq!(
-            install(&scene.layout, &source, &expected, true, &never),
-            Err(Problem::Exposed(fs::canonicalize(&at).unwrap())),
-            "{folder}"
+            install(&scene.layout, &source, &expected, false, &never).map(|_| ()),
+            exposed,
+            "{folder} {how}"
+        );
+        assert_eq!(
+            install(&scene.layout, &source, &expected, true, &never).map(|_| ()),
+            exposed,
+            "{folder} {how}"
         );
         assert_eq!(
             scene.base.join("usr/local/lib").exists(),
-            existing,
-            "{folder}"
+            !missing_lib,
+            "{folder} {how}"
         );
-        assert!(!scene.layout.root.exists(), "{folder}");
-        assert!(!scene.layout.maintenance.exists(), "{folder}");
+        assert!(!scene.layout.root.exists(), "{folder} {how}");
+        assert!(!scene.layout.maintenance.exists(), "{folder} {how}");
     }
-    // An update and a repair stop before the record changes, keeping the installation that runs.
+    // An update and a repair stop before the record changes, keeping the installation that runs; a removal makes
+    // nothing there, and goes on.
     let scene = scene();
     let (source, expected) = release(&scene, "image", "0.1.0", &[]);
     install(&scene.layout, &source, &expected, true, &never).unwrap();
     let at = scene.base.join("usr/local/lib");
-    allow(&at, passed_on);
+    allow(&at, &passed_on("directory_inherit"));
     let exposed = Err(Problem::Exposed(fs::canonicalize(&at).unwrap()));
     let before = fs::read(scene.layout.maintenance.join("state.json")).unwrap();
     let (newer, newer_expected) = release(&scene, "newer", "0.2.0", &[]);
     for (tree, digest) in [(&newer, &newer_expected), (&source, &expected)] {
-        assert_eq!(install(&scene.layout, tree, digest, true, &never), exposed);
+        assert_eq!(
+            install(&scene.layout, tree, digest, true, &never).map(|_| ()),
+            exposed
+        );
         assert_eq!(
             fs::read(scene.layout.maintenance.join("state.json")).unwrap(),
             before
@@ -1236,11 +1258,44 @@ fn an_entry_a_parent_passes_on_to_what_is_made_in_it_stops_every_run_before_any_
         assert_eq!(walk(&scene.layout.root), files_of(&scene, "image"));
         assert!(launcher_accepts(&scene));
     }
-    assert_eq!(uninstall(&scene.layout, true, &never), exposed);
-    assert_eq!(
-        fs::read(scene.layout.maintenance.join("state.json")).unwrap(),
-        before
-    );
+    uninstall(&scene.layout, true, &never).unwrap();
+    assert!(!scene.layout.root.exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_entry_a_parent_passes_on_to_nothing_a_run_makes_stops_nothing() {
+    for (folder, how) in [
+        // Nothing is made in `usr/local` once `lib` is there.
+        ("usr/local", "directory_inherit,limit_inherit"),
+        ("usr/local", "directory_inherit"),
+        // An entry only for files: the work folder made in `lib` takes none, nor do the files made in it.
+        ("usr/local/lib", "file_inherit,limit_inherit"),
+        ("usr/local/lib", "file_inherit"),
+    ] {
+        let scene = scene();
+        let (source, expected) = release(&scene, "image", "0.1.0", &[]);
+        fs::create_dir_all(scene.base.join("usr/local/lib")).unwrap();
+        allow(&scene.base.join(folder), &passed_on(how));
+        install(&scene.layout, &source, &expected, false, &never).unwrap();
+        install(&scene.layout, &source, &expected, true, &never).unwrap();
+        assert!(launcher_accepts(&scene), "{folder} {how}");
+        let (newer, newer_expected) = release(&scene, "newer", "0.2.0", &[]);
+        install(&scene.layout, &newer, &newer_expected, true, &never).unwrap();
+        install(&scene.layout, &newer, &newer_expected, true, &never).unwrap();
+        assert!(launcher_accepts(&scene), "{folder} {how}");
+        uninstall(&scene.layout, false, &never).unwrap();
+        uninstall(&scene.layout, true, &never).unwrap();
+        assert!(!scene.layout.root.exists(), "{folder} {how}");
+    }
+    // The maintenance folder is made only once: an entry its parent gets afterwards reaches nothing.
+    let scene = scene();
+    let (source, expected) = release(&scene, "image", "0.1.0", &[]);
+    install(&scene.layout, &source, &expected, true, &never).unwrap();
+    allow(&scene.base.join("Library"), &passed_on("directory_inherit"));
+    install(&scene.layout, &source, &expected, true, &never).unwrap();
+    assert!(launcher_accepts(&scene));
+    uninstall(&scene.layout, true, &never).unwrap();
 }
 
 #[cfg(target_os = "macos")]

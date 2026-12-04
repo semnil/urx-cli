@@ -132,10 +132,10 @@ pub fn entry_at(parent: &Fd, name: &CStr) -> io::Result<Option<Entry>> {
 }
 
 /// Whether an access control entry of the folder at `path`, links resolved,
-/// lets a group, or a user other than root and `owner`, change it or what is
-/// made inside it, an entry only for what is made inside it included: what
-/// maintenance makes in the folder takes such an entry with it.
-pub fn shares_writes_or_passes_them_on(path: &Path, owner: u32) -> io::Result<bool> {
+/// lets a group, or a user other than root and `owner`, change it; with
+/// `making_inside`, for a run that makes a folder in it, also whether such an
+/// entry only for what is made inside is one that folder takes.
+pub fn shares_writes(path: &Path, owner: u32, making_inside: bool) -> io::Result<bool> {
     let real = std::fs::canonicalize(path)?;
     let named = c_name(real.as_os_str().as_bytes())?;
     let id = {
@@ -145,7 +145,7 @@ pub fn shares_writes_or_passes_them_on(path: &Path, owner: u32) -> io::Result<bo
             std::os::unix::fs::MetadataExt::ino(&found),
         )
     };
-    acl::shares_writes_named(&named, id, owner, true)
+    acl::shares_writes_named(&named, id, owner, making_inside)
 }
 
 /// macOS access control lists (`acl(3)`): an object's extended entries, its
@@ -153,8 +153,10 @@ pub fn shares_writes_or_passes_them_on(path: &Path, owner: u32) -> io::Result<bo
 /// than root and the object's owner that grants any right that changes the
 /// object or what a folder holds shares its writes: the POSIX mode alone does
 /// not show it. An entry only for what a folder makes inside it does not
-/// apply to the folder itself, and counts only where what is made inside
-/// counts too (`made_inside`).
+/// apply to the folder itself; for a folder a run makes a folder in
+/// (`making_inside`), it counts when that folder takes it: an entry for
+/// folders. One only for files reaches neither a folder made inside nor, on
+/// macOS, the files made in that folder.
 #[cfg(target_os = "macos")]
 mod acl {
     use super::Fd;
@@ -166,6 +168,8 @@ mod acl {
     const ACL_FIRST_ENTRY: c_int = 0;
     const ACL_NEXT_ENTRY: c_int = -1;
     const ACL_EXTENDED_ALLOW: c_int = 1;
+    /// Taken by a folder made inside the folder.
+    const ACL_ENTRY_DIRECTORY_INHERIT: c_int = 1 << 6;
     /// An entry only for what is made inside the folder: not the folder's own.
     const ACL_ENTRY_ONLY_INHERIT: c_int = 1 << 8;
     const ID_TYPE_UID: c_int = 0;
@@ -247,7 +251,11 @@ mod acl {
                 if acl_get_flagset_np(entry, &mut flags) != 0 {
                     return Err(failed());
                 }
-                if !made_inside && acl_get_flag_np(flags, ACL_ENTRY_ONLY_INHERIT) == 1 {
+                let flag = |flag| acl_get_flag_np(flags, flag) == 1;
+                // A folder made inside takes an entry for folders, and none only for files.
+                if flag(ACL_ENTRY_ONLY_INHERIT)
+                    && !(made_inside && flag(ACL_ENTRY_DIRECTORY_INHERIT))
+                {
                     continue;
                 }
                 let mut set = std::ptr::null_mut();
