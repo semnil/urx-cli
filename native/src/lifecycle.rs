@@ -227,6 +227,17 @@ impl Connection {
         }
     }
 
+    /// Now on the connection's monotonic clock, the one each notification
+    /// record's receipt time on it reads, as decimal text: whole milliseconds
+    /// since the connection was set up. It never goes back, is never less
+    /// than the receipt time of a record received before the call, and keeps
+    /// counting once the connection has ended or been closed (M8). It reads
+    /// the clock alone and sends nothing.
+    #[napi]
+    pub fn monotonic_now_ms(&self) -> String {
+        self.inner.monotonic_now_ms().to_string()
+    }
+
     /// Closes the connection (K4, N2). Repeated calls join the same close.
     #[napi]
     pub fn close(&self) -> AsyncTask<CloseTask> {

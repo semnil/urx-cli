@@ -24,6 +24,8 @@ export interface NativeConnection extends NativeRequests, NativeNotifications {
   readonly firmware: string | null;
   /** The cause the connection ended with of itself, as the transport recorded it, or null (K37). */
   terminal(): unknown;
+  /** Now on the connection's monotonic clock, the one its records' `receivedMonotonicMs` reads, as decimal text (M8). */
+  monotonicNowMs(): unknown;
   close(): Promise<unknown>;
 }
 

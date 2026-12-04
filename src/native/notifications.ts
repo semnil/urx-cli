@@ -9,11 +9,13 @@
 import { isI64Text, isU32, type I64Text } from "@urx/device-control/catalog";
 import type { TransportNotification } from "@urx/device-control/operations";
 
-/** One routed notification and its PC receipt time (K37). */
+/** One routed notification and its PC receipt times (K37). */
 export interface RoutedNotification {
   readonly notification: TransportNotification;
   /** Milliseconds since the Unix epoch, within the JavaScript Date range. */
   readonly receivedAtMs: I64Text;
+  /** Whole milliseconds on the connection's monotonic clock, the one `monotonicNowMs` reads (M8). */
+  readonly receivedMonotonicMs: number;
 }
 
 export type Deliver = (routed: RoutedNotification) => void;
@@ -59,6 +61,17 @@ function receiptTime(value: unknown): I64Text | undefined {
   return ms >= -DATE_RANGE_MS && ms <= DATE_RANGE_MS ? value : undefined;
 }
 
+/**
+ * A time on a connection's monotonic clock, whole milliseconds since the
+ * connection was set up as decimal text, or undefined when it is none or
+ * beyond what a JavaScript number holds exactly.
+ */
+export function monotonicMs(value: unknown): number | undefined {
+  if (typeof value !== "string" || !/^(?:0|[1-9][0-9]*)$/.test(value)) return undefined;
+  const ms = Number(value);
+  return Number.isSafeInteger(ms) ? ms : undefined;
+}
+
 /** A K37 payload as the common package names it, or undefined when invalid. */
 function notificationOf(payload: unknown): TransportNotification | undefined {
   if (hasExactly(payload, ["kind", "paramId", "x", "y", "value"])) {
@@ -84,15 +97,16 @@ function batchOf(value: unknown): Batch | undefined {
   if (!isI64Text(generation) || typeof batchTicket !== "string" || batchTicket === "" || !Array.isArray(records)) return undefined;
   const parsed: Batch["records"][number][] = [];
   for (const record of records as unknown[]) {
-    if (!hasExactly(record, ["recipients", "receivedAtMs", "payload"])) return undefined;
-    const { recipients, receivedAtMs, payload } = record;
+    if (!hasExactly(record, ["recipients", "receivedAtMs", "receivedMonotonicMs", "payload"])) return undefined;
+    const { recipients, receivedAtMs, receivedMonotonicMs, payload } = record;
     // Recipients are the eligible tokens, never none and each once.
     if (!Array.isArray(recipients) || recipients.length === 0) return undefined;
     if (!recipients.every((token) => typeof token === "string" && token !== "") || new Set(recipients).size !== recipients.length) return undefined;
     const time = receiptTime(receivedAtMs);
+    const monotonic = monotonicMs(receivedMonotonicMs);
     const notification = notificationOf(payload);
-    if (time === undefined || notification === undefined) return undefined;
-    parsed.push({ recipients: recipients as string[], routed: { notification, receivedAtMs: time } });
+    if (time === undefined || monotonic === undefined || notification === undefined) return undefined;
+    parsed.push({ recipients: recipients as string[], routed: { notification, receivedAtMs: time, receivedMonotonicMs: monotonic } });
   }
   return { generation, batchTicket, records: parsed };
 }

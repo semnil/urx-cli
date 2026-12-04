@@ -783,7 +783,7 @@ describe("lines the console answers itself, and its endings on failed output", (
     const help = console_.stdout().length;
     console_.type("--version\r");
     await console_.prompts(3);
-    expect(console_.stdout().slice(help)).toMatch(/^urx [^\n]+\ncommon [^\n]+\nbridge-api-expected 8\nruntime /);
+    expect(console_.stdout().slice(help)).toMatch(/^urx [^\n]+\ncommon [^\n]+\nbridge-api-expected 9\nruntime /);
     const version = console_.stdout().length;
     console_.type(`channel fader get --channel "1\r`);
     await console_.prompts(4);

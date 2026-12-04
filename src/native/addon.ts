@@ -34,6 +34,7 @@ const CONNECTION_METHODS = [
   "notificationCutoff",
   "hasAdoptedNotifications",
   "terminal",
+  "monotonicNowMs",
 ] as const;
 
 /** What the JavaScript expects the addon to have been built from. */
