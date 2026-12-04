@@ -1087,6 +1087,139 @@ fn a_parent_others_can_change_stops_the_installation_before_any_change() {
     }
 }
 
+/// Adds the access control entry `entry` to `path` (`chmod +a`).
+#[cfg(target_os = "macos")]
+fn allow(path: &Path, entry: &str) {
+    let status = std::process::Command::new("/bin/chmod")
+        .args(["+a", entry])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "chmod +a {entry} {}", path.display());
+}
+
+/// Removes every access control entry of `path` (`chmod -N`).
+#[cfg(target_os = "macos")]
+fn clear_entries(path: &Path) {
+    let status = std::process::Command::new("/bin/chmod")
+        .arg("-N")
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "chmod -N {}", path.display());
+}
+
+/// The name of the test's user, whom an access control entry can name.
+#[cfg(target_os = "macos")]
+fn own_name() -> String {
+    let out = std::process::Command::new("/usr/bin/id")
+        .arg("-un")
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_parent_an_access_control_entry_lets_others_change_stops_the_installation_and_a_removal() {
+    for (folder, entry) in [
+        (
+            "usr/local/lib",
+            "group:everyone allow add_file,add_subdirectory,delete_child",
+        ),
+        ("Library", "group:staff allow delete_child"),
+        ("usr/local", "user:nobody allow writeextattr"),
+        ("usr", "group:everyone allow writesecurity"),
+    ] {
+        let scene = scene();
+        let (source, expected) = release(&scene, "image", "0.1.0", &[]);
+        let at = scene.base.join(folder);
+        fs::create_dir_all(&at).unwrap();
+        allow(&at, entry);
+        // Its mode still lets no one else write it.
+        assert_eq!(mode(&at) & 0o022, 0, "{folder}");
+        let exposed = Err(Problem::Exposed(fs::canonicalize(&at).unwrap()));
+        assert_eq!(
+            install(&scene.layout, &source, &expected, true, &never),
+            exposed,
+            "{entry}"
+        );
+        assert!(!scene.layout.maintenance.exists(), "{entry}");
+        assert!(!scene.layout.root.exists(), "{entry}");
+        clear_entries(&at);
+        install(&scene.layout, &source, &expected, true, &never).unwrap();
+        assert!(launcher_accepts(&scene), "{entry}");
+        // An installation under a parent given such an entry afterwards is not removed either.
+        allow(&at, entry);
+        let before = fs::read(scene.layout.maintenance.join("state.json")).unwrap();
+        assert_eq!(uninstall(&scene.layout, true, &never), exposed, "{entry}");
+        assert_eq!(
+            fs::read(scene.layout.maintenance.join("state.json")).unwrap(),
+            before,
+            "{entry}"
+        );
+        assert_eq!(
+            walk(&scene.layout.root),
+            files_of(&scene, "image"),
+            "{entry}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_access_control_entry_that_lets_no_one_else_change_a_parent_stops_nothing() {
+    let user = own_name();
+    for entry in [
+        "group:everyone allow list,search,readattr,readextattr,readsecurity".to_owned(),
+        "user:nobody deny add_file,delete_child".to_owned(),
+        format!("user:{user} allow add_file,add_subdirectory,delete_child"),
+    ] {
+        let scene = scene();
+        let (source, expected) = release(&scene, "image", "0.1.0", &[]);
+        let at = scene.base.join("usr/local/lib");
+        fs::create_dir_all(&at).unwrap();
+        allow(&at, &entry);
+        install(&scene.layout, &source, &expected, true, &never).unwrap();
+        assert!(launcher_accepts(&scene), "{entry}");
+        uninstall(&scene.layout, true, &never).unwrap();
+        assert!(!scene.layout.root.exists(), "{entry}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_folder_of_the_installation_s_that_inherits_an_entry_letting_others_change_it_is_not_the_installation_s(
+) {
+    // The entry is only for what is made inside the parent: the parent itself stays the owner's alone.
+    let inherited = "group:everyone allow add_file,add_subdirectory,delete_child,file_inherit,directory_inherit,only_inherit";
+    {
+        let scene = scene();
+        let (source, expected) = release(&scene, "image", "0.1.0", &[]);
+        let at = scene.base.join("usr/local/lib");
+        fs::create_dir_all(&at).unwrap();
+        allow(&at, inherited);
+        assert!(install(&scene.layout, &source, &expected, true, &never).is_err());
+        assert!(!launcher_accepts(&scene));
+    }
+    // Given such an entry, a folder of an installation made without it is not the installation's any more.
+    let later = scene();
+    let (source, expected) = release(&later, "image", "0.1.0", &[]);
+    install(&later.layout, &source, &expected, true, &never).unwrap();
+    allow(
+        &later.layout.root.join("bin"),
+        "group:everyone allow add_file",
+    );
+    assert!(install(&later.layout, &source, &expected, true, &never).is_err());
+    // A removal stops at that folder too, keeping it and its record (`removing`), for the same command to finish.
+    assert!(uninstall(&later.layout, true, &never).is_err());
+    assert_eq!(
+        state_of(&later).map(|state| state.phase),
+        Some(Phase::Removing)
+    );
+    assert!(later.layout.root.join("bin").is_dir());
+}
+
 #[test]
 fn a_removal_stops_too_while_others_can_change_a_parent_and_keeps_everything() {
     for folder in ["usr/local/lib", "Library", "usr"] {

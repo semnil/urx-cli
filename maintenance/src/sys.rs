@@ -66,6 +66,10 @@ pub struct Entry {
     pub size: u64,
     /// The device and the inode: which object this is, whatever its name.
     pub id: (u64, u64),
+    /// Whether an access control entry of a file or folder, its own or one
+    /// it inherited, lets a group, or a user other than root and its owner,
+    /// change it (`shares_writes`); always false for anything else.
+    pub shared: bool,
 }
 
 fn entry_of(found: &libc::stat) -> Entry {
@@ -81,6 +85,7 @@ fn entry_of(found: &libc::stat) -> Entry {
         mode: u32::from(found.st_mode) & 0o7777,
         size: found.st_size as u64,
         id: (found.st_dev as u64, found.st_ino),
+        shared: false,
     }
 }
 
@@ -90,7 +95,11 @@ pub fn entry(fd: libc::c_int) -> io::Result<Entry> {
     let mut found: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `fd` is open and `found` is writable.
     checked(unsafe { libc::fstat(fd, &mut found) })?;
-    Ok(entry_of(&found))
+    let mut entry = entry_of(&found);
+    if matches!(entry.kind, Kind::File | Kind::Folder) {
+        entry.shared = acl::shares_writes_fd(fd, entry.owner)?;
+    }
+    Ok(entry)
 }
 
 /// What is at `name` in the open folder `parent`, not following a link, or
@@ -108,13 +117,238 @@ pub fn entry_at(parent: &Fd, name: &CStr) -> io::Result<Option<Entry>> {
         )
     } == 0
     {
-        return Ok(Some(entry_of(&found)));
+        let mut entry = entry_of(&found);
+        if matches!(entry.kind, Kind::File | Kind::Folder) {
+            entry.shared = acl::shares_writes_at(parent, name, entry.id, entry.owner)?;
+        }
+        return Ok(Some(entry));
     }
     let error = io::Error::last_os_error();
     if error.raw_os_error() == Some(libc::ENOENT) {
         Ok(None)
     } else {
         Err(error)
+    }
+}
+
+/// Whether an access control entry of the folder at `path`, links resolved,
+/// lets a group, or a user other than root and `owner`, change it
+/// (`shares_writes`).
+pub fn shares_writes(path: &Path, owner: u32) -> io::Result<bool> {
+    let real = std::fs::canonicalize(path)?;
+    let named = c_name(real.as_os_str().as_bytes())?;
+    let id = {
+        let found = std::fs::symlink_metadata(&real)?;
+        (
+            std::os::unix::fs::MetadataExt::dev(&found),
+            std::os::unix::fs::MetadataExt::ino(&found),
+        )
+    };
+    acl::shares_writes_named(&named, id, owner)
+}
+
+/// macOS access control lists (`acl(3)`): an object's extended entries, its
+/// own and those it inherited. An allow entry that applies to the object (an
+/// entry only for what a folder makes inside it does not), for a group or a
+/// user other than root and the object's owner, and grants any right that
+/// changes the object or what a folder holds shares its writes: the POSIX
+/// mode alone does not show it.
+#[cfg(target_os = "macos")]
+mod acl {
+    use super::Fd;
+    use std::ffi::{c_char, c_int, c_void, CStr, CString};
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
+
+    const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
+    const ACL_FIRST_ENTRY: c_int = 0;
+    const ACL_NEXT_ENTRY: c_int = -1;
+    const ACL_EXTENDED_ALLOW: c_int = 1;
+    /// An entry only for what is made inside the folder: not the folder's own.
+    const ACL_ENTRY_ONLY_INHERIT: c_int = 1 << 8;
+    const ID_TYPE_UID: c_int = 0;
+    /// Write data or add a file, delete, append data or add a folder,
+    /// delete a child, write attributes, write extended attributes, write
+    /// the permissions, change the owner.
+    const WRITES: [c_int; 8] = [
+        1 << 2,
+        1 << 4,
+        1 << 5,
+        1 << 6,
+        1 << 8,
+        1 << 10,
+        1 << 12,
+        1 << 13,
+    ];
+
+    extern "C" {
+        fn acl_get_fd_np(fd: c_int, kind: c_int) -> *mut c_void;
+        fn acl_get_link_np(path: *const c_char, kind: c_int) -> *mut c_void;
+        fn acl_get_entry(acl: *mut c_void, id: c_int, entry: *mut *mut c_void) -> c_int;
+        fn acl_get_tag_type(entry: *mut c_void, tag: *mut c_int) -> c_int;
+        fn acl_get_permset(entry: *mut c_void, set: *mut *mut c_void) -> c_int;
+        fn acl_get_flagset_np(entry: *mut c_void, flags: *mut *mut c_void) -> c_int;
+        fn acl_get_flag_np(flags: *mut c_void, flag: c_int) -> c_int;
+        fn acl_get_perm_np(set: *mut c_void, perm: c_int) -> c_int;
+        fn acl_get_qualifier(entry: *mut c_void) -> *mut c_void;
+        fn acl_free(object: *mut c_void) -> c_int;
+        fn mbr_uuid_to_id(uuid: *const u8, id: *mut u32, kind: *mut c_int) -> c_int;
+    }
+
+    /// What `acl_get_*` returned, freed when dropped.
+    struct Owned(*mut c_void);
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            // SAFETY: the pointer came from acl(3) and is freed once.
+            unsafe { acl_free(self.0) };
+        }
+    }
+
+    /// The list `got` returned: None when the object has none, which the
+    /// call reports as ENOENT.
+    fn list(got: *mut c_void) -> io::Result<Option<Owned>> {
+        if !got.is_null() {
+            return Ok(Some(Owned(got)));
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ENOENT) {
+            Ok(None)
+        } else {
+            Err(error)
+        }
+    }
+
+    fn failed() -> io::Error {
+        io::Error::other("an access control entry could not be read")
+    }
+
+    fn shares(acl: Option<Owned>, owner: u32) -> io::Result<bool> {
+        let Some(acl) = acl else {
+            return Ok(false);
+        };
+        let mut entry = std::ptr::null_mut();
+        let mut which = ACL_FIRST_ENTRY;
+        // SAFETY: `acl` is a list acl(3) returned; every pointer handed back
+        // is used while it lives, and the qualifier is freed once.
+        unsafe {
+            while acl_get_entry(acl.0, which, &mut entry) == 0 {
+                which = ACL_NEXT_ENTRY;
+                let mut tag = 0;
+                if acl_get_tag_type(entry, &mut tag) != 0 {
+                    return Err(failed());
+                }
+                if tag != ACL_EXTENDED_ALLOW {
+                    continue;
+                }
+                let mut flags = std::ptr::null_mut();
+                if acl_get_flagset_np(entry, &mut flags) != 0 {
+                    return Err(failed());
+                }
+                if acl_get_flag_np(flags, ACL_ENTRY_ONLY_INHERIT) == 1 {
+                    continue;
+                }
+                let mut set = std::ptr::null_mut();
+                if acl_get_permset(entry, &mut set) != 0 {
+                    return Err(failed());
+                }
+                if !WRITES.iter().any(|&right| acl_get_perm_np(set, right) == 1) {
+                    continue;
+                }
+                let qualifier = acl_get_qualifier(entry);
+                if qualifier.is_null() {
+                    return Err(failed());
+                }
+                let qualifier = Owned(qualifier);
+                let (mut id, mut kind) = (0u32, -1);
+                let known = mbr_uuid_to_id(qualifier.0.cast(), &mut id, &mut kind) == 0;
+                if !(known && kind == ID_TYPE_UID && (id == 0 || id == owner)) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn shares_writes_fd(fd: c_int, owner: u32) -> io::Result<bool> {
+        // SAFETY: `fd` is open.
+        shares(
+            list(unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) })?,
+            owner,
+        )
+    }
+
+    /// The entry `name` in the open folder `parent`, read by its path and
+    /// confirmed to be the object `id` after: the call cannot tell an
+    /// object without a list from one that is gone.
+    pub fn shares_writes_at(
+        parent: &Fd,
+        name: &CStr,
+        id: (u64, u64),
+        owner: u32,
+    ) -> io::Result<bool> {
+        let mut path = vec![0u8; libc::PATH_MAX as usize];
+        // SAFETY: `parent` is open and `path` holds PATH_MAX bytes.
+        if unsafe { libc::fcntl(parent.raw(), libc::F_GETPATH, path.as_mut_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let end = path
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(path.len());
+        path.truncate(end);
+        if path.last() != Some(&b'/') {
+            path.push(b'/');
+        }
+        path.extend_from_slice(name.to_bytes());
+        let named = CString::new(path).map_err(|_| failed())?;
+        shares_writes_named(&named, id, owner)
+    }
+
+    /// The object at `path`, not following a link at its end, confirmed to
+    /// be the object `id` after its list is read.
+    pub fn shares_writes_named(path: &CStr, id: (u64, u64), owner: u32) -> io::Result<bool> {
+        // SAFETY: `path` is NUL-terminated.
+        let shared = shares(
+            list(unsafe { acl_get_link_np(path.as_ptr(), ACL_TYPE_EXTENDED) })?,
+            owner,
+        )?;
+        let found = std::fs::symlink_metadata(std::ffi::OsStr::from_bytes(path.to_bytes()))?;
+        let read = (
+            std::os::unix::fs::MetadataExt::dev(&found),
+            std::os::unix::fs::MetadataExt::ino(&found),
+        );
+        if read != id {
+            return Err(io::Error::other(
+                "the object changed while its access control entries were read",
+            ));
+        }
+        Ok(shared)
+    }
+}
+
+/// Elsewhere there are no access control lists to read.
+#[cfg(not(target_os = "macos"))]
+mod acl {
+    use super::Fd;
+    use std::ffi::{c_int, CStr};
+    use std::io;
+
+    pub fn shares_writes_fd(_fd: c_int, _owner: u32) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    pub fn shares_writes_at(
+        _parent: &Fd,
+        _name: &CStr,
+        _id: (u64, u64),
+        _owner: u32,
+    ) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    pub fn shares_writes_named(_path: &CStr, _id: (u64, u64), _owner: u32) -> io::Result<bool> {
+        Ok(false)
     }
 }
 

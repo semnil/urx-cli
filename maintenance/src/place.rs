@@ -71,9 +71,10 @@ pub(crate) fn pending(name: &CStr, tag: &str) -> CString {
     CString::new(bytes).unwrap_or_default()
 }
 
-/// A folder or file maintenance made: the owner's, and writable by no one else.
+/// A folder or file maintenance made: the owner's, and writable by no one
+/// else, by its mode or by an access control entry, its own or inherited.
 pub(crate) fn is_ours(entry: &Entry, kind: Kind, owner: u32) -> bool {
-    entry.kind == kind && entry.owner == owner && entry.mode & 0o022 == 0
+    entry.kind == kind && entry.owner == owner && entry.mode & 0o022 == 0 && !entry.shared
 }
 
 /// The maintenance folder, open, under the gate (K21): held until dropped,
@@ -289,7 +290,8 @@ pub fn open_root(layout: &Layout, create: bool) -> Result<Option<Fd>, Problem> {
 
 /// Checks that only root (the layout's owner) can change the folder the root
 /// is in and the one the maintenance folder is in, and every folder above
-/// them up to the layout's top, links resolved: the installation's names are
+/// them up to the layout's top, links resolved, by its mode or by an access
+/// control entry (`sys::shares_writes`): the installation's names are
 /// made, swapped and removed there, so anyone else who could write one could
 /// change them between a check and the change it guards. As far as the
 /// folders exist; a missing one is made by root.
@@ -311,12 +313,15 @@ pub fn check_not_exposed(layout: &Layout) -> Result<(), Problem> {
             if !folder.starts_with(&top) {
                 break;
             }
-            let found =
-                std::fs::metadata(folder).map_err(|_| Problem::Exposed(folder.to_path_buf()))?;
+            let exposed = || Problem::Exposed(folder.to_path_buf());
+            let found = std::fs::metadata(folder).map_err(|_| exposed())?;
             let owner = std::os::unix::fs::MetadataExt::uid(&found);
             let mode = std::os::unix::fs::MetadataExt::mode(&found);
-            if (owner != 0 && owner != layout.owner) || mode & 0o022 != 0 {
-                return Err(Problem::Exposed(folder.to_path_buf()));
+            if (owner != 0 && owner != layout.owner)
+                || mode & 0o022 != 0
+                || sys::shares_writes(folder, layout.owner).map_err(|_| exposed())?
+            {
+                return Err(exposed());
             }
         }
     }

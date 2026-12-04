@@ -107,7 +107,7 @@ impl Problem {
                 path.display()
             ),
             Problem::Exposed(path) => format!(
-                "Users other than root can change {}, so urx-cli is not installed there. Make root its owner and remove group and other write permission from it, then run the installer again.",
+                "Users other than root can change {}, so urx-cli is not installed there. Make root its owner, remove group and other write permission from it and any access control entry that lets others write it, then run the installer again.",
                 path.display()
             ),
             Problem::RemovalUnfinished { .. } => "The removal did not finish, and the installed urx-uninstall is already removed. Finish it with sudo and --apply from the urx-uninstall on the urx-cli disk image (urx-cli/maintenance/urx-uninstall) or in the recovery ZIP.".to_owned(),
