@@ -956,6 +956,70 @@ describe("a meter watch's selections, rows and endings", () => {
     expect(at.requests.filter((line) => line.includes("/vd/meters/"))).toEqual([]);
   });
 
+  it.each(["before", "after"] as const)("end with the connection's loss, releasing nothing, when the connection ends once the registration is answered, its notice coming %s the watch takes that answer (E2, K37)", async (notice) => {
+    const at = await unit();
+    const late = notice === "after" ? lateEndNotices(1000) : null;
+    const { AddonTransport } = (await import(new URL("native/transport.js", dist).href)) as typeof import("../src/native/transport.js");
+    const { prepareMeterSubscription } = AddonTransport.prototype;
+    const spy = vi.spyOn(AddonTransport.prototype, "prepareMeterSubscription").mockImplementation(function (this: InstanceType<typeof AddonTransport>, ...args) {
+      const subscription = prepareMeterSubscription.apply(this, args);
+      return Object.assign(Object.create(subscription) as typeof subscription, {
+        // The registration is answered, then the connection ends before the watch takes the answer.
+        activate: async () => {
+          await subscription.activate();
+          await at.close();
+          await new Promise((resolve) => setTimeout(resolve, 300));
+        },
+        release: subscription.release.bind(subscription),
+      });
+    });
+    let result: Awaited<ReturnType<typeof urx>>;
+    try {
+      result = await urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--json"], at.listPort, { timing: { intervalMs: 5, deadlineMs: 60_000 } });
+    } finally {
+      spy.mockRestore();
+      late?.restore();
+      peer = undefined;
+    }
+    expect(result.exit).toBe(3);
+    expect(records(result.stdout)).toEqual([expect.objectContaining({ type: "result", error: expect.objectContaining({ code: "connection_lost" }) })]);
+    expect(result.stderr).not.toContain("urx: also:");
+    expect(registered(at, "/vd/meters/115:0")).toEqual(["regist"]);
+  });
+
+  it.each(["before", "after"] as const)("report the connection's loss beside the interruption when a Ctrl+C comes and the connection ends before the registration goes out, its notice coming %s the registration's refusal (E2, E3, K37)", async (notice) => {
+    const at = await unit();
+    const late = notice === "after" ? lateEndNotices(1000) : null;
+    const interrupt = interrupts();
+    const { AddonTransport } = (await import(new URL("native/transport.js", dist).href)) as typeof import("../src/native/transport.js");
+    const { prepareMeterSubscription } = AddonTransport.prototype;
+    const spy = vi.spyOn(AddonTransport.prototype, "prepareMeterSubscription").mockImplementation(function (this: InstanceType<typeof AddonTransport>, ...args) {
+      const subscription = prepareMeterSubscription.apply(this, args);
+      return Object.assign(Object.create(subscription) as typeof subscription, {
+        // A Ctrl+C comes, then the connection ends, before the registration is asked for.
+        activate: async () => {
+          interrupt.send();
+          await at.close();
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          return subscription.activate();
+        },
+        release: subscription.release.bind(subscription),
+      });
+    });
+    let result: Awaited<ReturnType<typeof urx>>;
+    try {
+      result = await urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--json"], at.listPort, { interrupts: interrupt, timing: { intervalMs: 5, deadlineMs: 60_000 } });
+    } finally {
+      spy.mockRestore();
+      late?.restore();
+      peer = undefined;
+    }
+    expect(result.exit).toBe(130);
+    expect(records(result.stdout)).toEqual([expect.objectContaining({ type: "result", error: expect.objectContaining({ code: "interrupted" }) })]);
+    expect(result.stderr.split("\n").filter((line) => line.startsWith("urx: also: "))).toEqual([`urx: also: connection_lost: The connection was lost.`]);
+    expect(at.requests.filter((line) => line.includes("/vd/meters/"))).toEqual([]);
+  });
+
   it("stop waiting at a second Ctrl+C while the registration is unanswered, starting no watch and releasing nothing (I3)", async () => {
     const at = await unit({ holdIf: (method) => method === "regist" });
     const interrupt = interrupts();

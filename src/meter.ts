@@ -312,7 +312,7 @@ async function watch(
     stop(null);
   });
   // A connection that ends of itself ends the watch with its cause at once: meter silence is no proof of a lost
-  // connection, and an actual loss keeps its own cause (M8, E2). A request that end failed first already holds it.
+  // connection, and an actual loss keeps its own cause (M8, E2).
   // While the registration is unanswered its own outcome reports an end, such as one its cleanup's failure made, and
   // once the watch is ending for another cause the release does: neither is a stop of the end's own.
   let lostWith: CauseCode | null = null;
@@ -320,7 +320,7 @@ async function watch(
   const lose = (cause: CauseCode) => {
     if (ending || registering) return;
     lostWith = cause;
-    stop(run.stops().some((each) => each.code === cause) ? null : failure(cause));
+    stop(failure(cause));
   };
   const unwatch = connectionEnd.onEnded(lose);
 

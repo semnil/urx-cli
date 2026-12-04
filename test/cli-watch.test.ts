@@ -291,6 +291,38 @@ describe("a setting watch (M1, M3, M4, O15)", () => {
     }
   });
 
+  it.each(["before", "after"] as const)("end with the connection's loss as its cause when the connection ends as a read goes out, its notice coming %s the read's refusal (E2, K37)", async (notice) => {
+    const at = await unit({ parameters: { "139:0:0": -600 } });
+    const late = notice === "after" ? lateEndNotices(1000) : null;
+    const { AddonTransport } = (await import(new URL("native/transport.js", dist).href)) as typeof import("../src/native/transport.js");
+    const { getNumeric } = AddonTransport.prototype;
+    let calls = 0;
+    const spy = vi.spyOn(AddonTransport.prototype, "getNumeric").mockImplementation(async function (this: InstanceType<typeof AddonTransport>, ...args) {
+      calls += 1;
+      // The connection ends after the watch found it open and before its second read is asked for.
+      if (calls === 2) {
+        await at.close();
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+      return getNumeric.apply(this, args);
+    });
+    const stdout = output();
+    let result: Awaited<ReturnType<typeof urx>>;
+    try {
+      result = await urx(["channel", "fader", "watch", "--channel", "1", "--json"], at.listPort, { stdout, intervalMs: 5 });
+    } finally {
+      spy.mockRestore();
+      late?.restore();
+      peer = undefined;
+    }
+    expect(calls).toBe(2);
+    expect(result.exit).toBe(3);
+    const lines = records(result.stdout);
+    expect(lines.map((line) => line.type)).toEqual(["observation", "result"]);
+    expect(lines.at(-1)?.error.code).toBe("connection_lost");
+    expect(result.stderr).not.toContain("urx: also:");
+  });
+
   it("end when a row cannot be written, cancelling the read in flight and writing nothing more (U5, O7)", async () => {
     const at = await unit({ readSequences: { [FADER]: [-100, -200, -300] }, holdReads: [FADER] });
     const stdout = output();
