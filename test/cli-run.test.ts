@@ -468,6 +468,13 @@ describe("a command file's run before and after its lines (B1, O14, E1)", () => 
     expect(run.stderr).not.toContain("urx: also:");
   });
 
+  it("point a line that is no command to the help as the shell asks for it", async () => {
+    const at = await unit();
+    const run = await urx(["run", file("channel on get --channel 1\nbogus\n")], at.listPort);
+    expect(run.exit).toBe(2);
+    expect(run.stderr).toBe("urx: invalid_input: Line 2: Unknown command. See `urx --help`.\n");
+  });
+
   it("run on the device --device names", async () => {
     const at = await unit({ parameters: { "140:0:0": 1 } });
     const run = await urx(["run", file("channel on get --channel 1\n"), "--device", "<id-a>", "--json"], at.listPort);
