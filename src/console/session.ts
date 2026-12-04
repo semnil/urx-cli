@@ -157,7 +157,8 @@ export async function runConsole(io: ConsoleIo, args: ReadonlyMap<string, string
   // terminal reading lines would hold a line typed but not ended until the prompt took it.
   const input = new ConsoleInput(terminal.input, {
     interrupt: () => keys.press(),
-    pasteRefused: () => session?.pasteRefused(),
+    pasteRefused: (reason) => session?.pasteRefused(reason),
+    lineBytes: () => session?.lineBytes() ?? 0,
     ended: (cause) => (session === null ? startup.stop(cause) : session.inputEnded(cause)),
   });
   input.setBusy(true);
@@ -248,13 +249,20 @@ class Session {
     return this.#done;
   }
 
-  /** A refused paste (U8): one input-error line, then the prompt again with the line as it was. */
-  pasteRefused(): void {
+  /** A refused paste (U8, C9): one input-error line, then the prompt again with the line as it was. */
+  pasteRefused(reason: "control" | "long"): void {
     if (this.#ending || this.#closing) return;
     const output = this.#output;
     output.write("\r\x1b[K");
-    output.write(failureLine({ code: "invalid_input", message: "The paste holds a line break or a control character; nothing was inserted." }));
+    const message =
+      reason === "control" ? "The paste holds a line break or a control character; nothing was inserted." : `The paste would make the line longer than ${LINE_BYTES} bytes; nothing was inserted.`;
+    output.write(failureLine({ code: "invalid_input", message }));
     this.#editor.prompt(true);
+  }
+
+  /** The UTF-8 bytes of the line being edited. */
+  lineBytes(): number {
+    return Buffer.byteLength(this.#editor.line, "utf8");
   }
 
   /**

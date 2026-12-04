@@ -712,6 +712,26 @@ describe("a paste at the prompt (U8)", () => {
     console_.type("exit\r");
     expect(await console_.exit).toBe(0);
   });
+
+  it("refuse a paste that would take the line being edited past the line bound, keeping that line (C9)", async () => {
+    const at = await unit();
+    const console_ = await session(at.listPort);
+    await console_.prompts(1);
+    // A command whose value is padded with spaces to 10,000 bytes, then a paste of 10,000 more.
+    const command = "channel fader get --channel 1 --json";
+    const typed = `${command}${" ".repeat(10_000 - command.length)}`;
+    expect(Buffer.byteLength(typed, "utf8")).toBe(10_000);
+    console_.type(typed);
+    console_.type(`\x1b[200~${"b".repeat(10_000)}\x1b[201~`);
+    await expect.poll(() => console_.editor()).toContain(`urx: invalid_input: The paste would make the line longer than ${LINE_BYTES} bytes; nothing was inserted.\n`);
+    // The line typed before the paste is still there, and runs; the refusal drew the second prompt.
+    console_.type("\r");
+    await console_.prompts(3);
+    expect(JSON.parse(console_.stdout().trim()).command).toBe("channel fader get");
+    expect(console_.stderr()).not.toContain("The line is longer than");
+    console_.type("exit\r");
+    expect(await console_.exit).toBe(0);
+  });
 });
 
 describe("the session's connection (U4, U6, U10, N1)", () => {
