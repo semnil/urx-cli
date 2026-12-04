@@ -28,7 +28,7 @@ import { ABANDONED, type CommandInterruption } from "./interrupts.js";
 import { failure, laterFailure, operationFailure } from "./messages.js";
 import type { AddonCheck } from "./native/addon.js";
 import type { ConnectionEnd } from "./native/end.js";
-import type { RoutedNotification } from "./native/notifications.js";
+import { monotonicMs, type RoutedNotification } from "./native/notifications.js";
 import { AddonTransport } from "./native/transport.js";
 import { writeWithDeadline, type OutputStream } from "./output.js";
 import { jsonLine, type CauseCode, type ResultError } from "./result.js";
@@ -51,30 +51,47 @@ export interface MeterIo {
 
 /**
  * The clock of the reception deadlines (M8): the time a registration ends, a reading's receipt and the moment a
- * deadline's timer runs, all on one time base, and those timers. The system's, or a test's that sets the time and
- * runs the timers when it chooses.
+ * deadline's timer runs, all on one time base, and those timers. The connection's monotonic clock, which a change
+ * of the system time does not move, or a test's that sets the time and runs the timers when it chooses.
  */
 export interface MeterClock {
   now(): number;
-  /** The time on this clock of a reading the connection received at `connectionMs`, its own receipt time. */
+  /** The time on this clock of a reading the connection received at `connectionMs` on its monotonic clock. */
   receipt(connectionMs: number): number;
   setTimeout(run: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;
 }
 
-/** The row interval and reception deadline for tests, with the deadlines' clock; M7's and M8's with the system's otherwise. */
+/** The row interval and reception deadline for tests, with the deadlines' clock; M7's and M8's with the connection's otherwise. */
 export interface MeterTiming {
   readonly intervalMs: number;
   readonly deadlineMs: number;
   readonly clock?: MeterClock;
 }
 
-const SYSTEM_CLOCK: MeterClock = {
-  now: () => Date.now(),
-  receipt: (connectionMs) => connectionMs,
-  setTimeout: (run, ms) => setTimeout(run, ms),
-  clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout> | undefined),
-};
+/**
+ * The deadlines' clock on the connection's monotonic clock, which its readings' receipt times are on (M8). A time
+ * the addon cannot give is `invalid`'s to report; the clock then stays at the last time it gave.
+ */
+export function connectionClock(monotonicNow: () => unknown, invalid: () => void): MeterClock {
+  let last = 0;
+  return {
+    now: () => {
+      let ms: number | undefined;
+      try {
+        ms = monotonicMs(monotonicNow());
+      } catch {
+        ms = undefined;
+      }
+      if (ms === undefined) invalid();
+      else last = ms;
+      return last;
+    },
+    receipt: (connectionMs) => connectionMs,
+    setTimeout: (run, ms) => setTimeout(run, ms),
+    clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout> | undefined),
+  };
+}
 
 export type MeterKind = "level" | "reduction";
 
@@ -104,8 +121,11 @@ interface Side {
   fresh: boolean;
   omitted: number;
   timer: unknown;
-  /** When the side last received a reading, or the registration completed, in ms on the deadlines' clock (M8). */
-  since: number;
+  /**
+   * When the side last received a reading, or the registration completed, in ms on the deadlines' clock (M8); null
+   * before either. The connection's clock starts at 0, so 0 is a time like any other.
+   */
+  since: number | null;
 }
 
 const TAPS: ReadonlySet<string> = new Set(Object.values(LEVEL_TAPS).flatMap((taps) => Object.keys(taps)));
@@ -229,7 +249,7 @@ export async function runMeter(io: MeterIo, request: MeterRequest, json: boolean
         const cleanup = registering ? cleanupFailureOf(failed.progress) : undefined;
         if (cleanup !== undefined && (cleanup.code !== failed.later?.code || cleanup.phase !== failed.later?.phase)) run.stop(laterFailure(cleanup));
       };
-      await watch(run, io, json, command, { id: connected.device.id, model: connected.device.model }, target, where, unit, sides, decode, intervalMs, deadlineMs, transport, connected.opened.ended, operation, stopped, () => {
+      await watch(run, io, json, command, { id: connected.device.id, model: connected.device.model }, target, where, unit, sides, decode, intervalMs, deadlineMs, transport, connected.opened.ended, () => connection.monotonicNowMs(), operation, stopped, () => {
         watching = true;
       });
       operation.finish();
@@ -246,7 +266,7 @@ export async function runMeter(io: MeterIo, request: MeterRequest, json: boolean
 }
 
 function side(name: Side["name"], address: MeterAddress): Side {
-  return { name, address, latest: null, fresh: false, omitted: 0, timer: undefined, since: 0 };
+  return { name, address, latest: null, fresh: false, omitted: 0, timer: undefined, since: null };
 }
 
 /** The omissions so far (O15): `{value}` for a mono point, `{left, right}` for a stereo one; zeros before any reading. */
@@ -287,11 +307,13 @@ async function watch(
   deadlineMs: number,
   transport: AddonTransport,
   connectionEnd: ConnectionEnd,
+  monotonicNow: () => unknown,
   operation: ReturnType<AddonTransport["createOperation"]>,
   stopped: (error: unknown, registering?: boolean) => void,
   started: () => void,
 ): Promise<void> {
-  const clock = io.meterTiming?.clock ?? SYSTEM_CLOCK;
+  // A time the connection's clock cannot give ends the watch: no deadline can be judged without one (K33).
+  const clock = io.meterTiming?.clock ?? connectionClock(monotonicNow, () => stop({ code: "internal_error", message: "An internal error occurred." }));
   let ending = false;
   let end: () => void = () => {};
   const ended = new Promise<void>((resolve) => (end = resolve));
@@ -368,6 +390,7 @@ async function watch(
   // side that received one in time is rescheduled.
   const arm = (each: Side) => {
     clock.clearTimeout(each.timer);
+    if (each.since === null) return;
     each.timer = clock.setTimeout(due, Math.max(0, each.since + deadlineMs - clock.now()));
   };
   const due = () => {
@@ -375,7 +398,7 @@ async function watch(
     const ran = clock.now();
     void transport.notificationsAdopted().then(() => {
       if (ending) return;
-      if (sides.some((each) => ran - each.since >= deadlineMs)) gap();
+      if (sides.some((each) => each.since !== null && ran - each.since >= deadlineMs)) gap();
       else for (const each of sides) arm(each);
     });
   };
@@ -388,8 +411,8 @@ async function watch(
     if (at === undefined) return;
     // A reading that arrives after a side's deadline passed is not adopted: that side's gap ended the watch, even
     // where its timer has not run yet (M8).
-    const received = clock.receipt(Number(routed.receivedAtMs));
-    if (sides.some((each) => each.since > 0 && received - each.since >= deadlineMs)) {
+    const received = clock.receipt(routed.receivedMonotonicMs);
+    if (sides.some((each) => each.since !== null && received - each.since >= deadlineMs)) {
       gap();
       return;
     }

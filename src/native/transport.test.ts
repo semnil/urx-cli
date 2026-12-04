@@ -170,7 +170,7 @@ function bound() {
 const batch = (ticket: string, recipients: string[], value: string) => ({
   generation: "1",
   batchTicket: ticket,
-  records: [{ recipients, receivedAtMs: "1700000000000", payload: { kind: "numeric", paramId: 140, x: "0", y: "-1", value } }],
+  records: [{ recipients, receivedAtMs: "1700000000000", receivedMonotonicMs: "250", payload: { kind: "numeric", paramId: 140, x: "0", y: "-1", value } }],
 });
 
 const failureOf = (promise: Promise<unknown>) => promise.then(

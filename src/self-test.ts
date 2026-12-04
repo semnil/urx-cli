@@ -1243,13 +1243,14 @@ class SelfTestCommand {
     const { marks, owed, sent } = pending;
     // A change with no address to hear from is never settled: it waits out the deadline and is reported.
     const arrived = (item: Item, keys: readonly string[]) => keys.length > 0 && keys.every((key) => (this.#seen.get(key) ?? 0) > (marks.get(item) ?? 0));
-    const start = Date.now();
+    // The deadline and the window are on the monotonic clock, which a change of the system time does not move.
+    const start = performance.now();
     const deadline = start + this.#timing.deadlineMs;
     const window = sent.length > owed.size ? start + this.#timing.windowMs : start;
     for (;;) {
       if (this.#halted(run) || context.stopping !== undefined) break;
       for (const [item, keys] of owed) if (arrived(item, keys)) owed.delete(item);
-      const now = Date.now();
+      const now = performance.now();
       if ((owed.size === 0 && now >= window) || now >= deadline) break;
       const until = Math.min(owed.size > 0 ? deadline : window, now + SETTLE_TICK_MS);
       const waited = await run.interruption.race(

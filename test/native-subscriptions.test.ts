@@ -220,22 +220,24 @@ describe("subscriptions through the addon transport", () => {
 });
 
 describe("the addon's notification records (K37)", () => {
-  it("route meter readings and namespace changes by token, with the PC receipt time", async () => {
+  it("route meter readings and namespace changes by token, with the PC receipt time and the receipt time on the connection's monotonic clock (M8)", async () => {
     const { connection, notifications, peer, barrier, newRequests } = await connected();
     const native = connection.createOperation();
     const meter = connection.prepareSubscription([{ family: "meter", meterId: 7, x: "-1" }]) as { kind: string; value: { token: string; activate(operation: unknown): Promise<unknown>; release(): Promise<unknown> } };
     const parameter = connection.prepareSubscription([{ family: "parameter", paramId: 895, x: "0", y: "0" }]) as typeof meter;
     expect([meter.kind, parameter.kind]).toEqual(["success", "success"]);
-    const received: [string, unknown, string][] = [];
+    const received: [string, unknown, string, number][] = [];
     for (const [name, subscription] of [["meter", meter.value], ["parameter", parameter.value]] as const) {
-      notifications.route(subscription.token, (routed) => received.push([name, routed.notification, routed.receivedAtMs])).start();
+      notifications.route(subscription.token, (routed) => received.push([name, routed.notification, routed.receivedAtMs, routed.receivedMonotonicMs])).start();
       expect(await subscription.activate(native)).toEqual({ kind: "success", value: null });
     }
     const before = Date.now();
+    const monotonicBefore = Number(connection.monotonicNowMs());
     peer.notify("<id-a>", "/vd/meters/7:-1", -120);
     peer.notify("<id-a>", "/vd/parameters");
     await barrier();
     const after = Date.now();
+    const monotonicAfter = Number(connection.monotonicNowMs());
     expect(received.map(([name, notification]) => [name, notification])).toEqual([
       ["meter", { kind: "meter", meterId: 7, x: "-1", value: "-120" }],
       ["parameter", { kind: "bulk-change" }],
@@ -248,6 +250,12 @@ describe("the addon's notification records (K37)", () => {
       expect(Number(at)).toBeGreaterThanOrEqual(before - 1000);
       expect(Number(at)).toBeLessThanOrEqual(after + 1000);
     }
+    // The receipt times on the connection's monotonic clock lie between the clock's readings around the receipts, in
+    // receive order: that clock is the one the connection reads now on.
+    const monotonic = received.map(([, , , ms]) => ms);
+    expect(monotonic[0]).toBeGreaterThanOrEqual(monotonicBefore);
+    expect(monotonic[1]).toBeGreaterThanOrEqual(monotonic[0] as number);
+    expect(monotonicAfter).toBeGreaterThanOrEqual(monotonic[1] as number);
     for (const subscription of [meter.value, parameter.value]) expect(await subscription.release()).toEqual({ kind: "success", value: null });
     native.finish();
     expect(newRequests()).toEqual([

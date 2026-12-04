@@ -10,6 +10,7 @@ const unused = () => {
 class FakeConnection implements NativeConnection {
   readonly firmware = "1.5.0.1";
   readonly terminal = () => null;
+  readonly monotonicNowMs = () => "0";
   readonly createOperation = unused;
   readonly newRequestTicket = unused;
   readonly getNumeric = unused;

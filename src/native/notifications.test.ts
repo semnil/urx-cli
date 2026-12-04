@@ -15,7 +15,7 @@ function connection(adopts = true) {
 
 const at = "1700000000000";
 const numeric = (value: string) => ({ kind: "numeric", paramId: 895, x: "0", y: "0", value });
-const record = (recipients: string[], payload: unknown = numeric("1"), receivedAtMs: unknown = at) => ({ recipients, receivedAtMs, payload });
+const record = (recipients: string[], payload: unknown = numeric("1"), receivedAtMs: unknown = at, receivedMonotonicMs: unknown = "250") => ({ recipients, receivedAtMs, receivedMonotonicMs, payload });
 const batch = (batchTicket: string, records: unknown[], generation = "1") => ({ generation, batchTicket, records });
 
 /** A bound router with one started route per token, recording what each receives. */
@@ -34,10 +34,10 @@ describe("notification routing (K12, K37)", () => {
     router.receive(batch("batch-2", [record(["token-2"], numeric("3"))]));
     const address = { paramId: 895, x: "0", y: "0" };
     expect(received).toEqual([
-      ["token-1", { notification: { kind: "numeric", address, value: "1" }, receivedAtMs: at }],
-      ["token-2", { notification: { kind: "numeric", address, value: "2" }, receivedAtMs: at }],
-      ["token-1", { notification: { kind: "numeric", address, value: "2" }, receivedAtMs: at }],
-      ["token-2", { notification: { kind: "numeric", address, value: "3" }, receivedAtMs: at }],
+      ["token-1", { notification: { kind: "numeric", address, value: "1" }, receivedAtMs: at, receivedMonotonicMs: 250 }],
+      ["token-2", { notification: { kind: "numeric", address, value: "2" }, receivedAtMs: at, receivedMonotonicMs: 250 }],
+      ["token-1", { notification: { kind: "numeric", address, value: "2" }, receivedAtMs: at, receivedMonotonicMs: 250 }],
+      ["token-2", { notification: { kind: "numeric", address, value: "3" }, receivedAtMs: at, receivedMonotonicMs: 250 }],
     ]);
     expect(adopted).toEqual(["batch-1", "batch-2"]);
   });
@@ -82,6 +82,14 @@ describe("notification routing (K12, K37)", () => {
       batch("b", [record([""])]),
       batch("b", [record(["t"], numeric("1"), "8640000000000001")]),
       batch("b", [record(["t"], numeric("1"), 1)]),
+      // A receipt time on the connection's monotonic clock is whole milliseconds as decimal text, exact in a number.
+      batch("b", [record(["t"], numeric("1"), at, 250)]),
+      batch("b", [record(["t"], numeric("1"), at, "-1")]),
+      batch("b", [record(["t"], numeric("1"), at, "025")]),
+      batch("b", [record(["t"], numeric("1"), at, "2.5")]),
+      batch("b", [record(["t"], numeric("1"), at, "")]),
+      batch("b", [record(["t"], numeric("1"), at, "9007199254740992")]),
+      batch("b", [{ recipients: ["t"], receivedAtMs: at, payload: numeric("1") }]),
       batch("b", [record(["t"], numeric("01"))]),
       batch("b", [record(["t"], { kind: "numeric", paramId: -1, x: "0", y: "0", value: "1" })]),
       batch("b", [record(["t"], { kind: "numeric", paramId: 1, x: "0", y: "0", value: 1 })]),
@@ -94,7 +102,7 @@ describe("notification routing (K12, K37)", () => {
       { ...batch("b", [record(["t"])]), extra: 1 },
       batch("b", [record(["t"])], "1.0"),
       batch("b", [null]),
-      batch("b", [{ recipients: ["t"], receivedAtMs: at }]),
+      batch("b", [{ recipients: ["t"], receivedAtMs: at, receivedMonotonicMs: "250" }]),
     ];
     for (const raw of invalid) {
       const { router, received, adopted, closes } = routed(["t"]);

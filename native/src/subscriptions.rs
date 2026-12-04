@@ -89,6 +89,10 @@ pub struct NotificationRecordJs {
     pub recipients: Vec<String>,
     /// PC receipt time, milliseconds since the Unix epoch, as I64Text.
     pub received_at_ms: String,
+    /// PC receipt time on the connection's monotonic clock, whole
+    /// milliseconds since the connection was set up, as decimal text: the
+    /// clock `Connection.monotonicNowMs` reads (M8).
+    pub received_monotonic_ms: String,
     pub payload: PayloadRecord,
 }
 
@@ -220,6 +224,7 @@ impl Delivery {
                         (!recipients.is_empty()).then(|| NotificationRecordJs {
                             recipients,
                             received_at_ms: i64_text::format(record.received_at_ms),
+                            received_monotonic_ms: record.received_monotonic_ms.to_string(),
                             payload: (&record.payload).into(),
                         })
                     })

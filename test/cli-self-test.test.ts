@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_RETURN_RULES, INSERT_FX_PARAMETER_RULES, INSERT_FX_RULES, KNOB_RULES, settingDefinitions, type FxParameterRule, type Model, type SettingId } from "@urx/device-control/catalog";
 import { deviceDriven, targetsOf } from "@urx/device-control/operations";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { EXCLUDED_SETTINGS, SIDE_EFFECT_PARAMETERS, SIDE_EFFECT_SETTINGS, SILENCE_SETTINGS } from "../src/self-test-classes.js";
 import { startPeer, type Peer, type PeerUnit } from "./device-center-peer.js";
 import { fullUnit, keyOf, keysOf, otherRaw, undecodable } from "./self-test-fixture.js";
@@ -257,6 +257,23 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     const record = result(run.stdout);
     expect(itemOf(record, "channel.on", { channel: 2 })).toMatchObject({ verdict: "unsettled", test_read: true, restore_read: false });
     expect(itemsOf(record).filter((item) => item.verdict === "unsettled")).toHaveLength(1);
+  });
+
+  it("waits out a notification's deadline on a clock the system time does not move", async () => {
+    const { peer } = await unit("URX22", fullUnit("URX22"), { unnotified: ["/vd/parameters/140:0:1"] });
+    // The system time stands still, as when it is set back again and again; the wait still ends at its deadline.
+    const stopped = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => stopped);
+    let run: Awaited<ReturnType<typeof urx>> | null;
+    try {
+      const running = urx(["self-test", "--json"], peer.listPort, { timing: { deadlineMs: 150, windowMs: 5 } });
+      run = await Promise.race([running, new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000))]);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(run).not.toBeNull();
+    const record = result((run as NonNullable<typeof run>).stdout);
+    expect(itemOf(record, "channel.on", { channel: 2 })).toMatchObject({ verdict: "unsettled" });
   });
 
   it("writes a value read between its write's steps back as the unit stored it (ST-29)", async () => {
