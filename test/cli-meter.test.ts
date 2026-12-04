@@ -834,6 +834,27 @@ describe("a meter watch's selections, rows and endings", () => {
     }
   });
 
+  it("report a connection lost while a Ctrl+C ends the watch beside the interruption, as the loss it is (E2, E3)", async () => {
+    const at = await unit();
+    const interrupt = interrupts();
+    const stdout = output();
+    stdout.hold.add(0);
+    const pending = urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--json"], at.listPort, { interrupts: interrupt, stdout });
+    await until(() => expect(registered(at, "/vd/meters/115:0")).toEqual(["regist"]));
+    at.notify("<id-a>", "/vd/meters/115:0", -100);
+    await until(() => expect(stdout.started).toHaveLength(1));
+    // The watch is ending, waiting for its row, when the connection is lost: its release finds no connection.
+    interrupt.send();
+    await at.close();
+    peer = undefined;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    stdout.release(0);
+    const result = await pending;
+    expect(result.exit).toBe(130);
+    expect(records(result.stdout).at(-1)).toMatchObject({ type: "result", error: { code: "interrupted" } });
+    expect(result.stderr.split("\n").filter((line) => line.startsWith("urx: also: "))).toEqual([`urx: also: connection_lost: The connection was lost.`]);
+  });
+
   it("take nothing from a reading that arrives after a Ctrl+C, while the row being written finishes", async () => {
     const at = await unit();
     const interrupt = interrupts();
@@ -886,6 +907,35 @@ describe("a meter watch's selections, rows and endings", () => {
       expect(registered(at, "/vd/meters/115:0")).toEqual(["regist"]);
     },
   );
+
+  it("report the connection's loss, not the refusal of a registration it left unsent, when the connection ends before the registration goes out (E2, K37)", async () => {
+    const at = await unit();
+    const { AddonTransport } = (await import(new URL("native/transport.js", dist).href)) as typeof import("../src/native/transport.js");
+    const { prepareMeterSubscription } = AddonTransport.prototype;
+    const spy = vi.spyOn(AddonTransport.prototype, "prepareMeterSubscription").mockImplementation(function (this: InstanceType<typeof AddonTransport>, ...args) {
+      const subscription = prepareMeterSubscription.apply(this, args);
+      return Object.assign(Object.create(subscription) as typeof subscription, {
+        // The connection ends, and its end is told, before the registration is asked for.
+        activate: async () => {
+          await at.close();
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          return subscription.activate();
+        },
+        release: subscription.release.bind(subscription),
+      });
+    });
+    let result: Awaited<ReturnType<typeof urx>>;
+    try {
+      result = await urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--json"], at.listPort, { timing: { intervalMs: 5, deadlineMs: 60_000 } });
+    } finally {
+      spy.mockRestore();
+      peer = undefined;
+    }
+    expect(result.exit).toBe(3);
+    expect(records(result.stdout)).toEqual([expect.objectContaining({ type: "result", error: expect.objectContaining({ code: "connection_lost" }) })]);
+    expect(result.stderr).not.toContain("urx: also:");
+    expect(at.requests.filter((line) => line.includes("/vd/meters/"))).toEqual([]);
+  });
 
   it("stop waiting at a second Ctrl+C while the registration is unanswered, starting no watch and releasing nothing (I3)", async () => {
     const at = await unit({ holdIf: (method) => method === "regist" });

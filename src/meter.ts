@@ -444,7 +444,10 @@ async function watch(
       }
     }
   } catch (error) {
-    stopped(error, true);
+    // A registration the connection's end left unsent is refused for want of the connection: that end is the cause.
+    const end = connectionEnd.cause;
+    if (end !== null && !ending && operationFailureOf(error)?.code === "not_connected") lose(end);
+    else stopped(error, true);
   }
   stop(null);
   // On the way out: the row being written, then one every side has a new reading for; a lone new side is omitted.
@@ -465,7 +468,12 @@ async function watch(
   // A watch the connection's end stopped has no subscription left to release.
   if (subscription !== null && !run.interruption.abandoned && lostWith === null) {
     const released = await run.interruption.race(subscription.release().then(() => null, (error: unknown) => error));
-    if (released !== ABANDONED && released !== null) stopped(released);
+    // A release refused for want of the connection, which ended while the watch was ending, reports that end.
+    const end = connectionEnd.cause;
+    if (released !== ABANDONED && released !== null) {
+      if (end !== null && operationFailureOf(released)?.code === "not_connected") run.stop(failure(end));
+      else stopped(released);
+    }
   }
 }
 
