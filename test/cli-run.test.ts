@@ -450,13 +450,17 @@ describe("a command file's run before and after its lines (B1, O14, E1)", () => 
     ]);
   });
 
-  it("tell a person which line failed, after the counts", async () => {
+  it("tell a person which line the check before the run found invalid, after the counts, as no line that ran", async () => {
     const at = await unit();
     const run = await urx(["run", file("channel on get --channel 1\nchannel fader set --channel 1 --value loud\n")], at.listPort);
     expect(run.exit).toBe(2);
-    expect(run.stdout).toBe("run: 0 succeeded, 0 failed, 2 not run; line 2 failed\n");
+    expect(run.stdout).toBe("run: 0 succeeded, 0 failed, 2 not run; line 2 is invalid, so nothing ran\n");
     expect(run.stderr).toBe("urx: invalid_input: Line 2: --value is not one of the values `channel fader set` takes.\n");
     expect(at.requests).toEqual([]);
+    // A line past the line bound is no command, and the count shows no line for it.
+    const long = await urx(["run", file(`#${"a".repeat(16_384)}\n`)], at.listPort);
+    expect(long.exit).toBe(2);
+    expect(long.stdout).toBe("run: 0 succeeded, 0 failed, 0 not run; line 1 is invalid, so nothing ran\n");
   });
 
   it("tell a person which line failed as it ran, its error once: the line's result reports it, and the summary does not again (E3)", async () => {

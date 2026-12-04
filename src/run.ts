@@ -167,11 +167,16 @@ interface FailedLine {
   readonly reported: boolean;
 }
 
-/** A summary for a person (O14): the counts, and the line that failed. */
-function summaryText(commands: readonly { readonly outcome: LineOutcome }[] | null, line: number | null): string {
+/**
+ * A summary for a person (O14): the counts, and the line that failed as it
+ * ran, or the first invalid line the check before the run found, when
+ * nothing ran.
+ */
+function summaryText(commands: readonly { readonly line: number; readonly outcome: LineOutcome }[] | null, line: number | null): string {
   if (commands === null) return "run: the command lines are unknown; nothing ran\n";
   const count = (outcome: LineOutcome) => commands.filter((each) => each.outcome === outcome).length;
-  const failed = line === null ? "" : `; line ${line} failed`;
+  const ran = commands.some((each) => each.line === line && each.outcome === "failed");
+  const failed = line === null ? "" : ran ? `; line ${line} failed` : `; line ${line} is invalid, so nothing ran`;
   return `run: ${count("succeeded")} succeeded, ${count("failed")} failed, ${count("not_run")} not run${failed}\n`;
 }
 
