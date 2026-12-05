@@ -13,8 +13,9 @@
 //    anything and writes nothing there.
 // 4. Running the same installer again completes again.
 // 5. A removal without the state record changes nothing.
-// 6. A removal while an installed file, or an installed folder, is held open
-//    without delete sharing stops before changing anything, and names it.
+// 6. A removal while an installed file, an installed folder or the
+//    uninstaller's folder is held open without delete sharing stops before
+//    changing anything, and names it.
 // 7. After a removal that stopped part-way (the state record `removing`, the
 //    uninstaller, its data, their folder and its Apps & features entry gone,
 //    a file and the bundle's folders left, as Inno Setup leaves them), setup
@@ -162,6 +163,7 @@ try {
   for (const [held, shown] of [
     [join(app, "app", "main.js"), "app\\main.js"],
     [join(app, "app"), "app\\"],
+    [join(app, "maintenance"), "maintenance\\"],
   ]) {
     const handle = openSync(held, exclusive);
     let stopped;

@@ -41,6 +41,9 @@
   #error This installer is compiled only with the Inno Setup version build-inputs.json records
 #endif
 
+; The folder under the installation that holds the uninstaller and its data.
+#define UninstallDir "maintenance"
+
 [Setup]
 AppId={{82FB2C8C-93B5-4D19-B571-BA7D919DD95F}
 AppName=urx-cli
@@ -59,7 +62,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=no
 RestartApplications=no
 ChangesEnvironment=yes
-UninstallFilesDir={app}\maintenance
+UninstallFilesDir={app}\{#UninstallDir}
 UninstallDisplayName=urx-cli
 OutputBaseFilename=urx-cli-{#AppVersion}-win-x64-setup
 Compression=lzma2
@@ -733,10 +736,11 @@ begin
     AddEntry(List, Shown + ' (Windows error ' + IntToStr(Error) + ')');
 end;
 
-{ The installed files and folders, the installation folder included, that
-  the removal could not delete as things are: Inno Setup deletes this
-  uninstaller and its Apps & features entry whether or not every file goes,
-  so the removal starts only when none is named. }
+{ The installed files and folders, the uninstaller's folder and the
+  installation folder included, that the removal could not delete as things
+  are: Inno Setup deletes this uninstaller and its Apps & features entry
+  whether or not every file goes, so the removal starts only when none is
+  named. }
 function UndeletableOwned: String;
 var
   Paths, Hashes, Folders: TArrayOfString;
@@ -749,29 +753,33 @@ begin
   Folders := OwnedFolders;
   for Index := 0 to GetArrayLength(Folders) - 1 do
     CheckDeletable(ExpandConstant('{app}\') + Folders[Index], Folders[Index] + '\', True, Result);
+  CheckDeletable(ExpandConstant('{app}\{#UninstallDir}'), '{#UninstallDir}\', True, Result);
   CheckDeletable(ExpandConstant('{app}'), ExpandConstant('{app}'), True, Result);
 end;
 
-{ Removes the bundle's folders and then the installation folder, each only
-  when it is an empty plain folder. Inno Setup removes only the folders the
-  installation that registered this uninstaller created, so after setup ran
-  over what a stopped removal left, the folders already there are removed
-  here. A folder with anything else in it stays, with what is in it. }
+{ Removes `Path` when it is an empty plain folder. }
+procedure RemoveEmptyFolder(Path: String);
+begin
+  if IsPlainDirectory(Path) then
+    RemoveDir(Path);
+end;
+
+{ Removes the bundle's folders, the uninstaller's folder and then the
+  installation folder, each only when it is an empty plain folder. Inno
+  Setup removes only the folders the installation that registered this
+  uninstaller created, so after setup ran over what a stopped removal left,
+  the folders already there are removed here. A folder with anything else in
+  it stays, with what is in it. }
 procedure RemoveEmptyOwnedFolders;
 var
   Folders: TArrayOfString;
   Index: Integer;
-  Path: String;
 begin
   Folders := OwnedFolders;
   for Index := 0 to GetArrayLength(Folders) - 1 do
-  begin
-    Path := ExpandConstant('{app}\') + Folders[Index];
-    if IsPlainDirectory(Path) then
-      RemoveDir(Path);
-  end;
-  if IsPlainDirectory(ExpandConstant('{app}')) then
-    RemoveDir(ExpandConstant('{app}'));
+    RemoveEmptyFolder(ExpandConstant('{app}\') + Folders[Index]);
+  RemoveEmptyFolder(ExpandConstant('{app}\{#UninstallDir}'));
+  RemoveEmptyFolder(ExpandConstant('{app}'));
 end;
 
 procedure FailInstall(Problem: String);
