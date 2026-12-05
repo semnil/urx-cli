@@ -7,6 +7,7 @@ use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use urx_maintenance::install::install;
 use urx_maintenance::mark::MARK;
 use urx_maintenance::place::Layout;
@@ -34,6 +35,24 @@ impl Drop for Scene {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.base);
     }
+}
+
+/// Starting a child process from this binary lends the child a copy of every
+/// descriptor open in it until the child starts its program, the gate another
+/// test is about to close among them: closed, that gate stays held by the
+/// child, and the test that takes it again is refused it as busy. So a test
+/// that starts a child runs alone ([`starting_children`]), and every other test
+/// holds the lock to read ([`no_child_meanwhile`]) for its whole run.
+static CHILDREN: RwLock<()> = RwLock::new(());
+
+/// For a test that starts no child: it runs beside any other such test.
+fn no_child_meanwhile() -> RwLockReadGuard<'static, ()> {
+    CHILDREN.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// For a test that starts a child: it runs while no other test does.
+fn starting_children() -> RwLockWriteGuard<'static, ()> {
+    CHILDREN.write().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn scene() -> Scene {
@@ -120,6 +139,7 @@ fn mode(path: &Path) -> u32 {
 
 #[test]
 fn a_preview_changes_nothing() {
+    let _children = no_child_meanwhile();
     let scene = scene();
     let (source, expected) = release(&scene, "image", "0.1.0", &[]);
     let report = install(&scene.layout, &source, &expected, false, &never).unwrap();
@@ -199,6 +219,7 @@ fn no_work_folder(scene: &Scene) -> bool {
 
 #[test]
 fn an_apply_installs_every_file_with_its_mode_links_the_command_and_records_complete() {
+    let _children = no_child_meanwhile();
     let scene = scene();
     let (source, expected) = release(&scene, "image", "0.1.0", &[("notices/LICENSE", "MIT")]);
     install(&scene.layout, &source, &expected, true, &never).unwrap();
@@ -239,6 +260,7 @@ fn an_apply_installs_every_file_with_its_mode_links_the_command_and_records_comp
 
 #[test]
 fn the_same_release_repairs_a_changed_file() {
+    let _children = no_child_meanwhile();
     let scene = scene();
     let (source, expected) = release(&scene, "image", "0.1.0", &[]);
     install(&scene.layout, &source, &expected, true, &never).unwrap();
@@ -259,6 +281,7 @@ fn the_same_release_repairs_a_changed_file() {
 
 #[test]
 fn an_update_replaces_the_previous_tree_and_leaves_nothing_of_it() {
+    let _children = no_child_meanwhile();
     let scene = scene();
     let (old, old_digest) = release(
         &scene,
@@ -283,6 +306,7 @@ fn an_update_replaces_the_previous_tree_and_leaves_nothing_of_it() {
 
 #[test]
 fn something_someone_put_in_the_installation_stops_an_update_or_a_repair_and_a_removal_keeps_it() {
+    let _children = no_child_meanwhile();
     for name in [
         "notices/user-note",
         "app/main.js.urx-pending",
@@ -350,6 +374,7 @@ fn stop_at(at: usize) -> impl Fn() -> bool {
 #[test]
 fn an_installation_interrupted_at_any_point_leaves_no_partial_tree_and_is_finished_by_the_same_release(
 ) {
+    let _children = no_child_meanwhile();
     let probe = scene();
     let (source, expected) = release(&probe, "image", "0.1.0", &[("notices/LICENSE", "MIT")]);
     let total =
@@ -381,6 +406,7 @@ fn an_installation_interrupted_at_any_point_leaves_no_partial_tree_and_is_finish
 #[test]
 fn an_update_interrupted_at_any_point_leaves_one_tree_or_the_other_and_only_its_release_finishes_it(
 ) {
+    let _children = no_child_meanwhile();
     let probe = scene();
     let (old, old_digest) = release(&probe, "old", "0.1.0", &[("notices/OLD", "old")]);
     install(&probe.layout, &old, &old_digest, true, &never).unwrap();
@@ -420,6 +446,7 @@ fn an_update_interrupted_at_any_point_leaves_one_tree_or_the_other_and_only_its_
 
 #[test]
 fn a_file_put_while_an_update_was_interrupted_stops_its_resumption_and_a_removal_keeps_it() {
+    let _children = no_child_meanwhile();
     for resume in ["update", "removal"] {
         let scene = scene();
         let (old, old_digest) = release(&scene, "old", "0.1.0", &[]);
@@ -463,6 +490,7 @@ fn a_file_put_while_an_update_was_interrupted_stops_its_resumption_and_a_removal
 
 #[test]
 fn a_removal_after_an_interrupted_installation_removes_the_tree_at_the_root_and_the_work_folder() {
+    let _children = no_child_meanwhile();
     let probe = scene();
     let (old, old_digest) = release(&probe, "old", "0.1.0", &[]);
     install(&probe.layout, &old, &old_digest, true, &never).unwrap();
@@ -505,6 +533,7 @@ fn a_removal_after_an_interrupted_installation_removes_the_tree_at_the_root_and_
 
 #[test]
 fn a_removal_that_cannot_enter_a_folder_of_the_installation_s_stops_and_keeps_its_record() {
+    let _children = no_child_meanwhile();
     let scene = scene();
     let (source, expected) = release(&scene, "image", "0.1.0", &[("app/plugins/x.js", "x")]);
     install(&scene.layout, &source, &expected, true, &never).unwrap();
@@ -527,6 +556,7 @@ fn a_removal_that_cannot_enter_a_folder_of_the_installation_s_stops_and_keeps_it
 #[test]
 fn a_removal_stopped_right_after_it_records_removing_finishes_in_both_places_whatever_finishes_it()
 {
+    let _children = no_child_meanwhile();
     let probe = scene();
     let (old, old_digest) = release(&probe, "old", "0.1.0", &[("app/old.js", "old")]);
     install(&probe.layout, &old, &old_digest, true, &never).unwrap();
@@ -566,6 +596,7 @@ fn a_removal_stopped_right_after_it_records_removing_finishes_in_both_places_wha
 
 #[test]
 fn a_repair_interrupted_after_its_swap_still_gives_the_folders_their_modes() {
+    let _children = no_child_meanwhile();
     let scene = scene();
     let (source, expected) = release(&scene, "image", "0.1.0", &[("app/plugins/x.js", "x")]);
     install(&scene.layout, &source, &expected, true, &never).unwrap();
@@ -596,6 +627,7 @@ fn a_repair_interrupted_after_its_swap_still_gives_the_folders_their_modes() {
 
 #[test]
 fn something_foreign_where_the_installation_goes_is_kept_and_stops_it() {
+    let _children = no_child_meanwhile();
     // A root without a record.
     let scene = scene();
     let (source, expected) = release(&scene, "image", "0.1.0", &[]);
@@ -656,6 +688,7 @@ fn something_foreign_where_the_installation_goes_is_kept_and_stops_it() {
 
 #[test]
 fn a_release_tree_not_exactly_as_its_manifest_lists_is_refused_before_any_change() {
+    let _children = no_child_meanwhile();
     let cases: Vec<(&str, Change)> = vec![
         (
             "an extra file",
@@ -715,6 +748,7 @@ fn hold_like_the_cli(scene: &Scene) -> fs::File {
 
 #[test]
 fn a_running_cli_makes_an_apply_fail_at_once_with_no_mode_changed_but_not_a_preview() {
+    let _children = no_child_meanwhile();
     let scene = scene();
     let (source, expected) = release(&scene, "image", "0.1.0", &[]);
     install(&scene.layout, &source, &expected, true, &never).unwrap();
@@ -744,6 +778,7 @@ fn a_running_cli_makes_an_apply_fail_at_once_with_no_mode_changed_but_not_a_prev
 
 #[test]
 fn a_state_record_maintenance_did_not_write_stops_it() {
+    let _children = no_child_meanwhile();
     let scene = scene();
     let (source, expected) = release(&scene, "image", "0.1.0", &[]);
     install(&scene.layout, &source, &expected, true, &never).unwrap();
@@ -762,6 +797,7 @@ fn a_state_record_maintenance_did_not_write_stops_it() {
 
 #[test]
 fn a_removal_removes_what_the_installation_owns_and_keeps_the_rest_and_the_gate() {
+    let _children = no_child_meanwhile();
     let scene = scene();
     let (source, expected) = release(&scene, "image", "0.1.0", &[("notices/LICENSE", "MIT")]);
     install(&scene.layout, &source, &expected, true, &never).unwrap();
@@ -808,6 +844,7 @@ fn a_removal_removes_what_the_installation_owns_and_keeps_the_rest_and_the_gate(
 
 #[test]
 fn a_removal_keeps_a_link_that_no_longer_points_to_the_installation() {
+    let _children = no_child_meanwhile();
     let scene = scene();
     let (source, expected) = release(&scene, "image", "0.1.0", &[]);
     install(&scene.layout, &source, &expected, true, &never).unwrap();
@@ -827,6 +864,7 @@ fn a_removal_keeps_a_link_that_no_longer_points_to_the_installation() {
 
 #[test]
 fn a_removal_interrupted_at_any_point_is_finished_by_a_rerun_or_the_same_release_installer() {
+    let _children = no_child_meanwhile();
     let probe = scene();
     let (source, expected) = release(&probe, "image", "0.1.0", &[]);
     install(&probe.layout, &source, &expected, true, &never).unwrap();
@@ -869,6 +907,7 @@ fn a_removal_interrupted_at_any_point_is_finished_by_a_rerun_or_the_same_release
 
 #[test]
 fn the_installed_removal_tool_goes_after_every_other_file_but_the_manifest() {
+    let _children = no_child_meanwhile();
     let probe = scene();
     let (source, expected) = release(&probe, "image", "0.1.0", &[("notices/LICENSE", "MIT")]);
     install(&probe.layout, &source, &expected, true, &never).unwrap();
@@ -912,6 +951,7 @@ fn the_installed_removal_tool_goes_after_every_other_file_but_the_manifest() {
 
 #[test]
 fn a_removal_that_fails_once_the_removal_tool_is_gone_names_the_other_copy() {
+    let _children = no_child_meanwhile();
     let scene = scene();
     let (source, expected) = release(&scene, "image", "0.1.0", &[]);
     install(&scene.layout, &source, &expected, true, &never).unwrap();
@@ -930,6 +970,7 @@ fn a_removal_that_fails_once_the_removal_tool_is_gone_names_the_other_copy() {
 
 #[test]
 fn an_update_that_reshapes_the_layout_ends_with_the_new_layout_alone() {
+    let _children = no_child_meanwhile();
     let changes: [LayoutChange; 6] = [
         (
             &[("app/readme", "old")],
@@ -1000,6 +1041,7 @@ fn an_update_that_reshapes_the_layout_ends_with_the_new_layout_alone() {
 #[test]
 fn a_folder_of_the_installation_s_given_a_mode_it_does_not_make_stops_an_update_before_any_change()
 {
+    let _children = no_child_meanwhile();
     let scene = scene();
     let (old, old_digest) = release(
         &scene,
@@ -1026,6 +1068,7 @@ fn a_folder_of_the_installation_s_given_a_mode_it_does_not_make_stops_an_update_
 
 #[test]
 fn an_apply_gives_the_installation_the_modes_every_user_needs() {
+    let _children = no_child_meanwhile();
     let scene = scene();
     let (source, expected) = release(&scene, "image", "0.1.0", &[]);
     install(&scene.layout, &source, &expected, true, &never).unwrap();
@@ -1064,6 +1107,7 @@ fn an_apply_gives_the_installation_the_modes_every_user_needs() {
 
 #[test]
 fn a_parent_others_can_change_stops_the_installation_before_any_change() {
+    let _children = no_child_meanwhile();
     for (folder, mode_given) in [
         ("usr/local/lib", 0o777),
         ("usr/local/lib", 0o775),
@@ -1122,6 +1166,7 @@ fn own_name() -> String {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_parent_an_access_control_entry_lets_others_change_stops_the_installation_and_a_removal() {
+    let _children = starting_children();
     for (folder, entry) in [
         (
             "usr/local/lib",
@@ -1169,6 +1214,7 @@ fn a_parent_an_access_control_entry_lets_others_change_stops_the_installation_an
 #[cfg(target_os = "macos")]
 #[test]
 fn an_access_control_entry_that_lets_no_one_else_change_a_parent_stops_nothing() {
+    let _children = starting_children();
     let user = own_name();
     for entry in [
         "group:everyone allow list,search,readattr,readextattr,readsecurity".to_owned(),
@@ -1200,6 +1246,7 @@ fn passed_on(how: &str) -> String {
 #[cfg(target_os = "macos")]
 #[test]
 fn an_entry_a_parent_passes_on_to_what_an_installation_makes_stops_it_before_any_change() {
+    let _children = starting_children();
     // The folder itself stays the owner's alone; what the installer makes there would take the entry with it.
     for (folder, how, missing_lib) in [
         // The work folder made in the root's parent takes it.
@@ -1265,6 +1312,7 @@ fn an_entry_a_parent_passes_on_to_what_an_installation_makes_stops_it_before_any
 #[cfg(target_os = "macos")]
 #[test]
 fn an_entry_a_parent_passes_on_to_nothing_a_run_makes_stops_nothing() {
+    let _children = starting_children();
     for (folder, how) in [
         // Nothing is made in `usr/local` once `lib` is there.
         ("usr/local", "directory_inherit,limit_inherit"),
@@ -1302,6 +1350,7 @@ fn an_entry_a_parent_passes_on_to_nothing_a_run_makes_stops_nothing() {
 #[test]
 fn a_folder_of_the_installation_s_given_an_entry_letting_others_change_it_is_not_the_installation_s(
 ) {
+    let _children = starting_children();
     let scene = scene();
     let (source, expected) = release(&scene, "image", "0.1.0", &[]);
     install(&scene.layout, &source, &expected, true, &never).unwrap();
@@ -1321,6 +1370,7 @@ fn a_folder_of_the_installation_s_given_an_entry_letting_others_change_it_is_not
 
 #[test]
 fn a_removal_stops_too_while_others_can_change_a_parent_and_keeps_everything() {
+    let _children = no_child_meanwhile();
     for folder in ["usr/local/lib", "Library", "usr"] {
         let scene = scene();
         let (source, expected) = release(&scene, "image", "0.1.0", &[]);
@@ -1356,6 +1406,7 @@ fn work_folder(scene: &Scene, digest: &str) -> PathBuf {
 
 #[test]
 fn a_work_folder_made_but_not_recorded_is_left_and_the_release_is_assembled_under_another_name() {
+    let _children = no_child_meanwhile();
     for update in [false, true] {
         let scene = scene();
         if update {
@@ -1387,6 +1438,7 @@ fn a_work_folder_made_but_not_recorded_is_left_and_the_release_is_assembled_unde
 
 #[test]
 fn after_a_swap_with_no_later_record_each_tree_is_told_by_its_object() {
+    let _children = no_child_meanwhile();
     let probe = scene();
     let (old, old_digest) = release(&probe, "old", "0.1.0", &[("app/old.js", "old")]);
     install(&probe.layout, &old, &old_digest, true, &never).unwrap();
@@ -1432,6 +1484,7 @@ fn after_a_swap_with_no_later_record_each_tree_is_told_by_its_object() {
 
 #[test]
 fn in_an_interrupted_work_folder_only_what_the_run_made_is_removed_whatever_it_holds() {
+    let _children = no_child_meanwhile();
     for finish in ["installer", "removal"] {
         let scene = scene();
         let files = [("app/new.js", "new"), ("app/plugins/x.js", "x")];
@@ -1496,6 +1549,7 @@ fn in_an_interrupted_work_folder_only_what_the_run_made_is_removed_whatever_it_h
 
 #[test]
 fn a_folder_in_the_work_folder_the_removal_cannot_enter_stops_it_with_its_record() {
+    let _children = no_child_meanwhile();
     let scene = scene();
     let (source, expected) = release(&scene, "image", "0.1.0", &[("app/plugins/x.js", "x")]);
     let total = questions(&|stop| {
@@ -1541,6 +1595,7 @@ fn act_at<'a>(at: usize, act: impl Fn() + 'a) -> impl Fn() -> bool + 'a {
 
 #[test]
 fn a_name_another_folder_takes_just_before_the_release_is_put_in_place_stops_it_and_is_kept() {
+    let _children = no_child_meanwhile();
     let probe = scene();
     let (old, old_digest) = release(&probe, "old", "0.1.0", &[("app/old.js", "old")]);
     install(&probe.layout, &old, &old_digest, true, &never).unwrap();
@@ -1591,6 +1646,7 @@ fn a_name_another_folder_takes_just_before_the_release_is_put_in_place_stops_it_
 
 #[test]
 fn a_folder_that_takes_the_recorded_work_folder_s_name_is_left_as_it_is() {
+    let _children = no_child_meanwhile();
     for finish in ["installer", "removal"] {
         let scene = scene();
         let (source, expected) = release(&scene, "image", "0.1.0", &[("app/new.js", "new")]);
@@ -1633,6 +1689,7 @@ fn a_folder_that_takes_the_recorded_work_folder_s_name_is_left_as_it_is() {
 
 #[test]
 fn what_carries_no_mark_of_its_work_folder_is_kept_and_the_run_finishes() {
+    let _children = no_child_meanwhile();
     for finish in ["installer", "removal"] {
         let scene = scene();
         let (source, expected) = release(&scene, "image", "0.1.0", &[("app/new.js", "new")]);
@@ -1664,6 +1721,7 @@ fn what_carries_no_mark_of_its_work_folder_is_kept_and_the_run_finishes() {
 
 #[test]
 fn a_file_put_in_place_of_one_the_run_made_is_kept() {
+    let _children = no_child_meanwhile();
     let scene = scene();
     let (source, expected) = release(&scene, "image", "0.1.0", &[("app/new.js", "new")]);
     assert_eq!(
@@ -1682,6 +1740,7 @@ fn a_file_put_in_place_of_one_the_run_made_is_kept() {
 
 #[test]
 fn a_resumed_installation_assembles_under_a_name_other_than_the_interrupted_run_s() {
+    let _children = no_child_meanwhile();
     let scene = scene();
     let (source, expected) = release(&scene, "image", "0.1.0", &[]);
     assert_eq!(
@@ -1712,6 +1771,7 @@ fn a_resumed_installation_assembles_under_a_name_other_than_the_interrupted_run_
 
 #[test]
 fn a_folder_put_at_the_root_s_name_while_a_removal_is_interrupted_stops_both_tools_and_is_kept() {
+    let _children = no_child_meanwhile();
     let scene = scene();
     let (source, expected) = release(&scene, "image", "0.1.0", &[]);
     install(&scene.layout, &source, &expected, true, &never).unwrap();
@@ -1749,6 +1809,7 @@ fn a_folder_put_at_the_root_s_name_while_a_removal_is_interrupted_stops_both_too
 
 #[test]
 fn a_folder_put_at_the_root_s_name_of_a_complete_installation_stops_both_tools_and_is_kept() {
+    let _children = no_child_meanwhile();
     let scene = scene();
     let (old, old_digest) = release(&scene, "old", "0.1.0", &[]);
     install(&scene.layout, &old, &old_digest, true, &never).unwrap();
@@ -1785,6 +1846,7 @@ fn a_folder_put_at_the_root_s_name_of_a_complete_installation_stops_both_tools_a
 
 #[test]
 fn a_recorded_work_folder_no_longer_as_made_stops_both_tools_with_its_record() {
+    let _children = no_child_meanwhile();
     let probe = scene();
     let (old, old_digest) = release(&probe, "old", "0.1.0", &[("app/old.js", "old")]);
     install(&probe.layout, &old, &old_digest, true, &never).unwrap();
@@ -1845,6 +1907,7 @@ fn a_recorded_work_folder_no_longer_as_made_stops_both_tools_with_its_record() {
 
 #[test]
 fn something_put_in_the_work_folder_while_it_is_assembled_stops_the_installation_and_is_kept() {
+    let _children = no_child_meanwhile();
     // Before app/main.js is written, a folder at `app`; before app/new.js, a file there.
     for (at, path) in [(4, "app"), (5, "app/new.js")] {
         let scene = scene();
@@ -1880,6 +1943,7 @@ fn something_put_in_the_work_folder_while_it_is_assembled_stops_the_installation
 
 #[test]
 fn a_work_folder_kept_with_someone_s_files_does_not_stop_the_next_run() {
+    let _children = no_child_meanwhile();
     for finish in ["installer", "removal"] {
         let scene = scene();
         let (source, expected) = release(&scene, "image", "0.1.0", &[("app/new.js", "new")]);
@@ -1918,6 +1982,7 @@ fn a_work_folder_kept_with_someone_s_files_does_not_stop_the_next_run() {
 #[test]
 fn a_folder_the_removal_cannot_enter_in_the_previous_tree_beside_the_root_stops_it_with_the_manifest_kept(
 ) {
+    let _children = no_child_meanwhile();
     let probe = scene();
     let (old, old_digest) = release(&probe, "old", "0.1.0", &[]);
     install(&probe.layout, &old, &old_digest, true, &never).unwrap();
@@ -1953,6 +2018,7 @@ fn a_folder_the_removal_cannot_enter_in_the_previous_tree_beside_the_root_stops_
 
 #[test]
 fn something_put_in_the_work_folder_before_it_goes_in_place_stops_it_with_the_previous_tree_kept() {
+    let _children = no_child_meanwhile();
     for (from, extra) in [
         (None, ".DS_Store"),
         (Some("0.1.0"), "app/local-note"),
@@ -2009,6 +2075,7 @@ fn something_put_in_the_work_folder_before_it_goes_in_place_stops_it_with_the_pr
 
 #[test]
 fn a_reserved_name_someone_puts_in_a_complete_installation_is_theirs() {
+    let _children = no_child_meanwhile();
     for name in [".urx-journal", ".urx-new-1", "app/.urx-new-2"] {
         let scene = scene();
         let (old, old_digest) = release(&scene, "old", "0.1.0", &[]);
@@ -2035,6 +2102,7 @@ fn a_reserved_name_someone_puts_in_a_complete_installation_is_theirs() {
 
 #[test]
 fn an_entry_whose_mark_cannot_be_read_stops_both_tools_with_its_record() {
+    let _children = no_child_meanwhile();
     for finish in ["installer", "removal"] {
         let scene = scene();
         let (source, expected) = release(&scene, "image", "0.1.0", &[("app/new.js", "new")]);
@@ -2109,6 +2177,11 @@ fn copy_like_cp(from: &Path, to: &Path) {
 
 #[test]
 fn a_copy_that_took_the_mark_with_it_is_kept_and_the_original_goes_under_any_name() {
+    // `cp` starts a child everywhere but on macOS, where the copy is made in this process.
+    #[cfg(not(target_os = "macos"))]
+    let _children = starting_children();
+    #[cfg(target_os = "macos")]
+    let _children = no_child_meanwhile();
     for finish in ["installer", "removal"] {
         let scene = scene();
         let (source, expected) = release(&scene, "image", "0.1.0", &[("app/new.js", "new")]);
@@ -2153,6 +2226,7 @@ fn a_copy_that_took_the_mark_with_it_is_kept_and_the_original_goes_under_any_nam
 
 #[test]
 fn the_run_s_files_under_a_folder_without_its_mark_are_still_cleared() {
+    let _children = no_child_meanwhile();
     let files = [("app/plugins/x.js", "x"), ("app/plugins/y.js", "y")];
     let probe = scene();
     let (source, expected) = release(&probe, "image", "0.1.0", &files);
@@ -2205,6 +2279,7 @@ fn the_run_s_files_under_a_folder_without_its_mark_are_still_cleared() {
 
 #[test]
 fn a_folder_in_the_work_folder_that_cannot_be_looked_into_safely_stops_both_tools() {
+    let _children = no_child_meanwhile();
     for finish in ["installer", "removal"] {
         let scene = scene();
         let (source, expected) = release(&scene, "image", "0.1.0", &[("app/new.js", "new")]);
