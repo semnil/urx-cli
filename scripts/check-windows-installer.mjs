@@ -15,14 +15,20 @@
 // 5. A removal without the state record changes nothing.
 // 6. A removal while an installed file, or an installed folder, is held open
 //    without delete sharing stops before changing anything, and names it.
-// 7. A silent removal leaves the gate and its folder, removes the state
-//    record, every installed file, a read-only one included, and the PATH
-//    entry, and keeps a file the user put in the installation folder.
+// 7. After a removal that stopped part-way (the state record `removing`, the
+//    uninstaller, its data, their folder and its Apps & features entry gone,
+//    a file and the bundle's folders left, as Inno Setup leaves them), setup
+//    installs again and its removal leaves no folder of the installation, so
+//    setup installs anew.
+// 8. A silent removal leaves the gate and its folder, removes the state
+//    record, every installed file, a read-only one included, every installed
+//    folder and the PATH entry, and keeps a file the user put in the
+//    installation folder.
 //
 // Usage: URX_DISPOSABLE_MACHINE=1 node scripts/check-windows-installer.mjs
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdtempSync, openSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -174,8 +180,30 @@ try {
     if (!onPath()) fail(`the removal while ${shown} was held took the bin folder off the PATH`);
   }
 
-  // 7. A silent removal removes every installed file, a read-only one included, and keeps the gate
-  // and the user's file.
+  // 7. A removal that stopped part-way, as Inno Setup leaves one: the record says removing, the
+  // uninstaller, its data, their folder and its Apps & features entry are gone, one file and the
+  // bundle's folders are left.
+  writeFileSync(statePath, complete.replace('"phase":"complete"', '"phase":"removing"'));
+  for (const path of uninstaller) rmSync(path);
+  rmdirSync(join(app, "maintenance"));
+  execFileSync("reg", ["delete", entryKey, "/f"], { stdio: "ignore" });
+  for (const path of owned) if (path !== "app/main.js") rmSync(join(app, ...path.split("/")));
+  const repaired = runSetup();
+  if (repaired.status !== 0 || state().phase !== "complete" || state().pathAdded !== true) {
+    fail(`setup over a stopped removal exited ${repaired.status} with the state record ${readFileSync(statePath, "utf8")}\n${repaired.log}`);
+  }
+  if (uninstaller.some(absent) || !hasEntry()) fail("setup over a stopped removal did not put back the uninstaller and its Apps & features entry");
+  const afterRepair = uninstall();
+  if (afterRepair.status !== 0) fail(`the removal after setup's repair exited ${afterRepair.status}\n${afterRepair.log}`);
+  untilRemoved();
+  if (!absent(statePath)) fail(`the removal after setup's repair left the state record ${readFileSync(statePath, "utf8")}`);
+  if (!absent(app)) fail(`the removal after setup's repair left ${app}: ${readdirSync(app, { recursive: true }).join(", ")}`);
+  if (onPath()) fail(`the removal after setup's repair left ${bin} on the user's PATH`);
+  const anew = runSetup();
+  if (anew.status !== 0 || state().phase !== "complete") fail(`setup after the repaired removal exited ${anew.status}\n${anew.log}`);
+
+  // 8. A silent removal removes every installed file and folder, a read-only file included, and
+  // keeps the gate and the user's file.
   chmodSync(join(app, "release-manifest.json"), 0o444);
   writeFileSync(join(app, "notes.txt"), "the user's");
   const removed = uninstall();
@@ -183,8 +211,8 @@ try {
   untilRemoved();
   if (!absent(statePath)) fail(`the removal left the state record ${readFileSync(statePath, "utf8")}`);
   if (!existsSync(gatePath) || statSync(gatePath).size !== 0) fail("the removal did not keep the empty gate");
-  const left = owned.filter((path) => !absent(join(app, ...path.split("/"))));
-  if (left.length > 0) fail(`the removal left installed files: ${left.join(", ")}`);
+  const left = [...owned, ...ownedFolders].filter((path) => !absent(join(app, ...path.split("/"))));
+  if (left.length > 0) fail(`the removal left installed files or folders: ${left.join(", ")}`);
   if (readFileSync(join(app, "notes.txt"), "utf8") !== "the user's") fail("the removal did not keep the user's file");
   if (onPath()) fail(`the removal left ${bin} on the user's PATH`);
   process.stdout.write("the installer installs, stops while urx runs, reinstalls and removes as designed\n");

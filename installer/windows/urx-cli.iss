@@ -25,10 +25,11 @@
 ;   checking that Windows lets it delete every installed file and folder (it
 ;   stops before any change when one is held open or not this user's to
 ;   delete), and deletes the state record only when every installed file and
-;   the PATH entry it added are gone; otherwise the record stays `removing`
-;   for setup to repair, since Inno Setup deletes the uninstaller and its
-;   Apps & features entry either way. Without a state record it changes
-;   nothing, since it cannot tell which PATH entry is this installer's.
+;   the PATH entry it added are gone, after removing the installed folders
+;   left empty; otherwise the record stays `removing` for setup to repair,
+;   since Inno Setup deletes the uninstaller and its Apps & features entry
+;   either way. Without a state record it changes nothing, since it cannot
+;   tell which PATH entry is this installer's.
 
 #ifndef AppVersion
   #error Build this installer with scripts/build-windows-installer.mjs
@@ -751,6 +752,28 @@ begin
   CheckDeletable(ExpandConstant('{app}'), ExpandConstant('{app}'), True, Result);
 end;
 
+{ Removes the bundle's folders and then the installation folder, each only
+  when it is an empty plain folder. Inno Setup removes only the folders the
+  installation that registered this uninstaller created, so after setup ran
+  over what a stopped removal left, the folders already there are removed
+  here. A folder with anything else in it stays, with what is in it. }
+procedure RemoveEmptyOwnedFolders;
+var
+  Folders: TArrayOfString;
+  Index: Integer;
+  Path: String;
+begin
+  Folders := OwnedFolders;
+  for Index := 0 to GetArrayLength(Folders) - 1 do
+  begin
+    Path := ExpandConstant('{app}\') + Folders[Index];
+    if IsPlainDirectory(Path) then
+      RemoveDir(Path);
+  end;
+  if IsPlainDirectory(ExpandConstant('{app}')) then
+    RemoveDir(ExpandConstant('{app}'));
+end;
+
 procedure FailInstall(Problem: String);
 begin
   InstallFailed := True;
@@ -925,6 +948,7 @@ begin
     SuppressibleMsgBox('urx-cli is not removed completely: ' + Problem + #13#10 + 'Run setup to install urx-cli again, then remove it.', mbError, MB_OK, IDOK);
     Exit;
   end;
+  RemoveEmptyOwnedFolders;
   // The gate and its folder stay (K21); the completed removal leaves no state.
   if not DeleteFile(StatePath) then
     Log('urx-cli: the installation state ' + StatePath + ' could not be deleted.');
