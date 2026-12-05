@@ -702,7 +702,12 @@ describe("a meter watch (F10-M-A, M6–M8, O15)", () => {
         activate: subscription.activate.bind(subscription),
         release: () => {
           const released = release();
-          releases.push(released.then(() => "released", () => "failed"));
+          releases.push(
+            released.then(
+              () => "released",
+              (error: unknown) => (error as { failure?: { code?: unknown } } | null)?.failure?.code ?? error,
+            ),
+          );
           return released;
         },
       });
@@ -715,7 +720,12 @@ describe("a meter watch (F10-M-A, M6–M8, O15)", () => {
     }
     expect(result.exit).toBe(4);
     expect(records(result.stdout)).toEqual([expect.objectContaining({ type: "result", error: expect.objectContaining({ code: "device_rejected" }) })]);
-    expect(await Promise.all(releases)).toEqual(["released"]);
+    // The watch does not wait for this release before it fails, and the command then closes the connection: the
+    // release either reaches the addon first and succeeds, or comes after the close and is refused for want of the
+    // connection, whose close has then freed the route and the token's name itself.
+    const outcomes = await Promise.all(releases);
+    expect(outcomes).toHaveLength(1);
+    expect(["released", "not_connected"]).toContain(outcomes[0]);
     expect(result.stderr).not.toContain("urx: also:");
     expect(at.requests.filter((line) => line.includes("/vd/meters/"))).toEqual(["<id-a> post /vd/meters/115:0?operation=regist"]);
   });
