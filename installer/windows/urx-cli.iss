@@ -21,11 +21,14 @@
 ;   is left as it is, empty or not, and so is anything at the root that is
 ;   not a folder. Where Windows cannot tell whether a file, the record or the
 ;   user's PATH is there, nothing is changed.
-; - The uninstaller says `removing` only once the removal starts, and deletes
-;   the state record only when every installed file and the PATH entry it
-;   added are gone; otherwise the record stays `removing` for setup to repair.
-;   Without a state record it changes nothing, since it cannot tell which
-;   PATH entry is this installer's.
+; - The uninstaller says `removing` only once the removal starts, after
+;   checking that Windows lets it delete every installed file and folder (it
+;   stops before any change when one is held open or not this user's to
+;   delete), and deletes the state record only when every installed file and
+;   the PATH entry it added are gone; otherwise the record stays `removing`
+;   for setup to repair, since Inno Setup deletes the uninstaller and its
+;   Apps & features entry either way. Without a state record it changes
+;   nothing, since it cannot tell which PATH entry is this installer's.
 
 #ifndef AppVersion
   #error Build this installer with scripts/build-windows-installer.mjs
@@ -64,7 +67,7 @@ WizardStyle=modern
 SetupLogging=yes
 
 [Files]
-Source: "{#BundleDir}\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
+Source: "{#BundleDir}\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion uninsremovereadonly
 
 [Code]
 { FILE_ATTRIBUTE_DIRECTORY and FILE_ATTRIBUTE_REPARSE_POINT are Inno Setup's
@@ -72,9 +75,13 @@ Source: "{#BundleDir}\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 const
   WIN32_GENERIC_READ = $80000000;
   WIN32_GENERIC_WRITE = $40000000;
+  WIN32_DELETE = $00010000;
+  WIN32_FILE_SHARE_READ_WRITE_DELETE = 7;
   WIN32_CREATE_ALWAYS = 2;
+  WIN32_OPEN_EXISTING = 3;
   WIN32_OPEN_ALWAYS = 4;
   WIN32_FILE_FLAG_OPEN_REPARSE_POINT = $00200000;
+  WIN32_FILE_FLAG_BACKUP_SEMANTICS = $02000000;
   WIN32_INVALID_FILE_ATTRIBUTES = $FFFFFFFF;
   WIN32_ERROR_SHARING_VIOLATION = 32;
   WIN32_MOVEFILE_REPLACE_EXISTING = 1;
@@ -636,6 +643,114 @@ begin
   end;
 end;
 
+function PathDepth(Path: String): Integer;
+var
+  Index: Integer;
+begin
+  Result := 0;
+  for Index := 1 to Length(Path) do
+    if Path[Index] = '\' then
+      Result := Result + 1;
+end;
+
+{ The folders of the bundle, relative to the installation folder, each once
+  and the deepest first. }
+function OwnedFolders: TArrayOfString;
+var
+  Paths, Hashes, Found: TArrayOfString;
+  Index, Inner, Count, Depth, Deepest, Next: Integer;
+  Folder: String;
+  Known: Boolean;
+begin
+  LoadOwnedFiles(Paths, Hashes);
+  Count := 0;
+  Deepest := 0;
+  for Index := 0 to GetArrayLength(Paths) - 1 do
+  begin
+    Folder := ExtractFileDir(Paths[Index]);
+    while Folder <> '' do
+    begin
+      Known := False;
+      for Inner := 0 to Count - 1 do
+        if CompareText(Found[Inner], Folder) = 0 then
+        begin
+          Known := True;
+          Break;
+        end;
+      // A folder is listed with every folder it is in, so a known one ends the walk.
+      if Known then
+        Break;
+      SetArrayLength(Found, Count + 1);
+      Found[Count] := Folder;
+      Count := Count + 1;
+      if PathDepth(Folder) > Deepest then
+        Deepest := PathDepth(Folder);
+      Folder := ExtractFileDir(Folder);
+    end;
+  end;
+  SetArrayLength(Result, Count);
+  Next := 0;
+  for Depth := Deepest downto 0 do
+    for Index := 0 to Count - 1 do
+      if PathDepth(Found[Index]) = Depth then
+      begin
+        Result[Next] := Found[Index];
+        Next := Next + 1;
+      end;
+end;
+
+{ Adds `Entry` to the comma-separated `List`. }
+procedure AddEntry(var List: String; Entry: String);
+begin
+  if List <> '' then
+    List := List + ', ';
+  List := List + Entry;
+end;
+
+{ Names `Name` (shown as `Shown`) in `List` when Windows refuses to open it
+  for deletion: something holds it open without letting it be deleted (a
+  program running from it, a file open in an editor, a command prompt in a
+  folder), or this user may not delete it. Something already gone is not
+  named. }
+procedure CheckDeletable(Name, Shown: String; Folder: Boolean; var List: String);
+var
+  Handle: NativeInt;
+  Flags: DWORD;
+  Error: Integer;
+begin
+  Flags := WIN32_FILE_FLAG_OPEN_REPARSE_POINT;
+  if Folder then
+    Flags := Flags or WIN32_FILE_FLAG_BACKUP_SEMANTICS;
+  Handle := Win32CreateFile(Name, WIN32_DELETE, WIN32_FILE_SHARE_READ_WRITE_DELETE, 0, WIN32_OPEN_EXISTING, Flags, 0);
+  if not IsInvalidHandle(Handle) then
+  begin
+    Win32CloseHandle(Handle);
+    Exit;
+  end;
+  Error := DLLGetLastError;
+  if (Error <> WIN32_ERROR_FILE_NOT_FOUND) and (Error <> WIN32_ERROR_PATH_NOT_FOUND) then
+    AddEntry(List, Shown + ' (Windows error ' + IntToStr(Error) + ')');
+end;
+
+{ The installed files and folders, the installation folder included, that
+  the removal could not delete as things are: Inno Setup deletes this
+  uninstaller and its Apps & features entry whether or not every file goes,
+  so the removal starts only when none is named. }
+function UndeletableOwned: String;
+var
+  Paths, Hashes, Folders: TArrayOfString;
+  Index: Integer;
+begin
+  Result := '';
+  LoadOwnedFiles(Paths, Hashes);
+  for Index := 0 to GetArrayLength(Paths) - 1 do
+    CheckDeletable(ExpandConstant('{app}\') + Paths[Index], Paths[Index], False, Result);
+  Folders := OwnedFolders;
+  for Index := 0 to GetArrayLength(Folders) - 1 do
+    CheckDeletable(ExpandConstant('{app}\') + Folders[Index], Folders[Index] + '\', True, Result);
+  CheckDeletable(ExpandConstant('{app}'), ExpandConstant('{app}'), True, Result);
+end;
+
 procedure FailInstall(Problem: String);
 begin
   InstallFailed := True;
@@ -773,6 +888,15 @@ var
 begin
   if CurUninstallStep = usUninstall then
   begin
+    // Nothing has changed yet: a file or folder the removal could not delete stops it here.
+    Remaining := UndeletableOwned;
+    if Remaining <> '' then
+    begin
+      Problem := 'These files and folders of urx-cli cannot be removed now: ' + Remaining + '.';
+      Log('urx-cli: ' + Problem);
+      SuppressibleMsgBox('urx-cli is not removed: ' + Problem + #13#10 + 'Nothing was changed. Close what has them open, then run this removal again.', mbError, MB_OK, IDOK);
+      Abort;
+    end;
     // The removal starts now: the record says removing before the first file goes, so a stopped removal leaves urx unavailable.
     if not WriteState('removing', Problem) then
     begin
@@ -794,9 +918,11 @@ begin
       Log('urx-cli: ' + Problem);
   if Problem <> '' then
   begin
-    // The record stays removing, so setup can install again over what is left and this removal can run again.
+    // Inno Setup has already deleted this uninstaller and its Apps & features entry, so only setup
+    // can go on: the record stays removing, setup installs again over what is left, and its
+    // uninstaller then removes urx-cli.
     Log('urx-cli: ' + Problem);
-    SuppressibleMsgBox('urx-cli is not removed completely: ' + Problem + #13#10 + 'Run this removal again, or run setup to install urx-cli again.', mbError, MB_OK, IDOK);
+    SuppressibleMsgBox('urx-cli is not removed completely: ' + Problem + #13#10 + 'Run setup to install urx-cli again, then remove it.', mbError, MB_OK, IDOK);
     Exit;
   end;
   // The gate and its folder stay (K21); the completed removal leaves no state.
