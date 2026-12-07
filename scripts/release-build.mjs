@@ -330,6 +330,19 @@ export function publishOutput(staging, output, { last, label = "release build", 
   if (result.status !== 0) throw new Error(`the ${label} could not publish ${output}: ${detail}`);
 }
 
+/**
+ * How to run the pnpm that `entry` names, pnpm's `npm_execpath` of the script
+ * it runs: the program to start and the arguments that go before pnpm's own.
+ * A JavaScript entry (`pnpm.cjs`, `pnpm.mjs`) runs through `node`; the
+ * standalone pnpm, which names its own executable, runs as that program.
+ * An entry whose file is not pnpm's is refused, whatever folder it is in.
+ */
+export function pnpmCommand(entry, node = process.execPath) {
+  const file = entry?.split(/[\\/]/).pop() ?? "";
+  if (!/^pnpm(\.[cm]?js|\.exe)?$/i.test(file)) throw new Error("run the release build through `pnpm build:release`");
+  return /js$/i.test(file) ? { command: node, prefix: [entry] } : { command: entry, prefix: [] };
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const root = fileURLToPath(new URL("../", import.meta.url));
   const output = join(root, "dist-release");
@@ -345,18 +358,18 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const tool = outputTool(root, join(scratch, "target"));
     const { appCommit, commonCommit } = exportRelease(root, source);
     process.stderr.write(`release build of urx-cli ${appCommit} with urx-device ${commonCommit}\n`);
-    const run = (args) =>
-      execFileSync(process.execPath, args, {
+    const run = (args, command = process.execPath) =>
+      execFileSync(command, args, {
         cwd: source,
         stdio: "inherit",
         env: cargoBuild,
       });
-    // `pnpm build:release` runs this script; pnpm names its own JavaScript entry.
-    const pnpm = process.env.npm_execpath;
-    if (pnpm === undefined || !/pnpm/i.test(pnpm)) throw new Error("run the release build through `pnpm build:release`");
-    run([pnpm, "install", "--frozen-lockfile", "--prefer-offline"]);
-    run([pnpm, "exec", "tsc", "-p", "vendor/urx-device/packages/control/tsconfig.json"]);
-    run([pnpm, "exec", "tsc", "-p", "tsconfig.json"]);
+    // `pnpm build:release` runs this script; pnpm names the entry it runs by.
+    const pnpm = pnpmCommand(process.env.npm_execpath);
+    const runPnpm = (args) => run([...pnpm.prefix, ...args], pnpm.command);
+    runPnpm(["install", "--frozen-lockfile", "--prefer-offline"]);
+    runPnpm(["exec", "tsc", "-p", "vendor/urx-device/packages/control/tsconfig.json"]);
+    runPnpm(["exec", "tsc", "-p", "tsconfig.json"]);
     run(["scripts/build-info.mjs", "--release"]);
     // Each program is built for this platform named explicitly, as napi builds the addon, so that what Cargo
     // compiles into it lies in the target's own folder and its report tells that from what runs on the host.
