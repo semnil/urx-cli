@@ -376,6 +376,8 @@ describe("the pnpm the build runs", () => {
 
   it("is refused when pnpm did not run the build", () => {
     expect(() => pnpmCommand(undefined, node)).toThrow(/run the release build through `pnpm build:release`/);
-    expect(() => pnpmCommand("/usr/lib/node_modules/npm/bin/npm-cli.js", node)).toThrow(/run the release build through `pnpm build:release`/);
+    for (const entry of ["/usr/lib/node_modules/npm/bin/npm-cli.js", "C:\\Users\\u\\AppData\\Local\\pnpm\\node_modules\\npm\\bin\\npm-cli.js", "/home/u/.local/share/pnpm/yarn.js"]) {
+      expect(() => pnpmCommand(entry, node)).toThrow(/run the release build through `pnpm build:release`/);
+    }
   });
 });

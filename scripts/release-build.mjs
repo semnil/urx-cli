@@ -335,10 +335,12 @@ export function publishOutput(staging, output, { last, label = "release build", 
  * it runs: the program to start and the arguments that go before pnpm's own.
  * A JavaScript entry (`pnpm.cjs`, `pnpm.mjs`) runs through `node`; the
  * standalone pnpm, which names its own executable, runs as that program.
+ * An entry whose file is not pnpm's is refused, whatever folder it is in.
  */
 export function pnpmCommand(entry, node = process.execPath) {
-  if (entry === undefined || !/pnpm/i.test(entry)) throw new Error("run the release build through `pnpm build:release`");
-  return /\.[cm]?js$/i.test(entry) ? { command: node, prefix: [entry] } : { command: entry, prefix: [] };
+  const file = entry?.split(/[\\/]/).pop() ?? "";
+  if (!/^pnpm(\.[cm]?js|\.exe)?$/i.test(file)) throw new Error("run the release build through `pnpm build:release`");
+  return /js$/i.test(file) ? { command: node, prefix: [entry] } : { command: entry, prefix: [] };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
