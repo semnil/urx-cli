@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { cargoArtifact, cargoEnvironment, cleanUp, exportRelease, isModuleFormat, isRecordedPath, launcherArtifact, maintenanceTools, outputTool, publishOutput, recordedProblems, releaseRecord, removeExport, requireNoOutput, scratchFolder, sha256, writeReleaseFiles } from "./release-build.mjs";
+import { cargoArtifact, cargoEnvironment, cleanUp, exportRelease, isModuleFormat, isRecordedPath, launcherArtifact, maintenanceTools, outputTool, pnpmCommand, publishOutput, recordedProblems, releaseRecord, removeExport, requireNoOutput, scratchFolder, sha256, writeReleaseFiles } from "./release-build.mjs";
 import { COMMON_PATH } from "./release-source.mjs";
 import { withoutGitLocation } from "./source-info.mjs";
 
@@ -356,5 +356,26 @@ describe("the launcher's location", () => {
     expect(() => cargoArtifact(artifact("urx-install", ["bin"], "/x"), "urx-uninstall")).toThrow(/no urx-uninstall executable/);
     expect(maintenanceTools("darwin")).toEqual(["urx-uninstall"]);
     expect(maintenanceTools("win32")).toEqual([]);
+  });
+});
+
+describe("the pnpm the build runs", () => {
+  const node = "/opt/node/bin/node";
+
+  it("runs a JavaScript entry through node", () => {
+    for (const entry of ["/home/u/.cache/node/corepack/v1/pnpm/10.7.1/bin/pnpm.cjs", "C:\\Users\\u\\AppData\\Local\\pnpm\\global\\v11\\node_modules\\pnpm\\bin\\pnpm.mjs", "/usr/lib/node_modules/pnpm/dist/pnpm.js"]) {
+      expect(pnpmCommand(entry, node)).toEqual({ command: node, prefix: [entry] });
+    }
+  });
+
+  it("runs the standalone pnpm as the program it is", () => {
+    for (const entry of ["C:\\Users\\u\\AppData\\Local\\pnpm\\node_modules\\@pnpm\\exe\\pnpm.exe", "/home/u/.local/share/pnpm/pnpm"]) {
+      expect(pnpmCommand(entry, node)).toEqual({ command: entry, prefix: [] });
+    }
+  });
+
+  it("is refused when pnpm did not run the build", () => {
+    expect(() => pnpmCommand(undefined, node)).toThrow(/run the release build through `pnpm build:release`/);
+    expect(() => pnpmCommand("/usr/lib/node_modules/npm/bin/npm-cli.js", node)).toThrow(/run the release build through `pnpm build:release`/);
   });
 });
