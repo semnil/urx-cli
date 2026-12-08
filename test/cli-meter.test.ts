@@ -620,7 +620,10 @@ describe("a meter watch (F10-M-A, M6–M8, O15)", () => {
     expect(lines.map((line) => line.data.reading?.value ?? null)).toEqual([-10, -20, null]);
     expect(lines[2]?.error.code).toBe("meter_timeout");
     const received = Date.parse(lines[1]?.data.reading.observed_at as string);
-    expect(ended - received).toBeGreaterThanOrEqual(1000);
+    // The addon and Date.now read the PC clock through different calls, which differ by a millisecond or more on
+    // Windows: the second is checked to within 10 ms, which still tells the receipt from when JavaScript took the
+    // reading, 700 ms later.
+    expect(ended - received).toBeGreaterThanOrEqual(990);
     expect(ended - received).toBeLessThan(1500);
     expect(result.exit).toBe(1);
     void interrupt;
