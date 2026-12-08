@@ -4,14 +4,23 @@
 // run unless URX_DISPOSABLE_MACHINE=1 says the machine is a throwaway one, and
 // unless no urx-cli is installed there yet.
 //
-// 1. A silent installation completes: the state record says `complete` and
-//    names the installed release manifest, the gate is an empty file, the
-//    bin folder is on the user's PATH, and the installed `urx --version` runs.
+// The user's PATH is given a form before each installation, first a plain
+// string ending with a separator, then an expandable string starting with one
+// and not ending with one, then no value at all, and the value found at the
+// start is put back at the end.
+//
+// 1. A silent installation completes: the state record says `complete`,
+//    names the installed release manifest and says that setup added the PATH
+//    entry and did not create the value, the gate is an empty file, the
+//    bin folder is on the user's PATH after its last entry and before the
+//    separator the value ends with, the value still a plain string, and the
+//    installed `urx --version` runs.
 // 2. While something holds the gate, as a running urx does, a second
 //    installation stops before changing anything.
 // 3. An installation told to go elsewhere (/DIR) stops before changing
 //    anything and writes nothing there.
-// 4. Running the same installer again completes again.
+// 4. Running the same installer again completes again and leaves the PATH as
+//    it is.
 // 5. A removal without the state record changes nothing.
 // 6. A removal while an installed file, an installed folder or the
 //    uninstaller's folder is held open without delete sharing stops before
@@ -19,12 +28,16 @@
 // 7. After a removal that stopped part-way (the state record `removing`, the
 //    uninstaller, its data, their folder and its Apps & features entry gone,
 //    a file and the bundle's folders left, as Inno Setup leaves them), setup
-//    installs again and its removal leaves no folder of the installation, so
-//    setup installs anew.
+//    installs again and its removal leaves no folder of the installation and
+//    the user's PATH as it was before the installation, so setup installs
+//    anew.
 // 8. A silent removal leaves the gate and its folder, removes the state
 //    record, every installed file, a read-only one included, every installed
-//    folder and the PATH entry, and keeps a file the user put in the
+//    folder and the PATH entry with one separator, every other character of
+//    the PATH kept and its type, and keeps a file the user put in the
 //    installation folder.
+// 9. With no PATH value, setup creates one holding the bin folder and the
+//    state record says so, and the removal deletes that value.
 //
 // Usage: URX_DISPOSABLE_MACHINE=1 node scripts/check-windows-installer.mjs
 
@@ -72,25 +85,50 @@ const runSetup = (...extra) => {
   return { status: result.status, log: existsSync(log) ? readFileSync(log, "utf8") : "" };
 };
 const state = () => JSON.parse(readFileSync(statePath, "utf8"));
-/** The current user's PATH as the registry holds it, unexpanded. */
-const userPath = () => {
-  const output = execFileSync("reg", ["query", "HKCU\\Environment", "/v", "Path"], { encoding: "utf8" });
-  const line = output.split(/\r?\n/).find((text) => /^\s+Path\s+REG_(EXPAND_)?SZ\s/i.test(text));
-  return line === undefined ? "" : line.replace(/^\s+Path\s+REG_(EXPAND_)?SZ\s+/i, "");
+const ENVIRONMENT = "HKCU\\Environment";
+/** The current user's PATH value as the registry holds it, unexpanded, with its type; nothing when there is no such value. */
+const userPathValue = () => {
+  const result = spawnSync("reg", ["query", ENVIRONMENT, "/v", "Path"], { encoding: "utf8" });
+  if (result.status !== 0) return undefined;
+  const match = /^ {4}Path {4}(REG_(?:EXPAND_)?SZ) {4}(.*)$/m.exec(result.stdout.replaceAll("\r", ""));
+  if (match === null) fail(`the user's PATH is not a string value\n${result.stdout}`);
+  return { type: match[1], value: match[2] };
 };
+/** The current user's PATH as the registry holds it, unexpanded. */
+const userPath = () => userPathValue()?.value ?? "";
+const setUserPath = (type, value) => execFileSync("reg", ["add", ENVIRONMENT, "/v", "Path", "/t", type, "/d", value, "/f"], { stdio: "ignore" });
 const onPath = () => userPath().split(";").some((entry) => entry.trim().toLowerCase() === bin.toLowerCase());
+const requirePath = (type, value, when) => {
+  const actual = userPathValue();
+  if (actual?.type !== type || actual.value !== value) fail(`${when}, the user's PATH is ${JSON.stringify(actual)}, not ${JSON.stringify({ type, value })}`);
+};
+/** Gives the user's PATH the type and the form an installation is to meet. */
+const givePath = (type, value) => {
+  setUserPath(type, value);
+  requirePath(type, value, "after this check set it");
+};
 
 try {
+  // The forms of the PATH under test: the entries found, or this check's own folder when there are
+  // none, as a plain string ending with a separator and then as an expandable string starting
+  // with one.
+  const foundPath = userPathValue();
+  if (/[^\x20-\x7e]/.test(foundPath?.value ?? "")) fail("the user's PATH holds characters this check cannot carry through reg.exe");
+  const entries = (foundPath?.value ?? "").replace(/;+$/, "") || logs;
+  const endedPath = `${entries};`;
+  const ledPath = `;${entries}`;
+  givePath("REG_SZ", endedPath);
+
   // 1. A silent installation completes.
   const first = runSetup();
   if (first.status !== 0) fail(`the installation exited ${first.status}\n${first.log}`);
   const installed = state();
   const manifestDigest = sha256(readFileSync(join(app, "release-manifest.json")));
-  if (installed.product !== "urx-cli" || installed.format !== 1 || installed.phase !== "complete" || installed.manifest !== manifestDigest || installed.pathAdded !== true) {
+  if (installed.product !== "urx-cli" || installed.format !== 1 || installed.phase !== "complete" || installed.manifest !== manifestDigest || installed.pathAdded !== true || installed.pathCreated !== false) {
     fail(`the state record after installing is ${JSON.stringify(installed)}`);
   }
   if (statSync(gatePath).size !== 0) fail("the gate is not an empty file");
-  if (!onPath()) fail(`${bin} is not on the user's PATH`);
+  requirePath("REG_SZ", `${endedPath}${bin};`, "after installing");
   const { version } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   const shown = spawnSync(join(bin, "urx.exe"), ["--version"], { encoding: "utf8" });
   if (shown.status !== 0 || !shown.stdout.includes(version)) fail(`the installed urx --version exited ${shown.status} with ${JSON.stringify(shown.stdout)} and ${JSON.stringify(shown.stderr)}`);
@@ -116,6 +154,7 @@ try {
   // 4. The same installer completes again.
   const again = runSetup();
   if (again.status !== 0 || state().phase !== "complete") fail(`running the installer again exited ${again.status}\n${again.log}`);
+  requirePath("REG_SZ", `${endedPath}${bin};`, "after running the installer again");
 
   const owned = [...JSON.parse(readFileSync(join(app, "release-manifest.json"), "utf8")).files.map((file) => file.path), "release-manifest.json"];
   let removals = 0;
@@ -191,7 +230,7 @@ try {
   execFileSync("reg", ["delete", entryKey, "/f"], { stdio: "ignore" });
   for (const path of owned) if (path !== "app/main.js") rmSync(join(app, ...path.split("/")));
   const repaired = runSetup();
-  if (repaired.status !== 0 || state().phase !== "complete" || state().pathAdded !== true) {
+  if (repaired.status !== 0 || state().phase !== "complete" || state().pathAdded !== true || state().pathCreated !== false) {
     fail(`setup over a stopped removal exited ${repaired.status} with the state record ${readFileSync(statePath, "utf8")}\n${repaired.log}`);
   }
   if (uninstaller.some(absent) || !hasEntry()) fail("setup over a stopped removal did not put back the uninstaller and its Apps & features entry");
@@ -200,9 +239,11 @@ try {
   untilRemoved();
   if (!absent(statePath)) fail(`the removal after setup's repair left the state record ${readFileSync(statePath, "utf8")}`);
   if (!absent(app)) fail(`the removal after setup's repair left ${app}: ${readdirSync(app, { recursive: true }).join(", ")}`);
-  if (onPath()) fail(`the removal after setup's repair left ${bin} on the user's PATH`);
+  requirePath("REG_SZ", endedPath, "after the removal that followed setup's repair");
+  givePath("REG_EXPAND_SZ", ledPath);
   const anew = runSetup();
   if (anew.status !== 0 || state().phase !== "complete") fail(`setup after the repaired removal exited ${anew.status}\n${anew.log}`);
+  requirePath("REG_EXPAND_SZ", `${ledPath};${bin}`, "after installing anew");
 
   // 8. A silent removal removes every installed file and folder, a read-only file included, and
   // keeps the gate and the user's file.
@@ -216,7 +257,25 @@ try {
   const left = [...owned, ...ownedFolders].filter((path) => !absent(join(app, ...path.split("/"))));
   if (left.length > 0) fail(`the removal left installed files or folders: ${left.join(", ")}`);
   if (readFileSync(join(app, "notes.txt"), "utf8") !== "the user's") fail("the removal did not keep the user's file");
-  if (onPath()) fail(`the removal left ${bin} on the user's PATH`);
+  requirePath("REG_EXPAND_SZ", ledPath, "after the removal");
+
+  // 9. With no PATH value, setup creates one and its removal deletes it. The user's file goes
+  // first: a folder at the installation root without a state record stops setup.
+  rmSync(join(app, "notes.txt"));
+  rmdirSync(app);
+  execFileSync("reg", ["delete", ENVIRONMENT, "/v", "Path", "/f"], { stdio: "ignore" });
+  if (userPathValue() !== undefined) fail("the user's PATH value could not be deleted");
+  const created = runSetup();
+  if (created.status !== 0 || state().phase !== "complete" || state().pathAdded !== true || state().pathCreated !== true) {
+    fail(`setup with no PATH value exited ${created.status} with the state record ${existsSync(statePath) ? readFileSync(statePath, "utf8") : "missing"}\n${created.log}`);
+  }
+  requirePath("REG_EXPAND_SZ", bin, "after installing with no PATH value");
+  const last = uninstall();
+  if (last.status !== 0) fail(`the removal of the installation with no PATH value exited ${last.status}\n${last.log}`);
+  untilRemoved();
+  if (!absent(statePath)) fail(`the removal of the installation with no PATH value left the state record ${readFileSync(statePath, "utf8")}`);
+  if (userPathValue() !== undefined) fail(`the removal left the PATH value setup created: ${JSON.stringify(userPathValue())}`);
+  if (foundPath !== undefined) setUserPath(foundPath.type, foundPath.value);
   process.stdout.write("the installer installs, stops while urx runs, reinstalls and removes as designed\n");
 } finally {
   rmSync(logs, { recursive: true, force: true });
