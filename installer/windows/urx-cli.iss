@@ -11,10 +11,16 @@
 ; - Before any change, the state record beside the gate says `installing`,
 ;   so a failed or interrupted installation leaves the CLI unable to start
 ;   until this same installer runs again (K19). The record notes that the
-;   bin folder is going onto the user's PATH before it is put there.
+;   bin folder is going onto the user's PATH before it is put there, and
+;   whether the user had no PATH value, which setup then creates.
 ; - After the files are in place, each is checked against the bundle's
 ;   manifest, the bin folder is added to the user's PATH unless an
 ;   equivalent entry is there, and only then does the record say `complete`.
+; - The bin folder goes after the last entry of the user's PATH, and before
+;   a separator the value ends with. The removal takes that entry off with
+;   one separator beside it. Every other character of the value stays as it
+;   is either time, and the value keeps its type. A removal that leaves
+;   nothing in a value setup created deletes the value.
 ; - Setup closes and restarts nothing: a running urx holds the gate, so the
 ;   installer stops instead (CloseApplications=no, RestartApplications=no).
 ; - A folder at the installation root without this installer's state record
@@ -94,6 +100,7 @@ const
   WIN32_ERROR_PATH_NOT_FOUND = 3;
   WIN32_HKEY_CURRENT_USER = -2147483647;
   WIN32_KEY_QUERY_VALUE = 1;
+  WIN32_REG_SZ = 1;
   PRODUCT_MARK = '"product":"urx-cli","format":1,';
 
 type
@@ -141,6 +148,7 @@ var
   GateHandle: NativeInt;
   GateHeld: Boolean;
   PathAdded: Boolean;
+  PathCreated: Boolean;
   InstallFailed: Boolean;
 
 function IsInvalidHandle(Handle: NativeInt): Boolean;
@@ -263,13 +271,17 @@ end;
 { The state record (K38), in the one form this installer writes. }
 function StateText(Phase: String): AnsiString;
 var
-  Added: String;
+  Added, Created: String;
 begin
   if PathAdded then
     Added := 'true'
   else
     Added := 'false';
-  Result := '{' + PRODUCT_MARK + '"phase":"' + Phase + '","release":"{#AppVersion}","manifest":"{#ManifestDigest}","pathAdded":' + Added + '}' + #10;
+  if PathCreated then
+    Created := 'true'
+  else
+    Created := 'false';
+  Result := '{' + PRODUCT_MARK + '"phase":"' + Phase + '","release":"{#AppVersion}","manifest":"{#ManifestDigest}","pathAdded":' + Added + ',"pathCreated":' + Created + '}' + #10;
 end;
 
 { Replaces the state record: a temporary sibling is written and flushed,
@@ -364,8 +376,11 @@ begin
 end;
 
 { The state record, when there is one in exactly the form this installer
-  writes, with a phase it writes; its pathAdded goes into `Added`. }
-function ReadOwnState(var Phase: String; var Added: Boolean): Boolean;
+  writes, or in that form without pathCreated, which says that setup did not
+  create the PATH value, with a phase it writes; its pathAdded goes into
+  `Added` and its pathCreated into `Created`. A record saying that setup
+  created the value without adding the entry is not one. }
+function ReadOwnState(var Phase: String; var Added, Created: Boolean): Boolean;
 var
   Raw: AnsiString;
   Rest, Release, Manifest: String;
@@ -384,19 +399,30 @@ begin
     Exit;
   if not TakeUntil(Rest, '","pathAdded":', Manifest) or not IsLowerHex64(Manifest) then
     Exit;
-  if Rest = 'true}' + #10 then
-    Added := True
-  else if Rest = 'false}' + #10 then
-    Added := False
+  if Rest = 'true,"pathCreated":true}' + #10 then
+  begin
+    Added := True;
+    Created := True;
+  end
+  else if (Rest = 'true,"pathCreated":false}' + #10) or (Rest = 'true}' + #10) then
+  begin
+    Added := True;
+    Created := False;
+  end
+  else if (Rest = 'false,"pathCreated":false}' + #10) or (Rest = 'false}' + #10) then
+  begin
+    Added := False;
+    Created := False;
+  end
   else
     Exit;
   Result := True;
 end;
 
-{ What is at the state record's place: 0 nothing, 1 a record in exactly the
-  form this installer writes, 2 anything else, or something Windows cannot
-  tell, which is left alone. }
-function StateKind(var Phase: String; var Added: Boolean): Integer;
+{ What is at the state record's place: 0 nothing, 1 a record this installer
+  reads as its own, 2 anything else, or something Windows cannot tell, which
+  is left alone. }
+function StateKind(var Phase: String; var Added, Created: Boolean): Integer;
 var
   Found: Boolean;
 begin
@@ -404,7 +430,7 @@ begin
     Result := 2
   else if not Found then
     Result := 0
-  else if ReadOwnState(Phase, Added) then
+  else if ReadOwnState(Phase, Added, Created) then
     Result := 1
   else
     Result := 2;
@@ -429,8 +455,9 @@ begin
 end;
 
 { Whether the current user has a PATH value (Found), or that there is none:
-  False when Windows cannot tell, with the Windows error in `Problem`. }
-function UserPathPresence(var Found: Boolean; var Problem: String): Boolean;
+  False when Windows cannot tell, with the Windows error in `Problem`. `Plain`
+  says that the value there is a plain string, not an expandable one. }
+function UserPathPresence(var Found, Plain: Boolean; var Problem: String): Boolean;
 var
   Key: NativeInt;
   Opened, Queried: Integer;
@@ -438,6 +465,7 @@ var
 begin
   Result := False;
   Found := False;
+  Plain := False;
   Key := 0;
   Opened := Win32RegOpenKeyEx(WIN32_HKEY_CURRENT_USER, 'Environment', 0, WIN32_KEY_QUERY_VALUE, Key);
   if Opened = WIN32_ERROR_FILE_NOT_FOUND then
@@ -462,6 +490,7 @@ begin
   else if Queried = 0 then
   begin
     Found := True;
+    Plain := ValueType = WIN32_REG_SZ;
     Result := True;
   end
   else
@@ -470,13 +499,12 @@ end;
 
 { The current user's PATH as the registry holds it, unexpanded: empty when
   Windows says there is none, and a failure when it cannot tell or the value
-  cannot be read. }
-function ReadUserPath(var Value: String; var Problem: String): Boolean;
-var
-  Found: Boolean;
+  cannot be read. `Found` says that there is a value, and `Plain` that it is
+  a plain string. }
+function ReadUserPath(var Value: String; var Found, Plain: Boolean; var Problem: String): Boolean;
 begin
   Value := '';
-  Result := UserPathPresence(Found, Problem);
+  Result := UserPathPresence(Found, Plain, Problem);
   if not Result or not Found then
     Exit;
   if not RegQueryStringValue(HKCU, 'Environment', 'Path', Value) then
@@ -484,6 +512,17 @@ begin
     Problem := 'Your PATH could not be read, so it is left as it is.';
     Result := False;
   end;
+end;
+
+{ Writes the current user's PATH with the type its value had: a plain string
+  stays one, and an expandable string, or a value that was not there, is
+  written as an expandable string. }
+function WriteUserPath(Value: String; Plain: Boolean): Boolean;
+begin
+  if Plain then
+    Result := RegWriteStringValue(HKCU, 'Environment', 'Path', Value)
+  else
+    Result := RegWriteExpandStringValue(HKCU, 'Environment', 'Path', Value);
 end;
 
 { Whether one entry of `PathValue` names `Folder`, after its variables are
@@ -517,18 +556,22 @@ begin
   end;
 end;
 
-{ Appends the bundle's bin folder to the current user's PATH unless an
-  equivalent entry is there (K18). Other entries, their order and their
-  variable references are kept. The machine PATH is not touched. Before the
-  PATH changes, the state record notes that the entry is this installer's,
-  so an interrupted setup or a removal later takes it out again. }
+{ Adds the bundle's bin folder to the current user's PATH unless an
+  equivalent entry is there (K18): after the last entry, and before a
+  separator the value ends with, which stays last. Every other character of
+  the value is kept, and its type. The machine PATH is not touched. Before
+  the PATH changes, the state record notes that the entry is this
+  installer's, and whether there was no value, so an interrupted setup or a
+  removal later takes the entry out again, and with it a value setup
+  created. }
 function RegisterPath(var Problem: String): Boolean;
 var
   Current, Bin: String;
+  Found, Plain: Boolean;
 begin
   Result := False;
   Bin := ExpandConstant('{app}\bin');
-  if not ReadUserPath(Current, Problem) then
+  if not ReadUserPath(Current, Found, Plain, Problem) then
     Exit;
   if PathHasEntry(Current, Bin) then
   begin
@@ -536,15 +579,16 @@ begin
     Exit;
   end;
   PathAdded := True;
+  PathCreated := not Found;
   if not WriteState('installing', Problem) then
     Exit;
   if Current = '' then
     Current := Bin
   else if Current[Length(Current)] = ';' then
-    Current := Current + Bin
+    Current := Current + Bin + ';'
   else
     Current := Current + ';' + Bin;
-  if not RegWriteExpandStringValue(HKCU, 'Environment', 'Path', Current) then
+  if not WriteUserPath(Current, Plain) then
   begin
     Problem := 'The bin folder could not be added to your PATH.';
     Exit;
@@ -553,39 +597,44 @@ begin
 end;
 
 { Removes the entries this installer added, the bin folder exactly as it
-  wrote it, and keeps every other entry in its order. }
+  wrote it, each with one separator beside it: the one after it, or for the
+  last entry the one before it. Every other character of the value is kept,
+  and its type. When that leaves nothing in a value setup created, the value
+  is deleted. }
 function UnregisterPath(var Problem: String): Boolean;
 var
-  Current, Kept, Rest, Entry, Bin: String;
-  At: Integer;
+  Current, Kept, Bin: String;
+  Start, Stop: Integer;
+  Found, Plain, Written: Boolean;
 begin
   Result := False;
   Bin := ExpandConstant('{app}\bin');
-  if not ReadUserPath(Current, Problem) then
+  if not ReadUserPath(Current, Found, Plain, Problem) then
     Exit;
-  Kept := '';
-  Rest := Current;
-  while Rest <> '' do
+  Kept := Current;
+  Start := 1;
+  while Start <= Length(Kept) do
   begin
-    At := Pos(';', Rest);
-    if At = 0 then
-    begin
-      Entry := Rest;
-      Rest := '';
-    end
+    // The entry at Start ends before Stop, at a separator or the end of the value.
+    Stop := Start;
+    while (Stop <= Length(Kept)) and (Kept[Stop] <> ';') do
+      Stop := Stop + 1;
+    if CompareText(Trim(Copy(Kept, Start, Stop - Start)), Bin) <> 0 then
+      Start := Stop + 1
+    else if Stop <= Length(Kept) then
+      Delete(Kept, Start, Stop - Start + 1)
+    else if Start > 1 then
+      Delete(Kept, Start - 1, Stop - Start + 1)
     else
-    begin
-      Entry := Copy(Rest, 1, At - 1);
-      Delete(Rest, 1, At);
-    end;
-    if CompareText(Trim(Entry), Bin) <> 0 then
-    begin
-      if Kept <> '' then
-        Kept := Kept + ';';
-      Kept := Kept + Entry;
-    end;
+      Kept := '';
   end;
-  if (Kept <> Current) and not RegWriteExpandStringValue(HKCU, 'Environment', 'Path', Kept) then
+  if Kept = Current then
+    Written := True
+  else if (Kept = '') and PathCreated then
+    Written := RegDeleteValue(HKCU, 'Environment', 'Path')
+  else
+    Written := WriteUserPath(Kept, Plain);
+  if not Written then
   begin
     Problem := 'The bin folder could not be taken off your PATH.';
     Exit;
@@ -792,12 +841,13 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Problem, Phase: String;
-  Own, Added, AppFound: Boolean;
+  Own, Added, Created, AppFound: Boolean;
   App: String;
   Kind: Integer;
 begin
   Result := '';
   Added := False;
+  Created := False;
   App := ExpandConstant('{app}');
   if not SameFolder(App, FixedAppDir) then
   begin
@@ -809,7 +859,7 @@ begin
     Result := Problem;
     Exit;
   end;
-  Kind := StateKind(Phase, Added);
+  Kind := StateKind(Phase, Added, Created);
   if Kind = 2 then
   begin
     ReleaseGate;
@@ -837,6 +887,7 @@ begin
     Exit;
   end;
   PathAdded := Own and Added;
+  PathCreated := Own and Created;
   // The record says installing before the first change (K19).
   if not WriteState('installing', Problem) then
   begin
@@ -883,16 +934,17 @@ end;
 function InitializeUninstall: Boolean;
 var
   Problem, Phase: String;
-  Added: Boolean;
+  Added, Created: Boolean;
 begin
   Result := False;
   Added := False;
+  Created := False;
   if not AcquireGate(Problem) then
   begin
     SuppressibleMsgBox(Problem, mbError, MB_OK, IDOK);
     Exit;
   end;
-  case StateKind(Phase, Added) of
+  case StateKind(Phase, Added, Created) of
     0:
       begin
         // Without the record there is no telling whether the PATH entry is this installer's, so nothing is removed.
@@ -902,7 +954,11 @@ begin
         SuppressibleMsgBox(Problem + #13#10 + 'To remove urx-cli by hand, first move any files of your own out of ' + ExpandConstant('{app}') + ', then delete that folder. Take ' + ExpandConstant('{app}\bin') + ' off your PATH only if it was not there before urx-cli was installed.', mbError, MB_OK, IDOK);
         Exit;
       end;
-    1: PathAdded := Added;
+    1:
+      begin
+        PathAdded := Added;
+        PathCreated := Created;
+      end;
     2:
       begin
         ReleaseGate;
