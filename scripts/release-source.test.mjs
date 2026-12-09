@@ -17,6 +17,8 @@ const git = (directory, ...args) =>
 let scratch;
 let root;
 let common;
+/** How long a test or the setup before it may take: each runs git several times, which takes seconds on a Windows runner. */
+const GIT_RUN_MS = 30_000;
 
 /** A CLI repository with a urx-device submodule at its pinned commit, both clean. */
 beforeEach(() => {
@@ -36,13 +38,13 @@ beforeEach(() => {
   git(root, "add", ".");
   git(root, "commit", "-q", "-m", "pin");
   common = join(root, COMMON_PATH);
-});
+}, GIT_RUN_MS);
 
 afterEach(() => {
   rmSync(scratch, { recursive: true, force: true });
 });
 
-describe("release source check", () => {
+describe("release source check", { timeout: GIT_RUN_MS }, () => {
   it("accept a clean checkout at the pinned commit, with untracked files", () => {
     writeFileSync(join(root, "untracked.txt"), "x\n");
     writeFileSync(join(common, "untracked.txt"), "x\n");
