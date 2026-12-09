@@ -25,6 +25,8 @@ let second;
 const worktreeCount = () => git(root, "worktree", "list", "--porcelain").split("\n").filter((line) => line.startsWith("worktree ")).length;
 /** File contents without the CRLF line endings a Windows checkout gives them. */
 const text = (path) => readFileSync(path, "utf8").replaceAll("\r\n", "\n");
+/** How long a test or the setup before it may take: each runs git several times, which takes seconds on a Windows runner. */
+const GIT_RUN_MS = 30_000;
 
 /** A CLI repository whose gitlink pins the second of two urx-device commits. */
 beforeEach(() => {
@@ -45,13 +47,13 @@ beforeEach(() => {
   git(root, "add", ".");
   git(root, "commit", "-q", "-m", "pin");
   common = join(root, COMMON_PATH);
-});
+}, GIT_RUN_MS);
 
 afterEach(() => {
   rmSync(scratch, { recursive: true, force: true });
 });
 
-describe("release export", () => {
+describe("release export", { timeout: GIT_RUN_MS }, () => {
   it("export the recorded commits whatever the working tree, the index and Git's display settings hold", () => {
     // A staged gitlink to another commit, then unstaged and hidden changes in both repositories.
     git(common, "checkout", "-q", first);
