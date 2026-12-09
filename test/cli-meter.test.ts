@@ -602,12 +602,13 @@ describe("a meter watch (F10-M-A, M6–M8, O15)", () => {
     at.notify("<id-a>", "/vd/meters/115:0", -100);
     await until(() => expect(rows(stdout)).toBe(1));
     await new Promise((resolve) => setTimeout(resolve, 500));
-    // Received about 500 ms after the first, in time; JavaScript is busy until well past the 1-second deadline.
-    at.notify("<id-a>", "/vd/meters/115:0", -200);
-    // Blocked in a check-phase callback, so the deadline's timer is the first thing the next turn runs, before the
-    // reading the addon already holds reaches JavaScript.
+    // Sent about 500 ms after the first and received in time, while JavaScript is busy until well past the 1-second
+    // deadline. It is sent and JavaScript blocked in one check-phase callback, so the reading cannot reach JavaScript
+    // before the block, and the deadline's timer is the first thing the next turn runs, before the reading the addon
+    // already holds reaches JavaScript.
     await new Promise<void>((resolve) =>
       setImmediate(() => {
+        at.notify("<id-a>", "/vd/meters/115:0", -200);
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 700);
         resolve();
       }),
