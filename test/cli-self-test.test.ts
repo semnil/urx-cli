@@ -1507,12 +1507,15 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     expect((record.data.restore_lines as string[]).filter((line) => line.startsWith("bus eq on set --bus=stereo "))).toEqual(["bus eq on set --bus=stereo --value=off"]);
   });
 
-  it("reads a CUE setting another CUE write may have cleared again first, and lists every CUE setting not known after a stop (ST-36)", async () => {
+  it.each([
+    ["channel 2 cued, Mix CUE", "channel.cue", { channel: 2 }, 0],
+    ["channel 2 cued, Last CUE", "channel.cue", { channel: 2 }, 1],
+    ["MIX 1 cued, Mix CUE", "bus.cue", { bus: "mix-1" }, 0],
+  ] as const)("reads a CUE setting another CUE write may have cleared again first, and lists every CUE setting not known after a stop, %s (ST-36)", async (label, setting, target, cueMode) => {
     const input = [...keysOf("URX22", ["channel.cue"]), keyOf("URX22", "bus.cue", { bus: "fx-1" }) as string, keyOf("URX22", "bus.cue", { bus: "fx-2" }) as string];
     const output = ["stereo", "mix-1", "mix-2", "stream"].map((bus) => keyOf("URX22", "bus.cue", { bus }) as string);
     const mode = keyOf("URX22", "cue.mode", {}) as string;
-    const second = keyOf("URX22", "channel.cue", { channel: 2 }) as string;
-    const mix = keyOf("URX22", "bus.cue", { bus: "mix-1" }) as string;
+    const cued = [keyOf("URX22", setting, target) as string];
     // The unit's CUE rules, with no notification of a cleared flag, as in the test above; a Console Lock at the run's next
     // request once the write `lockAfter` names is answered.
     const scenario = async (cued: readonly string[], cueMode: number, lockAfter?: (key: string, value: number) => boolean) => {
@@ -1541,50 +1544,44 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
       });
       return { values, peer, state };
     };
-    for (const [label, cued, cueMode] of [
-      ["channel 2 cued, Mix CUE", [second], 0],
-      ["channel 2 cued, Last CUE", [second], 1],
-      ["MIX 1 cued, Mix CUE", [mix], 0],
-    ] as const) {
-      // Run through: no finding, and the cues as first read.
-      const through = await scenario(cued, cueMode);
-      const run = await urx(["self-test", "--json"], through.peer.listPort);
-      const record = result(run.stdout);
-      const cues = itemsOf(record).filter((item) => ["channel.cue", "bus.cue", "cue.mode"].includes(item.setting));
-      expect(cues.filter((item) => item.verdict !== "round_tripped").map((item) => `${item.setting} ${JSON.stringify(item.target)} ${item.verdict}`), label).toEqual([]);
-      expect(run.exit, label).toBe(0);
-      expectAsRead(through.state(), through.values);
-      await through.peer.close();
-      // Stopped once the CUE Mode's test write is answered, which clears every cue: its lines, run in order once unlocked,
-      // put the mode and the cues back.
-      const stopped = await scenario(cued, cueMode, (key) => key === mode);
-      const locked = result((await urx(["self-test", "--json"], stopped.peer.listPort)).stdout);
-      const lines = (locked.data.restore_lines as string[]).filter((line) => line.startsWith("channel cue ") || line.startsWith("bus cue ") || line.startsWith("cue mode "));
-      expect(lines[0], label).toMatch(/^cue mode set /);
-      expect(lines.length, label).toBe(input.length + output.length + 1);
-      (stopped.peer as Peer).notify("<id-a>", LOCK, 0);
-      expect((await urx(["run", commandFile(lines)], stopped.peer.listPort)).exit, label).toBe(0);
-      for (const key of [...input, ...output, mode]) expect(Number(stopped.state().get(key)), `${label} ${key}`).toBe(Number(stopped.values[key] ?? 0));
-      await stopped.peer.close();
-      // Stopped once the CUE Mode's write back is answered, before the first switch's read: the mode, read after its write
-      // back, gets no line, and every switch, cleared by it, gets one that puts it back.
-      const early = await scenario(cued, cueMode, (key, value) => key === mode && value === cueMode);
-      const earlyLines = ((result((await urx(["self-test", "--json"], early.peer.listPort)).stdout).data.restore_lines as string[]).filter((line) => line.startsWith("channel cue ") || line.startsWith("bus cue ") || line.startsWith("cue mode ")));
-      expect(earlyLines.length, label).toBe(input.length + output.length);
-      (early.peer as Peer).notify("<id-a>", LOCK, 0);
-      expect((await urx(["run", commandFile(earlyLines)], early.peer.listPort)).exit, label).toBe(0);
-      for (const key of [...input, ...output, mode]) expect(Number(early.state().get(key)), `${label} early ${key}`).toBe(Number(early.values[key] ?? 0));
-      await early.peer.close();
-      // Stopped once a cued switch is written On again: the CUE Mode, written back already, gets no line, and the lines keep
-      // that switch On.
-      const back = await scenario(cued, cueMode, (key, value) => cued.includes(key) && value === 1);
-      const backLines = ((result((await urx(["self-test", "--json"], back.peer.listPort)).stdout).data.restore_lines as string[]).filter((line) => line.startsWith("channel cue ") || line.startsWith("bus cue ") || line.startsWith("cue mode ")));
-      expect(backLines.some((line) => line.startsWith("cue mode ")), label).toBe(false);
-      (back.peer as Peer).notify("<id-a>", LOCK, 0);
-      expect((await urx(["run", commandFile(backLines)], back.peer.listPort)).exit, label).toBe(0);
-      for (const key of [...input, ...output, mode]) expect(Number(back.state().get(key)), `${label} back ${key}`).toBe(Number(back.values[key] ?? 0));
-      await back.peer.close();
-    }
+    // Run through: no finding, and the cues as first read.
+    const through = await scenario(cued, cueMode);
+    const run = await urx(["self-test", "--json"], through.peer.listPort);
+    const record = result(run.stdout);
+    const cues = itemsOf(record).filter((item) => ["channel.cue", "bus.cue", "cue.mode"].includes(item.setting));
+    expect(cues.filter((item) => item.verdict !== "round_tripped").map((item) => `${item.setting} ${JSON.stringify(item.target)} ${item.verdict}`), label).toEqual([]);
+    expect(run.exit, label).toBe(0);
+    expectAsRead(through.state(), through.values);
+    await through.peer.close();
+    // Stopped once the CUE Mode's test write is answered, which clears every cue: its lines, run in order once unlocked,
+    // put the mode and the cues back.
+    const stopped = await scenario(cued, cueMode, (key) => key === mode);
+    const locked = result((await urx(["self-test", "--json"], stopped.peer.listPort)).stdout);
+    const lines = (locked.data.restore_lines as string[]).filter((line) => line.startsWith("channel cue ") || line.startsWith("bus cue ") || line.startsWith("cue mode "));
+    expect(lines[0], label).toMatch(/^cue mode set /);
+    expect(lines.length, label).toBe(input.length + output.length + 1);
+    (stopped.peer as Peer).notify("<id-a>", LOCK, 0);
+    expect((await urx(["run", commandFile(lines)], stopped.peer.listPort)).exit, label).toBe(0);
+    for (const key of [...input, ...output, mode]) expect(Number(stopped.state().get(key)), `${label} ${key}`).toBe(Number(stopped.values[key] ?? 0));
+    await stopped.peer.close();
+    // Stopped once the CUE Mode's write back is answered, before the first switch's read: the mode, read after its write
+    // back, gets no line, and every switch, cleared by it, gets one that puts it back.
+    const early = await scenario(cued, cueMode, (key, value) => key === mode && value === cueMode);
+    const earlyLines = ((result((await urx(["self-test", "--json"], early.peer.listPort)).stdout).data.restore_lines as string[]).filter((line) => line.startsWith("channel cue ") || line.startsWith("bus cue ") || line.startsWith("cue mode ")));
+    expect(earlyLines.length, label).toBe(input.length + output.length);
+    (early.peer as Peer).notify("<id-a>", LOCK, 0);
+    expect((await urx(["run", commandFile(earlyLines)], early.peer.listPort)).exit, label).toBe(0);
+    for (const key of [...input, ...output, mode]) expect(Number(early.state().get(key)), `${label} early ${key}`).toBe(Number(early.values[key] ?? 0));
+    await early.peer.close();
+    // Stopped once a cued switch is written On again: the CUE Mode, written back already, gets no line, and the lines keep
+    // that switch On.
+    const back = await scenario(cued, cueMode, (key, value) => cued.includes(key) && value === 1);
+    const backLines = ((result((await urx(["self-test", "--json"], back.peer.listPort)).stdout).data.restore_lines as string[]).filter((line) => line.startsWith("channel cue ") || line.startsWith("bus cue ") || line.startsWith("cue mode ")));
+    expect(backLines.some((line) => line.startsWith("cue mode ")), label).toBe(false);
+    (back.peer as Peer).notify("<id-a>", LOCK, 0);
+    expect((await urx(["run", commandFile(backLines)], back.peer.listPort)).exit, label).toBe(0);
+    for (const key of [...input, ...output, mode]) expect(Number(back.state().get(key)), `${label} back ${key}`).toBe(Number(back.values[key] ?? 0));
+    await back.peer.close();
   });
 
   it("counts in a dry run the reads made before the test writes and before each CUE round trip but the first", async () => {
