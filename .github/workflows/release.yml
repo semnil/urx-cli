@@ -175,6 +175,10 @@ jobs:
       - run: pnpm build:release
         timeout-minutes: 15
       - run: node scripts/check-release-output.mjs dist-release
+      # The license texts notices/ records, against the commits the crates were
+      # published from.
+      - run: node scripts/check-recorded-licenses.mjs
+        timeout-minutes: 5
       - name: Download the Node archive
         shell: bash
         timeout-minutes: 5
@@ -239,6 +243,10 @@ jobs:
       - run: pnpm build:release
         timeout-minutes: 15
       - run: node scripts/check-release-output.mjs dist-release
+      # The license texts notices/ records, against the commits the crates were
+      # published from.
+      - run: node scripts/check-recorded-licenses.mjs
+        timeout-minutes: 5
       - run: COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf "$RUNNER_TEMP/macos-release.tar" dist-release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         timeout-minutes: 5

@@ -74,6 +74,10 @@ jobs:
         timeout-minutes: 15
       # The release output works on its own, away from the checkout.
       - run: node scripts/check-release-output.mjs dist-release
+      # The license texts notices/ records, against the commits the crates were
+      # published from.
+      - run: node scripts/check-recorded-licenses.mjs
+        timeout-minutes: 5
       # The macOS signing steps release.yml runs with a Developer ID identity,
       # here signing ad hoc: the launcher, the addon and the removal tool, and
       # the release output's record of them.
