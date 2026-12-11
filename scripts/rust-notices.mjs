@@ -18,12 +18,16 @@
 // and hold the text of the license file its manifest names (`license-file`)
 // and of every license file at the top of its package, read through a link,
 // a folder by its files, only inside what Cargo took of it. A crate whose
-// package holds none takes the text this repository records for exactly that
-// version, license and repository (RECORDED_TEXTS); a crate with neither, a
-// recorded text for another version, license or repository, a recorded text
-// no crate takes, and any text that is only whitespace each stop the build.
+// package holds none takes the text this repository records for its license
+// and repository (RECORDED_TEXTS), which must be the Git blob the record
+// names; scripts/check-recorded-licenses.mjs checks in CI that the license
+// file of the commit each such crate was published from is that blob. A
+// crate with neither, a recorded text for another license or repository or
+// that is not its blob, a recorded text no crate takes, and any text that is
+// only whitespace each stop the build.
 
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 
@@ -34,17 +38,23 @@ export function programPackages(platform = process.platform) {
 
 /**
  * The license texts this repository records for crates whose packages hold
- * none, by crate name: the version, license expression and repository they
- * were checked for, the path of the text in the repository, and where it was
- * taken from.
+ * none, by crate name: the license expression and repository the crate must
+ * name, the license file of that repository the text is (`file`), the Git
+ * blob of that file and of the text (`blob`), and the path of the text in
+ * this repository.
  */
 export const RECORDED_TEXTS = {
-  // The LICENSE of https://github.com/napi-rs/napi-rs (blob 7fe7e35, last changed in ab2a003),
-  // the repository both crates name; their packages hold no license file. napi 3.17.0 was
-  // published from 3aec61f, whose LICENSE is that blob.
-  napi: { version: "3.17.0", license: "MIT", repository: "https://github.com/napi-rs/napi-rs", path: "notices/napi-rs.txt", from: "the LICENSE of https://github.com/napi-rs/napi-rs" },
-  "napi-sys": { version: "3.4.1", license: "MIT", repository: "https://github.com/napi-rs/napi-rs", path: "notices/napi-rs.txt", from: "the LICENSE of https://github.com/napi-rs/napi-rs" },
+  // The LICENSE of https://github.com/napi-rs/napi-rs, the repository both crates name; their
+  // packages hold no license file.
+  napi: { license: "MIT", repository: "https://github.com/napi-rs/napi-rs", file: "LICENSE", blob: "7fe7e35eff46457f65a4e30a717fada632de9e03", path: "notices/napi-rs.txt" },
+  "napi-sys": { license: "MIT", repository: "https://github.com/napi-rs/napi-rs", file: "LICENSE", blob: "7fe7e35eff46457f65a4e30a717fada632de9e03", path: "notices/napi-rs.txt" },
 };
+
+/** The Git blob ID (SHA-1) of `bytes`, as `git hash-object` gives it. */
+export function gitBlob(bytes) {
+  const body = Buffer.from(bytes);
+  return createHash("sha1").update(`blob ${body.length}\0`).update(body).digest("hex");
+}
 
 /** Whether `name` is a license file's: LICENSE, LICENCE, COPYING, NOTICE or UNLICENSE, with any suffix. */
 export function isLicenseFile(name) {
@@ -210,8 +220,9 @@ const RULE = "=".repeat(78);
 /**
  * The notices of `crates` (`programCrates`): each crate's name, version,
  * license expression and repository, then each of its license texts, its
- * package's own (`filesOf`) or the one `recorded` holds for exactly that
- * version, license and repository (`readRecorded`, by repository path).
+ * package's own (`filesOf`) or the one `recorded` holds for that license
+ * and repository (`readRecorded`, by repository path), which must be the
+ * blob the record names.
  */
 export function crateNotices(crates, { filesOf, readRecorded, recorded = RECORDED_TEXTS }) {
   const used = new Set();
@@ -220,13 +231,17 @@ export function crateNotices(crates, { filesOf, readRecorded, recorded = RECORDE
     const text = recorded[item.name];
     if (texts.length === 0) {
       if (text === undefined) throw new Error(`the Rust crate ${item.name} ${item.version} holds no license file, and none is recorded for it`);
-      if (text.version !== item.version || text.license !== item.license || text.repository !== item.repository) {
+      if (text.license !== item.license || text.repository !== item.repository) {
         throw new Error(
-          `the license text recorded for ${item.name} is for ${text.version} (${text.license}, ${text.repository}), not ${item.version} (${item.license}, ${item.repository}); check the crate's license and record its text again`,
+          `the license text recorded for ${item.name} is for ${text.license}, ${text.repository}, not ${item.version}'s ${item.license}, ${item.repository}; check the crate's license and record its text again`,
         );
       }
+      const body = readRecorded(text.path);
+      // A checkout with CRLF line endings (Git for Windows' default) holds the text with \r\n, its blob with \n.
+      const blob = gitBlob(body.replaceAll("\r\n", "\n"));
+      if (blob !== text.blob) throw new Error(`${text.path}, recorded for ${item.name}, is blob ${blob}, not the ${text.blob} its record names`);
       used.add(item.name);
-      texts = [[`${text.path} (${text.from})`, readRecorded(text.path)]];
+      texts = [[`${text.path} (the ${text.file} of ${text.repository})`, body]];
     }
     // Every text the list holds, whichever way it came, holds more than whitespace.
     for (const [name, body] of texts) {

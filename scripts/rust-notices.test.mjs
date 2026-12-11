@@ -1,9 +1,9 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { compiledPackages, crateNotices, isLicenseFile, licenseTexts, metadataArguments, OWN_MANIFESTS, ownOf, programCrates, programPackages, RECORDED_TEXTS, unitFolder } from "./rust-notices.mjs";
+import { compiledPackages, crateNotices, gitBlob, isLicenseFile, licenseTexts, metadataArguments, OWN_MANIFESTS, ownOf, programCrates, programPackages, RECORDED_TEXTS, unitFolder } from "./rust-notices.mjs";
 
 const made = [];
 afterEach(() => {
@@ -278,11 +278,12 @@ describe("the notices of the Rust crates in a release's programs (K38)", () => {
     ]);
   });
 
-  it("name each crate with its license and hold its texts, its own or the one recorded for exactly it", () => {
+  it("name each crate with its license and hold its texts, its own or the one recorded for its license and repository", () => {
     const crates = [pkg("alpha", { license: "MIT OR Apache-2.0" }), pkg("beta", { repository: null }), pkg("napi", { version: "3.16.2" })];
     const texts = { alpha: [["LICENSE-APACHE", "apache\n"], ["LICENSE-MIT", "mit\n"]], beta: [["LICENSE", "beta license\n"]], napi: [] };
-    const recorded = { napi: { version: "3.16.2", license: "MIT", repository: "https://example.com/napi", path: "notices/napi-rs.txt", from: "the LICENSE of napi-rs" } };
-    const notices = crateNotices(crates, { filesOf: (item) => texts[item.name], readRecorded: (path) => `recorded ${path}\n`, recorded });
+    const body = "recorded notices/napi-rs.txt\n";
+    const recorded = { napi: { license: "MIT", repository: "https://example.com/napi", file: "LICENSE", blob: gitBlob(body), path: "notices/napi-rs.txt" } };
+    const notices = crateNotices(crates, { filesOf: (item) => texts[item.name], readRecorded: () => body, recorded });
     const rule = "=".repeat(78);
     expect(notices).toBe(
       [
@@ -311,25 +312,33 @@ describe("the notices of the Rust crates in a release's programs (K38)", () => {
         "License: MIT",
         "Repository: https://example.com/napi",
         "",
-        "--- notices/napi-rs.txt (the LICENSE of napi-rs) ---",
+        "--- notices/napi-rs.txt (the LICENSE of https://example.com/napi) ---",
         "recorded notices/napi-rs.txt",
         "",
       ].join("\n"),
     );
   });
 
-  it("stop at a crate with no license text, at a recorded text for another version, license or repository, and at a recorded text no crate takes", () => {
+  it("stop at a crate with no license text, at a recorded text for another license or repository or that is not its blob, and at a recorded text no crate takes", () => {
     const options = { filesOf: () => [], readRecorded: () => "text", recorded: {} };
     expect(() => crateNotices([pkg("gamma")], options)).toThrow("the Rust crate gamma 1.0.0 holds no license file, and none is recorded for it");
-    const recorded = { napi: { version: "3.16.2", license: "MIT", repository: "https://example.com/napi", path: "notices/napi-rs.txt", from: "napi-rs" } };
-    for (const changed of [{ version: "3.17.0" }, { license: "Apache-2.0" }, { repository: "https://example.com/other" }]) {
-      expect(() => crateNotices([pkg("napi", { version: "3.16.2", ...changed })], { ...options, recorded }), JSON.stringify(changed)).toThrow("the license text recorded for napi is for 3.16.2 (MIT, https://example.com/napi), not");
+    const recorded = { napi: { license: "MIT", repository: "https://example.com/napi", file: "LICENSE", blob: gitBlob("text"), path: "notices/napi-rs.txt" } };
+    // Any version of the crate takes the text, and a checkout with CRLF line endings holds the same blob.
+    for (const version of ["3.16.2", "3.17.0"]) expect(crateNotices([pkg("napi", { version })], { ...options, recorded })).toContain(`napi ${version}\n`);
+    const lines = { napi: { ...recorded.napi, blob: gitBlob("one\ntwo\n") } };
+    expect(crateNotices([pkg("napi")], { ...options, readRecorded: () => "one\r\ntwo\r\n", recorded: lines })).toContain("one\r\ntwo");
+    expect(() => crateNotices([pkg("napi")], { ...options, readRecorded: () => "one\rtwo\n", recorded: lines })).toThrow("is blob");
+    for (const changed of [{ license: "Apache-2.0" }, { repository: "https://example.com/other" }]) {
+      expect(() => crateNotices([pkg("napi", { version: "3.16.2", ...changed })], { ...options, recorded }), JSON.stringify(changed)).toThrow("the license text recorded for napi is for MIT, https://example.com/napi, not 3.16.2's");
     }
+    expect(() => crateNotices([pkg("napi", { version: "3.16.2" })], { ...options, readRecorded: () => "text changed", recorded })).toThrow(
+      `notices/napi-rs.txt, recorded for napi, is blob ${gitBlob("text changed")}, not the ${gitBlob("text")} its record names`,
+    );
     expect(() => crateNotices([], { ...options, recorded })).toThrow("a license text is recorded for napi, which the release's programs do not take");
     // No text of the list may be only whitespace, whichever way it came.
-    expect(() => crateNotices([pkg("napi", { version: "3.16.2" })], { ...options, readRecorded: () => " \n", recorded })).toThrow(
-      "the Rust crate napi 3.16.2 has notices/napi-rs.txt (napi-rs), which holds no license text",
-    );
+    expect(() =>
+      crateNotices([pkg("napi", { version: "3.16.2" })], { ...options, readRecorded: () => " \n", recorded: { napi: { ...recorded.napi, blob: gitBlob(" \n") } } }),
+    ).toThrow("the Rust crate napi 3.16.2 has notices/napi-rs.txt (the LICENSE of https://example.com/napi), which holds no license text");
     expect(() => crateNotices([pkg("gamma")], { ...options, filesOf: () => [["LICENSES/Apache-2.0.txt", "apache\n"], ["LICENSES/MIT.txt", "\t\n"]] })).toThrow(
       "the Rust crate gamma 1.0.0 has LICENSES/MIT.txt, which holds no license text",
     );
@@ -338,9 +347,16 @@ describe("the notices of the Rust crates in a release's programs (K38)", () => {
   });
 
   it("record napi-rs's license for the two napi crates the addon links, as checked", () => {
-    expect(RECORDED_TEXTS).toEqual({
-      napi: { version: "3.17.0", license: "MIT", repository: "https://github.com/napi-rs/napi-rs", path: "notices/napi-rs.txt", from: "the LICENSE of https://github.com/napi-rs/napi-rs" },
-      "napi-sys": { version: "3.4.1", license: "MIT", repository: "https://github.com/napi-rs/napi-rs", path: "notices/napi-rs.txt", from: "the LICENSE of https://github.com/napi-rs/napi-rs" },
-    });
+    const napiRs = { license: "MIT", repository: "https://github.com/napi-rs/napi-rs", file: "LICENSE", blob: "7fe7e35eff46457f65a4e30a717fada632de9e03", path: "notices/napi-rs.txt" };
+    expect(RECORDED_TEXTS).toEqual({ napi: napiRs, "napi-sys": napiRs });
+    // The repository's copy is the blob recorded for it.
+    const root = fileURLToPath(new URL("..", import.meta.url));
+    expect(gitBlob(readFileSync(join(root, "notices", "napi-rs.txt"), "utf8").replaceAll("\r\n", "\n"))).toBe(napiRs.blob);
+  });
+
+  it("give the Git blob ID of bytes, as git hash-object does", () => {
+    // `printf '' | git hash-object --stdin` and `printf 'hello\n' | git hash-object --stdin`.
+    expect(gitBlob("")).toBe("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
+    expect(gitBlob(Buffer.from("hello\n"))).toBe("ce013625030ba8dba906f756967f9e9ca394464a");
   });
 });
