@@ -13,16 +13,17 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  typescript:
-    # The CLI is distributed for these two OSes (K16), so its checks, and the
-    # addon its tests load, run and build on both.
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+  # Each platform reports its own result and first step to ci-required. A
+  # matrix would give the gate only one result for both runners.
+  typescript-macos:
+    runs-on: macos-latest
     timeout-minutes: 30
-    steps:
+    outputs:
+      ran: ${{ steps.ran.outputs.ran }}
+    steps: &typescript-steps
+      - id: ran
+        shell: bash
+        run: echo "ran=true" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
         with:
@@ -155,11 +156,18 @@ jobs:
         env:
           URX_DISPOSABLE_MACHINE: "1"
 
+  typescript-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    outputs:
+      ran: ${{ steps.ran.outputs.ran }}
+    steps: *typescript-steps
+
   # The upload to Codecov, apart from the jobs that install, build and test, so the OIDC
   # token Codecov's tokenless upload exchanges is requested by no job that runs the
   # project's dependencies or code.
   coverage:
-    needs: [typescript]
+    needs: [typescript-macos, typescript-windows]
     runs-on: ubuntu-latest
     # A failure anywhere in this job fails a pull request, where `ci-required` requires it,
     # and leaves a push to main's run green, as its upload step does.
@@ -196,18 +204,24 @@ jobs:
   # .github/required-checks.json lists. `if: always()` keeps it from being skipped
   # when a job it needs fails: a skipped required check reports success.
   ci-required:
-    needs: [typescript, coverage]
+    needs: [typescript-macos, typescript-windows, coverage]
     if: always()
     runs-on: ubuntu-latest
     permissions: {}
     timeout-minutes: 5
     steps:
-      - name: Fail unless every job passed
-        # The coverage job's result is a merge condition on a pull request alone, as its upload is.
-        if: needs.typescript.result != 'success' || (github.event_name == 'pull_request' && needs.coverage.result != 'success')
+      - name: Check both platforms and, on pull requests, coverage
+        shell: bash
         env:
-          TYPESCRIPT: ${{ needs.typescript.result }}
-          COVERAGE: ${{ needs.coverage.result }}
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
         run: |
-          echo "::error::CI did not pass — typescript=${TYPESCRIPT} coverage=${COVERAGE}"
-          exit 1
+          if ! jq -e --arg event "$EVENT" '
+            def passed: .result == "success" and .outputs.ran == "true";
+            (.["typescript-macos"] | passed) and
+            (.["typescript-windows"] | passed) and
+            ($event != "pull_request" or .coverage.result == "success")
+          ' <<< "$NEEDS" > /dev/null; then
+            echo "::error::CI did not pass — $(jq -c . <<< "$NEEDS")"
+            exit 1
+          fi
