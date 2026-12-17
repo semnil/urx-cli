@@ -5,11 +5,12 @@ name: Release
 # disk image and recovery ZIP, signed with a Developer ID identity and the
 # image notarized and stapled. The draft is left for a person to review and
 # publish. What makes a run a release is the ref, not the event: a dispatch
-# on a release tag is that tag's release as its push is, which is how a tag
-# whose run failed is built again (once any draft it left is deleted). A
-# dispatch on a branch is a packaging check: it builds the same files as job
-# artifacts, signs them when the signing secrets are set and ad hoc when none
-# is, and creates nothing.
+# on a release tag is that tag's release as its push is, which is how
+# tag-release.yml starts the release of the tag it makes, and how a tag whose
+# run failed is built again (once any draft it left is deleted). A dispatch on
+# a branch is a packaging check: it builds the same files as job artifacts,
+# signs them ad hoc, since the signing secrets are kept in the `release`
+# environment, which only a `v*` tag's run can read, and creates nothing.
 #
 # What a release tag is, `v` and the root package.json's version, is decided
 # by scripts/release-tag.mjs, which check-tag runs at the tag. The glob below
@@ -108,14 +109,18 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   # Whether the macOS files are signed with a Developer ID identity. The five
-  # secrets of the certificate and the notarization are all set, or none is:
-  # a release tag requires them, since a release's macOS files are signed and
-  # notarized (K41), and a branch dispatch without them signs ad hoc.
+  # secrets of the certificate and the notarization, in the `release`
+  # environment, are all set, or none is: a release tag requires them, since a
+  # release's macOS files are signed and notarized (K41), and a branch dispatch,
+  # which reads no environment, signs ad hoc.
   # MACOS_SIGNING_IDENTITY, beside them, names the certificate's identity to
   # sign with; without it scripts/signing-keychain.sh takes the certificate's
   # one Developer ID Application identity. This job runs nothing but the check.
   signing-material:
     runs-on: ubuntu-latest
+    # The signing material is kept in the `release` environment, whose deployment rule admits
+    # `v*` tags alone; a run on a branch names no environment and has no material to read.
+    environment: ${{ github.ref_type == 'tag' && 'release' || '' }}
     timeout-minutes: 5
     outputs:
       signed: ${{ steps.material.outputs.signed }}
@@ -259,6 +264,7 @@ jobs:
   macos-sign-programs:
     needs: [signing-material, macos-compile]
     runs-on: macos-latest
+    environment: ${{ github.ref_type == 'tag' && 'release' || '' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -349,6 +355,7 @@ jobs:
   macos-sign-installer:
     needs: [signing-material, macos-package]
     runs-on: macos-latest
+    environment: ${{ github.ref_type == 'tag' && 'release' || '' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -432,6 +439,7 @@ jobs:
   macos-sign-image:
     needs: [signing-material, macos-sign-installer, macos-distribute]
     runs-on: macos-latest
+    environment: ${{ github.ref_type == 'tag' && 'release' || '' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
