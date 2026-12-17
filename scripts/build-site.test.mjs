@@ -49,6 +49,17 @@ describe("the command reference", () => {
     }
   });
 
+  it.each(["", "ja/"])("writes urx in a heading and a usage line only where a command runs in a shell (%s)", (folder) => {
+    for (const [word, members] of Map.groupBy(COMMANDS, (command) => command.path[0])) {
+      const html = pages.get(`${folder}${word}.html`);
+      const shell = members.filter((command) => command.modes.includes("one-shot"));
+      const name = shell.length > 0 ? `urx ${word}` : word;
+      expect(html).toContain(`<h1><code>${name}</code></h1>`);
+      expect(html).toContain(`<title>${name} - `);
+      expect(html.match(/<pre><code><span>urx /g) ?? [], word).toHaveLength(shell.length);
+    }
+  });
+
   it("links each page to the same page in the other language", () => {
     for (const [name, html] of pages) {
       const [, href] = /<a href="([^"]+)" lang=/.exec(html);

@@ -32,7 +32,7 @@ const WORDS = {
     title: "urx command reference",
     lead: "Every command of <code>urx</code>, which operates a connected YAMAHA URX22, URX44 or URX44V from a terminal or a script. These pages are generated from the command's own help.",
     reading: [
-      "The usage lines are written for a shell. In the console (<code>urx console</code>) and in a command file (<code>urx run &lt;file&gt;</code>) the same command is written without <code>urx</code>.",
+      "The usage lines are written for a shell. In the console (<code>urx console</code>) and in a command file (<code>urx run &lt;file&gt;</code>) the same command is written without <code>urx</code>. A command that runs only in the console is shown as it is written there.",
       "<code>&lt;value&gt;</code> stands for a value you give. An argument in <code>[ ]</code> can be left out.",
       "<code>urx &lt;command&gt; --help</code> prints the same description of the installed version.",
     ],
@@ -57,7 +57,7 @@ const WORDS = {
     title: "urx コマンドリファレンス",
     lead: "<code>urx</code> の全てのコマンドです。<code>urx</code> は、つないだ YAMAHA URX22, URX44, URX44V をターミナルやスクリプトから操作します。このページは、コマンド自身のヘルプから生成しています。",
     reading: [
-      "使い方の行は、シェルでの書き方です。コンソール (<code>urx console</code>) とコマンドファイル (<code>urx run &lt;file&gt;</code>) では、同じコマンドを <code>urx</code> を付けずに書きます。",
+      "使い方の行は、シェルでの書き方です。コンソール (<code>urx console</code>) とコマンドファイル (<code>urx run &lt;file&gt;</code>) では、同じコマンドを <code>urx</code> を付けずに書きます。コンソールでだけ実行できるコマンドは、コンソールでの書き方で載せています。",
       "<code>&lt;value&gt;</code> は、自分で決めて書く値を表します。<code>[ ]</code> で囲んだ引数は省けます。",
       "<code>urx &lt;command&gt; --help</code> は、インストールした版の同じ説明を英語で表示します。",
     ],
@@ -235,8 +235,10 @@ ${topics.map(({ id, path }) => `<li><a href="#${id}"><code>${path.slice(1).join(
 </ul>
 </nav>
 `;
-      page(`${word}.html`, `urx ${word} - ${words.title}`, `<p><a href="index.html">${words.all}</a></p>
-<h1><code>urx ${word}</code></h1>
+      // As its usage lines are written: without `urx` where no command of the page runs in a shell.
+      const name = members.some((command) => command.modes.includes("one-shot")) ? `urx ${word}` : word;
+      page(`${word}.html`, `${name} - ${words.title}`, `<p><a href="index.html">${words.all}</a></p>
+<h1><code>${name}</code></h1>
 ${contents}${sections.join("\n")}`);
     }
   }
