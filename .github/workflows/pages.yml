@@ -1,0 +1,63 @@
+name: Pages
+
+# Publishes the command reference (scripts/build-site.mjs) to GitHub Pages at
+# https://urx-cli-doc.semnil.com/, when a person publishes a release and on a
+# dispatch. The pages describe the ref the run is on: a release tag as that
+# release, and a dispatch on a branch as a development build at its commit. A
+# dispatch on `main` therefore replaces a release's pages until the next
+# release, or a dispatch on that release's tag.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  # Runs the repository's code, and holds nothing it could publish with.
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        timeout-minutes: 5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        timeout-minutes: 5
+        with:
+          node-version-file: .node-version
+      - run: pnpm install --frozen-lockfile
+        timeout-minutes: 5
+      - run: pnpm build
+      - id: site
+        shell: bash
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: node scripts/build-site.mjs ${TAG:+--release "$TAG"}
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        timeout-minutes: 5
+        with:
+          path: dist-site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

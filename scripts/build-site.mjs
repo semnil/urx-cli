@@ -1,0 +1,292 @@
+// The command reference, as static pages: every command of the command table,
+// in English and in Japanese, with the words its `--help` prints. It reads the
+// built command in dist/ (run `pnpm build` first) and site/, and writes
+// dist-site/. It stops when anything is at dist-site/, when a text has no
+// Japanese in site/ja.json, and when site/ja.json holds an entry no text uses.
+//
+//   index.html       every command, with a filter
+//   <word>.html      the commands that start with <word>
+//   ja/              the same pages in Japanese
+//   style.css, filter.js
+//
+// Usage: node scripts/build-site.mjs [--release v<version>]
+//        --release names the release the pages are for; its version must be
+//        the built command's. Without it they name the commit they come from.
+
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { requireNoOutput } from "./release-build.mjs";
+import { releaseTagProblem } from "./release-tag.mjs";
+import { sentencesOf, translator } from "./site-ja.mjs";
+
+export const SITE = "https://urx-cli-doc.semnil.com/";
+const REPOSITORY = "https://github.com/semnil/urx-cli";
+const VERBS = ["get", "set", "watch"];
+const LANGUAGES = ["en", "ja"];
+const folderOf = (language) => (language === "en" ? "" : "ja/");
+
+const WORDS = {
+  en: {
+    name: "English",
+    title: "urx command reference",
+    lead: "Every command of <code>urx</code>, which operates a connected YAMAHA URX22, URX44 or URX44V from a terminal or a script. These pages are generated from the command's own help.",
+    reading: [
+      "The usage lines are written for a shell. In the console (<code>urx console</code>) and in a command file (<code>urx run &lt;file&gt;</code>) the same command is written without <code>urx</code>.",
+      "<code>&lt;value&gt;</code> stands for a value you give. An argument in <code>[ ]</code> can be left out.",
+      "<code>urx &lt;command&gt; --help</code> prints the same description of the installed version.",
+    ],
+    filter: "Filter commands",
+    hint: "Words of a command or its description",
+    count: "{n} of {total} commands",
+    none: "No command matches.",
+    all: "All commands",
+    onThisPage: "On this page",
+    argument: "Argument",
+    description: "Description",
+    required: "required",
+    runsIn: "Runs in: ",
+    only: (places) => `${places} only`,
+    places: { "one-shot": "shell", console: "console", "command-file": "command file" },
+    development: (version, commit) => `Development build toward ${version}, at commit ${commit}`,
+    disclaimer: "urx-cli is not a Yamaha product. It controls the hardware with a protocol determined by independent analysis and is provided without warranty.",
+    source: "Source and downloads",
+  },
+  ja: {
+    name: "日本語",
+    title: "urx コマンドリファレンス",
+    lead: "<code>urx</code> の全てのコマンドです。<code>urx</code> は、つないだ YAMAHA URX22, URX44, URX44V をターミナルやスクリプトから操作します。このページは、コマンド自身のヘルプから生成しています。",
+    reading: [
+      "使い方の行は、シェルでの書き方です。コンソール (<code>urx console</code>) とコマンドファイル (<code>urx run &lt;file&gt;</code>) では、同じコマンドを <code>urx</code> を付けずに書きます。",
+      "<code>&lt;value&gt;</code> は、自分で決めて書く値を表します。<code>[ ]</code> で囲んだ引数は省けます。",
+      "<code>urx &lt;command&gt; --help</code> は、インストールした版の同じ説明を英語で表示します。",
+    ],
+    filter: "コマンドを絞り込む",
+    hint: "コマンドや説明に含まれる語",
+    count: "{total} 件中 {n} 件",
+    none: "当てはまるコマンドはありません。",
+    all: "全てのコマンド",
+    onThisPage: "このページの内容",
+    argument: "引数",
+    description: "説明",
+    required: "必須",
+    runsIn: "実行できる場所: ",
+    only: (places) => `${places}だけ`,
+    places: { "one-shot": "シェル", console: "コンソール", "command-file": "コマンドファイル" },
+    development: (version, commit) => `${version} に向けた開発中の版 (コミット ${commit})`,
+    disclaimer: "urx-cli は Yamaha の製品ではありません。独自の解析で調べた通信の手順で機器を操作し、無保証で提供しています。",
+    source: "ソースとダウンロード",
+  },
+};
+
+const escaped = (text) => text.replace(/[&<>"]/g, (character) => `&#${character.charCodeAt(0)};`);
+/** A help text as HTML: what it puts between backticks is code. */
+const prose = (text) => escaped(text).replace(/`([^`]+)`/g, "<code>$1</code>");
+/** A list for a description of many sentences, such as one with a range for each parameter. */
+const described = (sentences, between) =>
+  sentences.length <= 5 ? prose(sentences.join(between)) : `<ul>\n${sentences.map((sentence) => `<li>${prose(sentence)}</li>`).join("\n")}\n</ul>`;
+/** A usage line whose arguments are each kept on one line where they fit. */
+const usage = (line) => line.split(/ (?=\[?--)/).map((part) => `<span>${escaped(part)}</span>`).join(" ");
+const places = (modes, words) => modes.map((mode) => words.places[mode]).join(", ");
+
+/** The commands on one setting: those whose paths differ only in a final get, set or watch. */
+function topicsOf(commands) {
+  const topics = new Map();
+  for (const command of commands) {
+    const verb = VERBS.includes(command.path.at(-1)) ? command.path.at(-1) : undefined;
+    const path = verb === undefined ? command.path : command.path.slice(0, -1);
+    const id = path.join("-");
+    if (!topics.has(id)) topics.set(id, { id, path, members: [] });
+    topics.get(id).members.push({ command, verb, id: command.path.join("-") });
+  }
+  return [...topics.values()];
+}
+
+/** The rows several commands share, each once, with the verbs of the commands that have it. */
+function merged(members, rowsOf) {
+  const rows = new Map();
+  for (const member of members) {
+    for (const row of rowsOf(member.command)) {
+      const key = JSON.stringify(row);
+      if (!rows.has(key)) rows.set(key, { ...row, verbs: [] });
+      rows.get(key).verbs.push(member.verb);
+    }
+  }
+  return [...rows.values()].map((row) => ({ ...row, verbs: row.verbs.length === members.length ? [] : row.verbs }));
+}
+
+/**
+ * The pages, as a map from a path to its text. `version`, `commit` and
+ * `released` name the build they describe, and `reading` is `readingOf` the
+ * command's modules. Refuses a text without a translation and a translation
+ * without a text.
+ */
+export function renderSite({ commands, reading: { usageOf, written, parametersOf }, japanese, version, commit, released = false }) {
+  const translate = translator(japanese);
+  // Each language's sentences, and what goes between them.
+  const says = {
+    en: { between: " ", summary: (text) => sentencesOf(`${text}.`), text: sentencesOf },
+    ja: { between: "", summary: translate.summary, text: (text, command) => translate.text(text, parametersOf(command)) },
+  };
+  const rowsOf = (command) => [
+    ...(command.positional === undefined ? [] : [{ left: command.positional.name, required: true, description: command.positional.description }]),
+    ...command.arguments.map((argument) => ({
+      left: written(argument),
+      required: argument.required === true,
+      description: argument.description,
+      // Only where the command also runs in a mode that does not take the argument.
+      modes: command.modes.every((mode) => argument.modes?.includes(mode) ?? true) ? undefined : argument.modes,
+    })),
+  ];
+  const groups = Map.groupBy(commands, (command) => command.path[0]);
+  const pages = new Map();
+
+  for (const language of LANGUAGES) {
+    const words = WORDS[language];
+    const { between, summary, text } = says[language];
+    const summed = (command) => prose(summary(command.summary).join(between));
+    const root = language === "en" ? "" : "../";
+
+    const page = (file, title, main, script = "") => {
+      const address = (each) => `${SITE}${folderOf(each)}${file === "index.html" ? "" : file}`;
+      const other = LANGUAGES.find((candidate) => candidate !== language);
+      pages.set(`${folderOf(language)}${file}`, `<!doctype html>
+<html lang="${language}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'">
+<title>${escaped(title)}</title>
+<link rel="canonical" href="${address(language)}">
+${LANGUAGES.map((each) => `<link rel="alternate" hreflang="${each}" href="${address(each)}">`).join("\n")}
+<link rel="stylesheet" href="${root}style.css">${script}
+</head>
+<body>
+<header>
+<a href="index.html">${words.title}</a>
+<a href="${other === "en" ? "../" : "ja/"}${file}" lang="${other}" hreflang="${other}">${WORDS[other].name}</a>
+</header>
+<main>
+${main}
+</main>
+<footer>
+<p>${escaped(released ? `urx ${version}` : words.development(version, commit.slice(0, 12)))} · <a href="${REPOSITORY}">${words.source}</a></p>
+<p>${words.disclaimer}</p>
+</footer>
+</body>
+</html>
+`);
+    };
+
+    const lists = [...groups].map(([word, members]) => {
+      const rows = members.map((command) =>
+        `<li><a href="${word}.html#${command.path.join("-")}"><code>${command.path.join(" ")}</code></a> <span>${summed(command)}</span></li>`);
+      return `<section>\n<h2><a href="${word}.html"><code>${word}</code></a></h2>\n<ul class="commands">\n${rows.join("\n")}\n</ul>\n</section>`;
+    });
+    page("index.html", words.title, `<h1>${words.title}</h1>
+<p>${words.lead}</p>
+<ul>
+${words.reading.map((line) => `<li>${line}</li>`).join("\n")}
+</ul>
+<nav aria-label="${words.all}">
+<ul class="links">
+${[...groups.keys()].map((word) => `<li><a href="${word}.html"><code>${word}</code></a></li>`).join("\n")}
+</ul>
+</nav>
+<div id="filter" hidden>
+<label for="words">${words.filter}</label>
+<input id="words" type="search" placeholder="${words.hint}" autocomplete="off" spellcheck="false">
+<p id="count" role="status" data-count="${words.count}" data-none="${words.none}"></p>
+</div>
+${lists.join("\n")}`, `\n<script src="${root}filter.js" defer></script>`);
+
+    for (const [word, members] of groups) {
+      const topics = topicsOf(members);
+      const sections = topics.map((topic) => {
+        const describe = topic.members.map(({ command, id }) => `<div class="command"${id === topic.id ? "" : ` id="${id}"`}>
+<pre><code>${usage(usageOf(command))}</code></pre>
+<p>${summed(command)}</p>
+</div>`);
+        const label = (verbs) => (verbs.length === 0 ? "" : ` <span class="verbs">${verbs.join(", ")}</span>`);
+        const runs = merged(topic.members, (command) => [{ modes: command.modes }])
+          .map(({ modes, verbs }) => `<p class="modes">${words.runsIn}${places(modes, words)}${label(verbs)}</p>`);
+        const notes = merged(topic.members, (command) => (command.notes ?? []).map((note) => ({ note: text(note, command).join(between) })))
+          .map(({ note, verbs }) => `<p>${prose(note)}${label(verbs)}</p>`);
+        const rows = merged(topic.members, (command) => rowsOf(command).map((row) => ({ ...row, description: text(row.description, command) })))
+          .map(({ left, required, description, modes, verbs }) => {
+            const marks = [...(required ? [words.required] : []), ...(modes === undefined ? [] : [words.only(places(modes, words))])];
+            const mark = marks.map((each) => ` <span class="mark">${each}</span>`).join("");
+            return `<tr><th scope="row"><code>${escaped(left)}</code>${mark}${label(verbs)}</th><td>${described(description, between)}</td></tr>`;
+          });
+        const table = rows.length === 0 ? [] : [`<table>
+<thead><tr><th scope="col">${words.argument}</th><th scope="col">${words.description}</th></tr></thead>
+<tbody>
+${rows.join("\n")}
+</tbody>
+</table>`];
+        return `<section id="${topic.id}">
+<h2><a href="#${topic.id}"><code>${topic.path.join(" ")}</code></a></h2>
+${[...describe, ...runs, ...notes, ...table].join("\n")}
+</section>`;
+      });
+      const contents = topics.length === 1 ? "" : `<nav aria-label="${words.onThisPage}">
+<ul class="links">
+${topics.map(({ id, path }) => `<li><a href="#${id}"><code>${path.slice(1).join(" ")}</code></a></li>`).join("\n")}
+</ul>
+</nav>
+`;
+      page(`${word}.html`, `urx ${word} - ${words.title}`, `<p><a href="index.html">${words.all}</a></p>
+<h1><code>urx ${word}</code></h1>
+${contents}${sections.join("\n")}`);
+    }
+  }
+
+  if (translate.missing.size > 0) throw new Error(`no Japanese in site/ja.json for:\n${[...translate.missing].map((text) => `  ${text}`).join("\n")}`);
+  const unused = translate.unused();
+  if (unused.length > 0) throw new Error(`no command's help has these entries of site/ja.json:\n${unused.map((text) => `  ${text}`).join("\n")}`);
+  return pages;
+}
+
+/** What the pages take from the command's own modules: its help's notation, and the names a `--parameter` takes. */
+export function readingOf({ usageLine, written }, { settingCommandOf }, { fxRuleOfSetting, insertRuleOfSetting }) {
+  const parametersOf = ({ path }) => {
+    const setting = settingCommandOf(path)?.binding.setting;
+    const rule = setting === undefined ? undefined : (fxRuleOfSetting(setting) ?? insertRuleOfSetting(setting));
+    return new Set(Object.values(rule?.effects ?? {}).flatMap(({ parameters }) => Object.keys(parameters)));
+  };
+  return { usageOf: (command) => usageLine(command, command.modes[0]), written, parametersOf };
+}
+
+/** Whether `--release` names the release of the built command; refuses another tag. */
+export function isRelease(args, version) {
+  if (args.length === 0) return false;
+  const [option, tag] = args;
+  if (args.length !== 2 || option !== "--release") throw new Error("usage: node scripts/build-site.mjs [--release v<version>]");
+  const problem = releaseTagProblem(tag, version);
+  if (problem !== null) throw new Error(problem);
+  return true;
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const output = join(root, "dist-site");
+  requireNoOutput(output, "site build");
+  const { COMMANDS } = await import("../dist/cli/commands.js");
+  const reading = readingOf(await import("../dist/cli/help.js"), await import("../dist/cli/settings.js"), await import("../dist/values.js"));
+  const { BUILD_INFO } = await import("../dist/build-info.js");
+  const read = (name) => readFileSync(join(root, "site", name), "utf8");
+  const pages = renderSite({
+    commands: COMMANDS,
+    reading,
+    japanese: JSON.parse(read("ja.json")),
+    version: BUILD_INFO.appVersion,
+    commit: BUILD_INFO.appCommit,
+    released: isRelease(process.argv.slice(2), BUILD_INFO.appVersion),
+  });
+  for (const name of ["style.css", "filter.js"]) pages.set(name, read(name));
+  for (const [path, text] of pages) {
+    mkdirSync(dirname(join(output, path)), { recursive: true });
+    writeFileSync(join(output, path), text);
+  }
+  process.stdout.write(`${output}: ${pages.size} files\n`);
+}
