@@ -1,32 +1,55 @@
 name: Pages
 
 # Publishes the command reference (scripts/build-site.mjs) to GitHub Pages at
-# https://urx-cli-doc.semnil.com/, when a person publishes a release and on a
-# dispatch. The pages describe the ref the run is on: a release tag as that
-# release, and a dispatch on a branch as a development build at its commit. A
-# dispatch on `main` therefore replaces a release's pages until the next
-# release, or a dispatch on that release's tag.
+# https://urx-cli-doc.semnil.com/. A dispatch on `main` publishes the pages of
+# the release tag it is given, or without one those of a development build at
+# main's commit, which stay until the next release or a dispatch with that
+# release's tag. A release that a person publishes starts that dispatch with
+# its tag.
+#
+# Every deployment is of a run on `main`. GitHub Pages reports a deployment of
+# a tag's run as a success, and goes on serving the previous pages, when the
+# tag's commit has been deployed before.
 on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: The release tag whose pages to publish; empty for main's own commit
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: pages
+  group: pages-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
+  # A dispatch made with GITHUB_TOKEN starts a run, unlike its other events.
+  release:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # dispatch this workflow
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main --raw-field "tag=$TAG"
+
   # Runs the repository's code, and holds nothing it could publish with.
   build:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
         with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
           submodules: true
           persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -41,7 +64,7 @@ jobs:
       - id: site
         shell: bash
         env:
-          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          TAG: ${{ inputs.tag }}
         run: node scripts/build-site.mjs ${TAG:+--release "$TAG"}
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         timeout-minutes: 5
