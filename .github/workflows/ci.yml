@@ -44,6 +44,8 @@ jobs:
       - run: pnpm version:check
       - run: pnpm typecheck
       - run: pnpm build
+      # The command reference pages.yml publishes: every help text has its Japanese.
+      - run: pnpm build:site
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
         timeout-minutes: 10

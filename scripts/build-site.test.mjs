@@ -1,0 +1,153 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import { COMMANDS } from "../src/cli/commands.ts";
+import * as help from "../src/cli/help.ts";
+import * as settings from "../src/cli/settings.ts";
+import * as values from "../src/values.ts";
+import { isRelease, readingOf, renderSite, SITE } from "./build-site.mjs";
+import { translator } from "./site-ja.mjs";
+
+const japanese = JSON.parse(readFileSync(new URL("../site/ja.json", import.meta.url), "utf8"));
+const reading = readingOf(help, settings, values);
+const build = { reading, japanese, version: "1.2.3", commit: "0123456789abcdef0123456789abcdef01234567" };
+/** One command that needs none of the recorded Japanese, for the pages' own behaviour. */
+const command = (more) => ({ path: ["thing", "get"], summary: "Read it", modes: ["console"], arguments: [], ...more });
+const site = (commands, sentences = { it: "それ" }, more = {}) => renderSite({ ...build, ...more, commands, japanese: { sentences, patterns: [] } });
+const idsOf = (html) => [...html.matchAll(/ id="([^"]+)"/g)].map(([, id]) => id);
+/** What a page shows: the text between its tags. */
+const shownBy = (html) => html.split(/<[^>]+>/).join("").replace(/&#(\d+);/g, (_, code) => String.fromCharCode(code));
+/** The texts of a command's help, its summary apart. */
+const textsOf = ({ notes = [], positional, arguments: given }) => [...notes, ...(positional === undefined ? [] : [positional.description]), ...given.map(({ description }) => description)];
+
+describe("the command reference", () => {
+  // Rendering refuses a help text without Japanese and an entry of site/ja.json no help text uses.
+  const pages = renderSite({ ...build, commands: COMMANDS });
+
+  it("has, in both languages, an index and a page for each first word", () => {
+    const words = [...new Set(COMMANDS.map(({ path }) => path[0]))];
+    const names = ["index.html", ...words.map((word) => `${word}.html`)];
+    expect([...pages.keys()].sort()).toEqual([...names, ...names.map((name) => `ja/${name}`)].sort());
+  });
+
+  it.each(["", "ja/"])("links every command from the index, and shows its usage line (%s)", (folder) => {
+    const index = pages.get(`${folder}index.html`);
+    for (const { path } of COMMANDS) expect(index).toContain(`href="${path[0]}.html#${path.join("-")}"`);
+    const lines = new Set([...pages].filter(([name]) => name.startsWith("ja/") === (folder !== "")).flatMap(([, html]) => shownBy(html).split("\n")));
+    expect(COMMANDS.map(reading.usageOf).filter((usage) => !lines.has(usage))).toEqual([]);
+  });
+
+  it("has no repeated anchor and no link to a page or an anchor that is not there", () => {
+    const ids = new Map([...pages].map(([name, html]) => [name, idsOf(html)]));
+    for (const [name, html] of pages) {
+      expect(new Set(ids.get(name)).size, name).toBe(ids.get(name).length);
+      for (const [, href] of html.matchAll(/<a href="([^"]+)"/g)) {
+        if (href.startsWith("https://")) continue;
+        const { pathname, hash } = new URL(href, `${SITE}${name}`);
+        const anchors = ids.get(pathname.slice(1));
+        expect(anchors, `${name}: ${href}`).toBeDefined();
+        if (hash !== "") expect(anchors.includes(hash.slice(1)), `${name}: ${href}`).toBe(true);
+      }
+    }
+  });
+
+  it.each(["", "ja/"])("writes urx in a heading and a usage line only where a command runs in a shell (%s)", (folder) => {
+    for (const [word, members] of Map.groupBy(COMMANDS, (command) => command.path[0])) {
+      const html = pages.get(`${folder}${word}.html`);
+      const shell = members.filter((command) => command.modes.includes("one-shot"));
+      const name = shell.length > 0 ? `urx ${word}` : word;
+      expect(html).toContain(`<h1><code>${name}</code></h1>`);
+      expect(html).toContain(`<title>${name} - `);
+      expect(html.match(/<pre><code><span>urx /g) ?? [], word).toHaveLength(shell.length);
+    }
+  });
+
+  it("links each page to the same page in the other language", () => {
+    for (const [name, html] of pages) {
+      const [, href] = /<a href="([^"]+)" lang=/.exec(html);
+      const counterpart = name.startsWith("ja/") ? name.slice("ja/".length) : `ja/${name}`;
+      expect(new URL(href, `${SITE}${name}`).href, name).toBe(`${SITE}${counterpart}`);
+    }
+  });
+
+  it("holds every text of every command's help in English", () => {
+    const shown = new Map([...pages].map(([name, html]) => [name, shownBy(html).replace(/\s+/g, " ")]));
+    const absent = COMMANDS.flatMap((each) => textsOf(each).filter((text) => !shown.get(`${each.path[0]}.html`).includes(text.replaceAll("`", ""))));
+    expect(absent).toEqual([]);
+  });
+});
+
+describe("the Japanese of the help texts", () => {
+  const { text, summary } = translator(japanese);
+  const pairs = COMMANDS.flatMap((each) => [
+    [each.summary, summary(each.summary).join("")],
+    ...textsOf(each).map((english) => [english, text(english, reading.parametersOf(each)).join("")]),
+  ]);
+
+  it("keeps every number", () => {
+    const numbers = (value) => new Set(value.match(/\d+(?:\.\d+)?/g));
+    expect(pairs.filter(([english, translated]) => !numbers(english).isSubsetOf(numbers(translated)))).toEqual([]);
+  });
+
+  it("leaves no English sentence", () => {
+    expect(pairs.filter(([, translated]) => /\b(?:the|is|of|from|with|which|its)\b/.test(translated.replace(/`[^`]*`/g, "")))).toEqual([]);
+  });
+
+  it("reads a list of names as a list, and a name before its values as a name", () => {
+    const names = new Set(["gate", "output", "mod-depth"]);
+    expect(text("gate, output, mod-depth for clean; gate, on or off", names)).toEqual(["clean では gate, output, mod-depth。", "gate は on か off。"]);
+    expect(text("clean, crunch or lead", names)).toEqual(["clean, crunch, lead のどれか"]);
+    expect(text("output, a value from -84.2 dB to 0 dB, set to the nearest of its 127 steps (a tie goes to the lower value), or -inf", names)).toEqual([
+      "output は -84.2 dB から 0 dB までの値 (127 段階のうち最も近い値にする。真ん中なら小さいほう)、または -inf",
+    ]);
+  });
+
+  it("knows the parameter names of every command that takes a `--parameter`", () => {
+    for (const each of COMMANDS) {
+      const names = reading.parametersOf(each);
+      const takes = each.arguments.some(({ name }) => name === "parameter");
+      expect(names.size > 0, each.path.join(" ")).toBe(takes);
+    }
+  });
+});
+
+describe("a page", () => {
+  it("shows what a help text holds as text, and its backticks as code", () => {
+    const pages = site([command({ notes: ['Use `a <b>` & "c".'] })], { it: "それ", 'Use `a <b>` & "c"': '`a <b>` & "c" を使う' });
+    for (const name of ["thing.html", "ja/thing.html"]) expect(pages.get(name)).toContain("<code>a &#60;b&#62;</code> &#38; &#34;c&#34;");
+  });
+
+  it("names the commands an argument belongs to when the others do not take it", () => {
+    const argument = { name: "json", kind: "flag", description: "It" };
+    const html = site([command({ arguments: [argument] }), command({ path: ["thing", "set"], summary: "Write it" })]).get("thing.html");
+    expect(html).toContain('<code>--json</code> <span class="verbs">get</span>');
+  });
+
+  it("names where an argument is taken only when its command also runs elsewhere", () => {
+    const argument = { name: "json", kind: "flag", description: "It", modes: ["one-shot"] };
+    const marked = (modes) => site([command({ modes, arguments: [argument] })]).get("thing.html").includes("shell only");
+    expect(marked(["one-shot"])).toBe(false);
+    expect(marked(["one-shot", "console"])).toBe(true);
+  });
+
+  it("names the commit it is built from, or the release it is given", () => {
+    expect(site([command()]).get("index.html")).toContain("Development build toward 1.2.3, at commit 0123456789ab ·");
+    for (const [name, html] of site([command()], undefined, { released: true })) expect(html, name).toContain("<p>urx 1.2.3 ·");
+  });
+});
+
+describe("the site build", () => {
+  it("refuses a help text that has no Japanese", () => {
+    expect(() => site([command({ notes: ["New text."] })])).toThrow("no Japanese in site/ja.json for:\n  New text");
+  });
+
+  it("refuses an entry no help text uses", () => {
+    expect(() => site([command()], { it: "それ", gone: "無い" })).toThrow("no command's help has these entries of site/ja.json:\n  gone");
+  });
+
+  it("takes the release of the built command only", () => {
+    expect(isRelease([], "1.2.3")).toBe(false);
+    expect(isRelease(["--release", "v1.2.3"], "1.2.3")).toBe(true);
+    expect(() => isRelease(["--release", "v1.2.4"], "1.2.3")).toThrow("v1.2.4 is not a release tag of this commit");
+    for (const args of [["--release"], ["v1.2.3"], ["--release", "v1.2.3", "more"]]) expect(() => isRelease(args, "1.2.3")).toThrow("usage:");
+  });
+});

@@ -23,7 +23,8 @@
     "version:write": "node scripts/version.mjs --write",
     "build:release": "node scripts/release-build.mjs",
     "build:common": "tsc -p vendor/urx-device/packages/control/tsconfig.json",
-    "build:bundle": "node scripts/build-bundle.mjs"
+    "build:bundle": "node scripts/build-bundle.mjs",
+    "build:site": "node scripts/build-site.mjs"
   },
   "dependencies": {
     "@urx/device-control": "workspace:*"

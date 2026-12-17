@@ -7,6 +7,8 @@
 
 `urx` コマンド。つないだ YAMAHA URX22・URX44・URX44V を、端末やスクリプトから操作し、今の状態を調べる。機器の定義と Device Center との通信は [urx-device](https://github.com/semnil/urx-device) のものを使い、`vendor/urx-device` に固定した Git サブモジュール (別のリポジトリの特定のコミットを取り込む仕組み) として取り込む。
 
+全てのコマンドと引数の説明は、[コマンドリファレンス](https://urx-cli-doc.semnil.com/ja/)と `urx <command> --help` (英語) にある。
+
 **状態:** `0.1.0` に向けた初期の開発中。コマンドはヘルプと版を表示し、オンラインの機器を一覧にする (`urx device list`)。ここまでに対応した物理入力・入力元のゲイン・チャンネル・センド・バス・エフェクト・出力・オシレーター・機器全体・ノブの割り当て・シーン・録音の設定は、1 件ずつ読み書きでき (`get` と、`--dry-run` も使える `set`)、1 件ずつ見張れる (`watch`。今の値を表示し、そのあと変わるたびに表示する。Ctrl+C で終わる)。機器のメーターも見張れる (`meter level watch`・`meter reduction watch`)。`urx settings apply <ファイル>` は、設定ファイル (`.urxf`) の CURRENT の設定を、接続した機器に書き込む。ファイル全体を確かめ、全ての書き込みの計画を立ててから、最初の書き込みを送る (`--dry-run` で書き込みを送らずに確かめられる)。`urx run <ファイル>` は、`get`・`set`・`settings apply` の行を並べたコマンドファイルを、ファイル全体を先に確かめてから、1 つの接続で上から順に実行する (`--dry-run` で書き込みを送らずに確かめられる)。`urx self-test` は、接続した機器の各設定を別の値に書いてから元の値に書き戻し、読み取った値を報告する (`--dry-run` で書き込まずに読み取りと計画だけを行う)。+48V・オシレーター・サンプリングレート・Follow USB・Auto Power OFF は書かない。書いた値が読み戻せても、そのアドレスが値を保てることを示すだけで、設定が機器の上で何をするかは示さない。`urx console` は 1 台の機器との対話のセッションを開く。同じコマンドを 1 つの接続で 1 つずつ実行でき、`device current`・機器を切り替える `device use --id <ID>`・`exit` も使える。入力と標準エラー出力に端末が要る。そのセッションの間のコマンドの履歴 (上下の矢印キー) と、コマンドの語・引数の名前・決まった選択肢の Tab での補完が使える。
 
 ## 配置
@@ -22,6 +24,7 @@
 | `vendor/urx-device` | 共通ライブラリ。このリポジトリが取り込んだコミットのもの |
 | `scripts` | リポジトリの道具: `build-inputs.mjs` はビルドの入力を確かめ、`build-info.mjs` は版とコミットをビルドに埋め込み、`build-native.mjs` はアドオンを組み立て、`version.mjs` は CLI の版の写しをそろえる |
 | `test` | 結合テスト。組み立てたコマンドとアドオンを通し、手元で応答する Device Center の代わりを相手にする |
+| `site` | コマンドリファレンスの日本語の文・見た目・絞り込み。ページは `scripts/build-site.mjs` が作る |
 | `notices` | パッケージにライセンスの文が無い第三者のクレートのために、このリポジトリが記録したライセンスの文 |
 | `build-inputs.json` | ビルドに使う Node・pnpm・Rust・Inno Setup の正確な版と、Node のアーカイブと Inno Setup のインストーラのハッシュ |
 
@@ -42,6 +45,8 @@ pnpm test
 ```
 
 `pnpm test` は、`pnpm build:native` が `dist/native` に組み立てたアドオンを読み込む。`pnpm build:release` は、作業ツリーではなくコミット済みのソースから両方を `dist-release` に組み立てる。このとき、プログラムに入る他者の Rust の部品のライセンスを `dist-release/notices/rust-crates.txt` に書き、インストールする一式はそれを `notices/` に収める。`pnpm build:bundle --node-archive <path>` は、その `dist-release` と Node の公式アーカイブから、インストールする一式を `dist-bundle` に組み立てる。アーカイブは `build-inputs.json` のハッシュと照らし、何もダウンロードしない。Windows では、`node scripts/build-windows-installer.mjs --iscc <ISCC.exe のパス>` が、`build-inputs.json` に記録した版の Inno Setup で、`dist-bundle` からインストーラを `dist-installer` に組み立てる。macOS では、`node scripts/build-macos-installer.mjs` が、インストーラ一式を `dist-installer` に書く。中身は、コミット済みのソースから `dist-bundle` のリリースマニフェスト向けに組み立てた `urx-install` と、その隣の `urx-cli` に置いた一式の写しと、`urx-install` とそのリリースマニフェストを記録した `installer.json` である。続けて `node scripts/build-macos-distribution.mjs` が、その一式を記録と照らしてから、リリースの macOS 向けのファイルを `dist-macos` に作る。インストーラ一式を収めた読み取り専用のディスクイメージ `urx-cli-<version>-macos-arm64.dmg` と、削除ツール `urx-uninstall` をライセンス表記と一緒に収めた復旧用の ZIP `urx-cli-<version>-macos-arm64-recovery.zip` である。復旧用の ZIP は、インストールした側の削除ツールが無くなったときに、インストールを削除するためのものである。このビルドはどちらにも署名しない。署名は、ビルドとビルドの間で `node scripts/sign-macos.mjs` が行う。どの段も、署名するものを、それを作ったビルドの記録と照らしてから署名する。`programs dist-release` は `pnpm build:bundle` の前に launcher・アドオン・削除ツールに署名し、リリースマニフェストが署名済みのプログラムを載せるようにする。`installer dist-installer` は配布物のビルドの前に `urx-install` に署名する。`image dist-macos dist-installer` は、ディスクイメージが署名済みのインストーラ一式とまったく同じ中身であることと、復旧用の ZIP がその削除ツールとライセンス表記だけを収めていることを確かめてから、ディスクイメージに署名し、公証 (Apple がファイルを検査して発行する証明) を受けて、その証明 (ticket) をイメージに付ける。`URX_SIGNING_IDENTITY` には署名に使う Developer ID Application の証明書の名前を入れる。`-` を入れると ad-hoc 署名 (証明書を使わない署名) になり、公証は受けない。公証には、`URX_NOTARY_PROFILE` が名前を指す `notarytool` のキーチェーンのプロファイルか、`URX_NOTARY_APPLE_ID`・`URX_NOTARY_PASSWORD`・`URX_NOTARY_TEAM_ID` を使う。どのビルドも前の出力を消さず、置き換えもしない (空のフォルダも同じ)。もう一度組み立てる前に、`dist-release`・`dist-bundle`・`dist-installer`・`dist-macos` を自分で消す。失敗したビルドは出力の場所に何も残さず、書いたファイルを隣の `dist-release.work-…`・`dist-bundle.work-…`・`dist-installer.work-…`・`dist-macos.work-…` のフォルダに残すので、それを自分で消す。
+
+`pnpm build:site` は、`dist` と `site` からコマンドリファレンスを英語と日本語で作り、`dist-site` に置く。`site/ja.json` に日本語の無いヘルプの文があるときは、何も書かない。出力の場所に何かあるときは、これも止まる。
 
 ## 版
 

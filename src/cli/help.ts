@@ -36,26 +36,31 @@ function renderGroup(path: readonly string[], mode: Mode): string {
   return `${lines.join("\n")}\n`;
 }
 
-function renderCommand(command: CommandSpec, mode: Mode): string {
-  const prefix = commandPrefix(mode);
-  const accepted = command.arguments.filter((argument) => acceptsArgument(argument, mode));
-  const usage = [
-    `${prefix}${command.path.join(" ")}`,
+/** How a command is written in a mode: its words, then each argument, in `[ ]` where it can be left out. */
+export function usageLine(command: CommandSpec, mode: Mode): string {
+  return [
+    `${commandPrefix(mode)}${command.path.join(" ")}`,
     ...(command.positional === undefined ? [] : [command.positional.name]),
-    ...accepted.map((argument) => (argument.required === true ? written(argument) : `[${written(argument)}]`)),
+    ...acceptedIn(command, mode).map((argument) => (argument.required === true ? written(argument) : `[${written(argument)}]`)),
   ].join(" ");
-  const lines = [`Usage: ${usage}`, "", command.summary + "."];
+}
+
+function renderCommand(command: CommandSpec, mode: Mode): string {
+  const lines = [`Usage: ${usageLine(command, mode)}`, "", command.summary + "."];
   if (!command.modes.includes(mode)) lines.push(`Available ${onlyIn(command.modes)}.`);
   for (const note of command.notes ?? []) lines.push("", note);
   const rows = [
     ...(command.positional === undefined ? [] : [[command.positional.name, command.positional.description] as const]),
-    ...accepted.map((argument) => [written(argument), argument.description] as const),
+    ...acceptedIn(command, mode).map((argument) => [written(argument), argument.description] as const),
   ];
   if (rows.length > 0) lines.push("", "Arguments:", ...table(rows));
   return `${lines.join("\n")}\n`;
 }
 
-const written = (argument: ArgumentSpec) =>
+const acceptedIn = (command: CommandSpec, mode: Mode) => command.arguments.filter((argument) => acceptsArgument(argument, mode));
+
+/** An argument as it is written: its name, and the placeholder of its value. */
+export const written = (argument: ArgumentSpec) =>
   argument.kind === "flag" ? `--${argument.name}` : `--${argument.name} ${argument.placeholder ?? "<value>"}`;
 
 function table(rows: readonly (readonly [string, string])[]): string[] {
