@@ -47,7 +47,7 @@ pnpm test
 
 ルートの `package.json` の `version` が CLI の版。urx-device の版とは別に決める。`pnpm version:write` がアドオンのクレートの版と `Cargo.lock` のその項目をここから作り直し、`pnpm version:check` はどれかが違うと失敗する。
 
-リリースは、`package.json` がその版を書いたコミットに付けるタグ `v<version>` である。タグを push すると `.github/workflows/release.yml` が動き、Windows の Setup と macOS のディスクイメージと復旧用の ZIP を組み立て、macOS のファイルにリポジトリの Developer ID の証明書で署名してイメージの公証を受け、3 つのファイルを GitHub Release の下書きに付ける。下書きは、確かめてから公開する。
+リリースは、`package.json` がその版を書いたコミットに付けるタグ `v<version>` である。版を変える PR をマージすると、このタグが付く。`main` の CI が通った後、`.github/workflows/tag-release.yml` がマージコミットにタグを付け、そのタグで `.github/workflows/release.yml` を起動する。`release.yml` は、Windows の Setup と macOS のディスクイメージと復旧用の ZIP を組み立て、macOS のファイルにリポジトリの Developer ID の証明書で署名してイメージの公証を受け、3 つのファイルを GitHub Release の下書きに付ける。下書きは、確かめてから公開する。
 
 ## 協力
 
