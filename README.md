@@ -47,7 +47,7 @@ pnpm test
 
 The root `package.json` `version` is the CLI's version. It is independent of the urx-device version. `pnpm version:write` regenerates the addon crate's version and its `Cargo.lock` entry from it, and `pnpm version:check` fails when they differ.
 
-A release is the tag `v<version>` on a commit whose `package.json` names that version. Pushing it runs `.github/workflows/release.yml`, which builds the Windows setup and the macOS disk image and recovery ZIP, signs the macOS files with the repository's Developer ID identity and notarizes the image, and attaches the three files to a draft GitHub Release, published once reviewed.
+A release is the tag `v<version>` on a commit whose `package.json` names that version. Merging a pull request that changes the version makes it: once CI passes on `main`, `.github/workflows/tag-release.yml` tags the merge commit and starts `.github/workflows/release.yml` on the tag, which builds the Windows setup and the macOS disk image and recovery ZIP, signs the macOS files with the repository's Developer ID identity and notarizes the image, and attaches the three files to a draft GitHub Release, published once reviewed.
 
 ## Contributing
 

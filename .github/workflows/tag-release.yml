@@ -1,0 +1,113 @@
+name: Tag release
+
+# Turns a merged version pull request into a release. The root package.json version is the
+# only hand-edited version and a version change is a pull request that carries nothing else
+# (AGENTS.md), so merging that pull request is the release: this workflow tags the merge
+# commit `v<version>`, lightweight, and starts release.yml on the tag, which builds the
+# installers into a draft GitHub Release for a person to publish.
+#
+# It runs when CI finishes on main rather than on the push itself, so the tag names a commit
+# whose checks have passed: a release tag is never moved, and `workflow_run` is the trigger
+# that waits for another workflow's verdict. A push whose version did not move tags nothing,
+# so the job is a no-op on every other merge. A merge GitHub Actions makes (Dependabot's)
+# starts no CI run and therefore no run here; such a merge never changes the version.
+#
+# A tag pushed with GITHUB_TOKEN starts no workflow, so release.yml's tag trigger does not
+# see this one: release.yml is dispatched on the tag, which it treats as it treats the tag's
+# push. A tag a person pushes starts release.yml through that trigger, with nothing here.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+# One group per tested commit, never cancelled: two merges landing together each get their run.
+concurrency:
+  group: tag-release-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  # `branches: [main]` filters on the run's head branch, which a fork's pull request can name
+  # `main` too; the event check lets only a push to main reach the tag.
+  tag:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # push the tag
+      actions: write # dispatch release.yml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          # The commit CI reported on, not main's tip now: another merge can land meanwhile.
+          ref: ${{ github.event.workflow_run.head_sha }}
+          # The first parent answers "did this push move the version".
+          fetch-depth: 2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        timeout-minutes: 5
+        with:
+          node-version-file: .node-version
+      - name: Tag a version that moved, and start its release
+        timeout-minutes: 5
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The first parent is main's previous tip, whatever the merge method. A root commit
+          # has no parent and is no release.
+          if ! parent=$(git rev-parse --verify --quiet "${HEAD_SHA}^"); then
+            echo "no first parent: nothing to compare"
+            exit 0
+          fi
+          # Read in steps rather than one pipeline: a pipeline's status is its last command's,
+          # and an empty version read from a failed `git show` would compare unequal.
+          version=$(jq -r .version package.json)
+          previous_json=$(git show "${parent}:package.json")
+          previous=$(printf '%s' "${previous_json}" | jq -r .version)
+          if [[ -z "${previous}" || "${previous}" == 'null' ]]; then
+            echo "::error::could not read the version at ${parent}: refusing to tag"
+            exit 1
+          fi
+          if [[ "${previous}" == "${version}" ]]; then
+            echo "version unchanged at ${version}: not a release"
+            exit 0
+          fi
+          # The question release.yml's check-tag asks at the tag, asked before there is one: a
+          # pushed tag cannot be taken back. `tr` keeps a message on one annotation line.
+          tag="v${version}"
+          why=$(mktemp)
+          answer=$(node scripts/release-tag.mjs "${tag}" 2>"${why}") && status=0 || status=$?
+          if (( status != 0 )) || [[ ! "${answer}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::refusing to tag ${HEAD_SHA}: the release tag check exited ${status}: $(tr '\n' ' ' < "${why}")"
+            exit 1
+          fi
+          echo "version ${previous} -> ${version}"
+          # A tag on the remote is never moved. One at this commit is this release's own, from
+          # an earlier attempt or by hand, and its release is started unless release.yml has
+          # run on it; one at another commit means the version was released before, and the
+          # change that reused it is the mistake to correct. A remote that cannot be read stops
+          # the job rather than reading as no tag. An annotated tag lists twice, and the second,
+          # its peeled `^{}` line, names the commit.
+          listed=$(git ls-remote --tags origin "refs/tags/${tag}" "refs/tags/${tag}^{}")
+          existing=$(printf '%s\n' "${listed}" | tail -n 1 | cut -f 1)
+          if [[ -z "${existing}" ]]; then
+            git tag "${tag}" "${HEAD_SHA}"
+            git push origin "refs/tags/${tag}"
+            echo "tagged ${tag} at ${HEAD_SHA}"
+          elif [[ "${existing}" != "${HEAD_SHA}" ]]; then
+            echo "::error::${tag} already names ${existing}, not ${HEAD_SHA}: the version was released before"
+            exit 1
+          else
+            runs=$(gh run list --workflow release.yml --branch "${tag}" --json databaseId --jq length)
+            if (( runs > 0 )); then
+              echo "${tag} already names ${HEAD_SHA} and release.yml has run on it"
+              exit 0
+            fi
+            echo "${tag} already names ${HEAD_SHA} and release.yml has not run on it"
+          fi
+          gh workflow run release.yml --ref "${tag}"
+          echo "dispatched release.yml on ${tag}"

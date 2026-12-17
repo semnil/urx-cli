@@ -12,6 +12,9 @@
 //   - only the signing jobs and `signing-material` name a secret, and none of
 //     them in a job-level or workflow-level `env`; `signing-material` runs
 //     its check alone, with no action;
+//   - those jobs, and no other, name the `release` environment, on a tag only:
+//     its deployment rule admits `v*` tags alone, so a job that named it on a
+//     branch would not start;
 //   - a signing job checks out without submodules and keeps no token in the
 //     git configuration, restores no cache, uses no action but the checkout,
 //     setup-node and the artifact actions, runs no build, test or install, runs
@@ -57,6 +60,9 @@ const CHAIN = [
 ];
 const ACTIONS = ["actions/checkout", "actions/setup-node", "actions/download-artifact", "actions/upload-artifact"];
 
+/** The environment that keeps the signing material, named on a tag's run and on no other. */
+const ENVIRONMENT = "${{ github.ref_type == 'tag' && 'release' || '' }}";
+
 const namesSecret = (value) => /\bsecrets\./.test(JSON.stringify(value ?? null)) || value === "inherit";
 const needsOf = (job) => [job.needs ?? []].flat();
 const action = (step) => step.uses?.split("@")[0];
@@ -88,7 +94,9 @@ function exposures(workflow) {
       found.push(`job ${name} grants a write`);
     }
     if (namesSecret(job.env)) found.push(`job ${name}'s env names a secret`);
-    if (!SIGNING.includes(name) && name !== "signing-material" && namesSecret(job)) found.push(`job ${name} names a secret`);
+    const holds = SIGNING.includes(name) || name === "signing-material";
+    if (!holds && namesSecret(job)) found.push(`job ${name} names a secret`);
+    if (job.environment !== (holds ? ENVIRONMENT : undefined)) found.push(`job ${name} ${holds ? "does not name the release environment on a tag alone" : "names an environment"}`);
     if (job["timeout-minutes"] === undefined) found.push(`job ${name} has no timeout`);
     for (const step of job.steps ?? []) {
       if (step.uses !== undefined && !/@[0-9a-f]{40}$/.test(step.uses)) found.push(`job ${name} uses ${step.uses}, not pinned to a commit`);
@@ -186,6 +194,15 @@ describe("the release workflow's signing material", () => {
     );
     expect(exposures(mutated((w) => (w.jobs["macos-sign-image"].env = { URX_NOTARY_PASSWORD: "${{ secrets.MACOS_NOTARIZATION_PASSWORD }}" })))).toContain("job macos-sign-image's env names a secret");
     expect(exposures(mutated((w) => w.jobs["signing-material"].steps.unshift({ uses: WORKFLOW.jobs["macos-compile"].steps[0].uses })))).toContain("signing-material runs more than its check");
+  });
+
+  it("comes from the release environment, on a tag's run alone", () => {
+    for (const job of [...SIGNING, "signing-material"]) {
+      for (const environment of [undefined, "release", { name: "release" }]) {
+        expect(exposures(mutated((w) => (w.jobs[job].environment = environment)))).toContain(`job ${job} does not name the release environment on a tag alone`);
+      }
+    }
+    expect(exposures(mutated((w) => (w.jobs["macos-compile"].environment = ENVIRONMENT)))).toContain("job macos-compile names an environment");
   });
 
   it("is refused in a signing job that runs anything but the signing", () => {
