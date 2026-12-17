@@ -14,7 +14,8 @@ const build = { reading, japanese, version: "1.2.3", commit: "0123456789abcdef01
 const command = (more) => ({ path: ["thing", "get"], summary: "Read it", modes: ["console"], arguments: [], ...more });
 const site = (commands, sentences = { it: "それ" }, more = {}) => renderSite({ ...build, ...more, commands, japanese: { sentences, patterns: [] } });
 const idsOf = (html) => [...html.matchAll(/ id="([^"]+)"/g)].map(([, id]) => id);
-const unescaped = (html) => html.replace(/<[^>]+>/g, "").replace(/&#(\d+);/g, (_, code) => String.fromCharCode(code));
+/** What a page shows: the text between its tags. */
+const shownBy = (html) => html.split(/<[^>]+>/).join("").replace(/&#(\d+);/g, (_, code) => String.fromCharCode(code));
 /** The texts of a command's help, its summary apart. */
 const textsOf = ({ notes = [], positional, arguments: given }) => [...notes, ...(positional === undefined ? [] : [positional.description]), ...given.map(({ description }) => description)];
 
@@ -31,7 +32,7 @@ describe("the command reference", () => {
   it.each(["", "ja/"])("links every command from the index, and shows its usage line (%s)", (folder) => {
     const index = pages.get(`${folder}index.html`);
     for (const { path } of COMMANDS) expect(index).toContain(`href="${path[0]}.html#${path.join("-")}"`);
-    const lines = new Set([...pages].filter(([name]) => name.startsWith("ja/") === (folder !== "")).flatMap(([, html]) => unescaped(html).split("\n")));
+    const lines = new Set([...pages].filter(([name]) => name.startsWith("ja/") === (folder !== "")).flatMap(([, html]) => shownBy(html).split("\n")));
     expect(COMMANDS.map(reading.usageOf).filter((usage) => !lines.has(usage))).toEqual([]);
   });
 
@@ -69,7 +70,7 @@ describe("the command reference", () => {
   });
 
   it("holds every text of every command's help in English", () => {
-    const shown = new Map([...pages].map(([name, html]) => [name, unescaped(html).replace(/\s+/g, " ")]));
+    const shown = new Map([...pages].map(([name, html]) => [name, shownBy(html).replace(/\s+/g, " ")]));
     const absent = COMMANDS.flatMap((each) => textsOf(each).filter((text) => !shown.get(`${each.path[0]}.html`).includes(text.replaceAll("`", ""))));
     expect(absent).toEqual([]);
   });
