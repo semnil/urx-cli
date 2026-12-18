@@ -1097,6 +1097,26 @@ describe("the output EQ, delay, MONITOR, PHONES and CUE settings (F07, F08)", ()
     expect(at.requests.slice(-4)).toEqual(guarded(value("600:0:0")));
   });
 
+  it("write a bus's PEQ 1-knob base gain at the representative alone, and refuse a bus with no PEQ (F07-P-B)", async () => {
+    const at = await unit({ parameters: { "527:0:0": 0 } });
+    const set = await urx(["bus", "peq", "one-knob", "base-gain", "set", "--bus", "stereo", "--band", "low", "--value", "-6", "--json"], at.listPort);
+    expect(JSON.parse(set.stdout).data).toMatchObject({ target: { bus: "stereo", band: "low" }, planned: { value: -6, state: "finite", unit: "dB" }, outcome: "accepted" });
+    expect(at.requests).toEqual([...CONNECT, ...guarded(value("527:0:0"))]);
+    expect((await urx(["bus", "peq", "one-knob", "base-gain", "get", "--bus", "stereo", "--band", "low"], at.listPort)).stdout).toMatch(/^bus stereo band low: -6 dB \(observed/);
+    // MIX 1 at y=0 and MIX 2 at y=2, one write each.
+    for (const [bus, band, address] of [
+      ["mix-1", "high", "635:0:0"],
+      ["mix-2", "high-mid", "630:0:2"],
+      ["stereo", "high", "542:0:0"],
+    ] as const) {
+      expect((await urx(["bus", "peq", "one-knob", "base-gain", "set", "--bus", bus, "--band", band, "--value", "2"], at.listPort)).stdout, address).toBe(`bus ${bus} band ${band}: 2 dB accepted\n`);
+      expect(at.requests.slice(-4), address).toEqual(guarded(value(address)));
+    }
+    const before = at.requests.length;
+    expect(JSON.parse((await urx(["bus", "peq", "one-knob", "base-gain", "get", "--bus", "fx-1", "--band", "low", "--json"], at.listPort)).stdout).error.code).toBe("unsupported_operation");
+    expect(at.requests.slice(before).filter((line) => line.includes("/vd/parameters/"))).toEqual([]);
+  });
+
   it("read and write an EQ type, and write the STREAMING delay time and a MONITOR's mono (F07-G-A, F07-D-A, F08-M-A)", async () => {
     const at = await unit({ parameters: { "497:0:0": 2, "708:0:0": 341, "722:0:1": 0 } });
     expect((await urx(["bus", "eq", "type", "get", "--bus", "stereo"], at.listPort)).stdout).toMatch(/^bus stereo: flex12-geq \(observed/);
@@ -1671,6 +1691,46 @@ describe("the channel processing settings (F04)", () => {
     expect(at.requests).toEqual([...CONNECT, ...guarded(value("63:0:0"))]);
     const read = await urx(["channel", "eq", "band", "gain", "get", "--channel", "1", "--band", "high-mid"], at.listPort);
     expect(read.stdout).toMatch(/^channel 1 band high-mid: 3 dB \(observed .+\)\n$/);
+  });
+
+  it("write a 1-knob base gain at its band's address alone, with no 1-knob, type or level read, and read it back (F04-E-B)", async () => {
+    // URX44: CH 3 is mono, its bank at y=2; CH 7/8 is the second fixed stereo channel, at stereo position 1.
+    const at = await unit({ parameters: { "73:0:2": 0, "257:0:1": 0, "88:0:0": 1801 } });
+    const set = await urx(["channel", "eq", "one-knob", "base-gain", "set", "--channel", "3", "--band", "low", "--value", "4.005", "--json"], at.listPort);
+    expect(set.exit).toBe(0);
+    expect(JSON.parse(set.stdout).data).toMatchObject({
+      target: { channel: 3, band: "low" },
+      requested: { value: 4.005, state: "finite", unit: "dB" },
+      planned: { value: 4, state: "finite", unit: "dB" },
+      outcome: "accepted",
+    });
+    expect(at.requests).toEqual([...CONNECT, ...guarded(value("73:0:2"))]);
+    expect((await urx(["channel", "eq", "one-knob", "base-gain", "get", "--channel", "3", "--band", "low"], at.listPort)).stdout).toMatch(/^channel 3 band low: 4 dB \(observed .+\)\n$/);
+    // Each band of each kind of channel at its own address, the range's ends included.
+    for (const [channel, band, given, address] of [
+      ["7", "high", "-18", "257:0:1"],
+      ["7", "low", "18", "242:0:1"],
+      ["1", "low-mid", "-0.005", "78:0:0"],
+      ["4", "high-mid", "12.5", "83:0:3"],
+    ] as const) {
+      const before = at.requests.length;
+      const write = await urx(["channel", "eq", "one-knob", "base-gain", "set", "--channel", channel, "--band", band, "--value", given], at.listPort);
+      expect(write.exit, address).toBe(0);
+      expect(at.requests.slice(before).filter((line) => line.includes("/vd/parameters/") && !line.includes("895:0:0")), address).toEqual([value(address)]);
+    }
+    // A value off the range is refused before any write; one read off the range is a reply the command cannot take.
+    const refused = at.requests.length;
+    for (const given of ["18.01", "-18.01", "loud"]) {
+      const result = JSON.parse((await urx(["channel", "eq", "one-knob", "base-gain", "set", "--channel", "1", "--band", "low", "--value", given, "--json"], at.listPort)).stdout);
+      expect(result.error.code, given).toBe("invalid_input");
+    }
+    expect(at.requests.slice(refused).filter((line) => line.includes("?operation=value"))).toEqual([]);
+    expect(JSON.parse((await urx(["channel", "eq", "one-knob", "base-gain", "get", "--channel", "1", "--band", "high", "--json"], at.listPort)).stdout).error.code).toBe("invalid_response");
+    // A dry run takes the guard and sends no write.
+    const dryBefore = at.requests.length;
+    const dry = JSON.parse((await urx(["channel", "eq", "one-knob", "base-gain", "set", "--channel", "5", "--band", "low-mid", "--value", "1", "--json", "--dry-run"], at.listPort)).stdout);
+    expect(dry.data).toMatchObject({ mode: "dry_run", target: { channel: 5, band: "low-mid" }, planned: { value: 1, state: "finite", unit: "dB" }, outcome: "not_sent" });
+    expect(at.requests.slice(dryBefore).filter((line) => line.includes("?operation=value"))).toEqual([]);
   });
 
   it("write and read an infinite COMP ratio as inf, and a finite one as N:1 (F04-D-B, O6)", async () => {

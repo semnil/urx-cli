@@ -97,6 +97,14 @@ describe("a settings file applied to the connected device (F18-M-A, K36, O11)", 
     expect(steps.every((step) => step.outcome === "accepted" && step.error === null)).toBe(true);
     expect(result?.data.omissions).toEqual(plan.omissions.map(({ setting, target, component, reason }) => ({ setting, target, component, reason })));
     expect(result?.data).not.toHaveProperty("unverified");
+    // Each 1-knob base gain is written once, after its 1-knob type and before its level (F04-E-B, F07-P-B).
+    const keys = steps.map((step) => `${step.setting} ${JSON.stringify(step.target)}`);
+    const stepAt = (setting: string, target: Record<string, unknown>) => keys.indexOf(`${setting} ${JSON.stringify(target)}`);
+    for (const [prefix, holder] of [["channel.eq", { channel: 1 }], ["channel.eq", { channel: 5 }], ["bus.peq", { bus: "stereo" }], ["bus.peq", { bus: "mix-2" }]] as const) {
+      const [type, level] = [stepAt(`${prefix}.one-knob.type`, holder), stepAt(`${prefix}.one-knob.level`, holder)];
+      const bases = ["low", "low-mid", "high-mid", "high"].map((band) => stepAt(`${prefix}.one-knob.base-gain`, { ...holder, band }));
+      expect(bases.every((index) => index > type && index < level), `${prefix} ${JSON.stringify(holder)}`).toBe(true);
+    }
     // The guard's registration and lock read, the rate's registration and read, then the first write.
     const first = at.requests.findIndex((request) => request.endsWith("?operation=value"));
     expect(at.requests.slice(0, first)).toEqual(
