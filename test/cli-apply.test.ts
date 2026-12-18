@@ -127,16 +127,31 @@ describe("a settings file applied to the connected device (F18-M-A, K36, O11)", 
   }, 30_000);
 
   it("refuse a file that does not fit the connected model before any request of the application (F18-M-A)", async () => {
-    // A rate no model takes leaves the plan unbuilt.
+    // A URX22 file plans on URX22 alone, not on URX44.
+    const params = currentOf("URX22");
+    const at = await unit("URX44", deviceValuesOf(currentOf("URX44")));
+    const run = await urx(["settings", "apply", file(fileBytes(chunkBytes("CURRENT", params))), "--json"], at.listPort);
+    expect(run.exit).toBe(2);
+    const [result] = records(run.stdout);
+    expect(result?.data.device).toEqual({ id: "<id-a>", model: "URX44" });
+    expect(result?.error).toEqual({ code: "invalid_input", message: expect.stringMatching(/^The settings file's CURRENT chunk lacks a value the URX44 needs, /) });
+    expect(result?.data.steps).toEqual([]);
+    expect(result?.data.omissions).toBeNull();
+    expect(at.requests).toEqual(CONNECT);
+  }, 30_000);
+
+  it("refuse a file no model plans before any device is looked for (C12)", async () => {
+    // A rate no model takes leaves every model's plan unbuilt.
     const params = currentOf("URX44", { "766:0": 12345 });
     const at = await unit("URX44", deviceValuesOf(params));
     const run = await urx(["settings", "apply", file(fileBytes(chunkBytes("CURRENT", params))), "--json"], at.listPort);
     expect(run.exit).toBe(2);
     const [result] = records(run.stdout);
-    expect(result?.error?.code).toBe("invalid_input");
+    expect(result?.data.device).toBeNull();
+    expect(result?.error).toEqual({ code: "invalid_input", message: expect.stringMatching(/^The settings file's CURRENT chunk fits no model: /) });
     expect(result?.data.steps).toEqual([]);
     expect(result?.data.omissions).toBeNull();
-    expect(at.requests).toEqual(CONNECT);
+    expect(at.requests).toEqual([]);
   }, 30_000);
 });
 

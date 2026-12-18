@@ -85,6 +85,28 @@ function command(...tokens: string[]): SettingCommand {
 const UNSUPPORTED = { code: "unsupported_operation", message: "The setting or target is not supported on this device." };
 
 describe("a setting command's target and value, checked before discovery (B2, C12)", () => {
+  it("refuse what every model's check refuses as invalid, and leave to the model what one model takes or refuses otherwise (C12)", () => {
+    const ANY = { code: "invalid_input", message: "The target or value is not valid on any model." };
+    for (const tokens of [
+      ["channel", "fader", "get", "--channel", "13"],
+      ["channel", "fader", "set", "--channel", "2", "--value", "50"],
+      ["channel", "polarity", "get", "--channel", "1", "--side", "left"],
+      ["panel", "stereo-selection", "set", "--channel", "5"],
+      ["panel", "stereo-selection", "set", "--channel", "2", "--side", "right"],
+    ]) {
+      expect(command(...tokens).refusal, tokens.join(" ")).toEqual(ANY);
+    }
+    for (const tokens of [
+      // CH 11/12 is URX44's alone, CH 3 mono on URX44 and stereo on URX22, and a fixed stereo channel has no link on any model.
+      ["channel", "fader", "get", "--channel", "11"],
+      ["panel", "stereo-selection", "set", "--channel", "3"],
+      ["panel", "stereo-selection", "set", "--channel", "3", "--side", "left"],
+      ["channel", "stereo-link", "get", "--channel", "5"],
+    ]) {
+      expect(command(...tokens).refusal, tokens.join(" ")).toBeNull();
+    }
+  });
+
   it("refuse a holder, track, side or band outside the closed lists, naming what each takes, with no target", () => {
     const cases: [string[], string][] = [
       [["bus", "insert-fx", "parameter", "set", "--bus", "aux", "--effect", "compander-h", "--parameter", "ratio", "--value", "2"], "--bus takes stereo, mix-1, mix-2, fx-1, fx-2, stream, monitor-1 or monitor-2."],

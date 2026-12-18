@@ -8,7 +8,7 @@
 // with the reason.
 
 import { posix, win32 } from "node:path";
-import { isModel, parseUrxf, URXF_MAX_BYTES, UrxfError, type SettingId, type UrxfFault, type UrxfFile } from "@urx/device-control/catalog";
+import { isModel, MODELS, parseUrxf, URXF_MAX_BYTES, UrxfError, type Model, type SettingId, type UrxfFault, type UrxfFile } from "@urx/device-control/catalog";
 import {
   applyCurrent,
   ConsoleLockGuard,
@@ -105,6 +105,25 @@ export class ApplyCommand {
     } catch (error) {
       run.stop(error instanceof UrxfError ? { code: "invalid_input", message: FAULTS[error.fault] } : failure("internal_error"));
     }
+  }
+
+  /**
+   * Stops `run` when no model's plan can be built from the captured file, as
+   * when its CURRENT chunk holds a value no model takes: refused before any
+   * device is looked for (C12). A file one model plans waits for the connected one.
+   */
+  refuseWhereNoModelPlans(run: CommandRun): void {
+    const file = this.#file;
+    if (file === null || run.first() !== null) return;
+    const refused = (model: Model) => {
+      try {
+        planCurrent(file, model);
+        return false;
+      } catch (error) {
+        return operationFailureOf(error)?.code === "invalid_input";
+      }
+    };
+    if (MODELS.every(refused)) run.stop({ code: "invalid_input", message: `The settings file's CURRENT chunk fits no model: on each, it lacks a value the model needs, holds one the model does not take, or needs more than ${PLAN_ITEM_LIMIT} planned writes and omissions.` });
   }
 
   /**
@@ -313,6 +332,7 @@ export async function runApply(io: SettingIo, request: ApplyRequest, json: boole
   if (apply.refusal !== null) run.stop(apply.refusal);
   // The file is read and its structure checked before any device is involved.
   if (run.first() === null) await apply.capture(run);
+  apply.refuseWhereNoModelPlans(run);
   const deviceId = request.arguments.get("device");
   await onConnection(run, { ...io, ...(held === undefined ? {} : { held }) }, typeof deviceId === "string" ? deviceId : undefined, async (connected) => {
     apply.device = connected.device;
