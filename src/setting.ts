@@ -26,7 +26,7 @@ import {
   type WriteProgress,
   type WriteResult,
 } from "@urx/device-control/operations";
-import { SETTING_BINDINGS, sideOptional, type SettingBinding, type SettingCommandVerb, type SettingVerb } from "./cli/settings.js";
+import { SELECTION_BUSES, selectionToken, SETTING_BINDINGS, sideOptional, type SelectionArguments, type SettingBinding, type SettingCommandVerb, type SettingVerb } from "./cli/settings.js";
 import { CommandRun, type Outcome } from "./command-run.js";
 import { onConnection, type ConsoleCommand, type VerifiedDevice } from "./connect.js";
 import type { Diagnostics } from "./diagnostics.js";
@@ -354,7 +354,7 @@ export class SettingCommand {
   readonly #requested: unknown;
   /** Whether the value goes to urx-device as given, unread: for a target no model has. */
   readonly #unread: boolean;
-  /** The target the result shows (O10): a panel selection's write shows the channel and side it selects (F13-L-A). */
+  /** The target the result shows (O10): a panel selection's write shows the arguments that name what it selects (F13-L-A, F13-L-B). */
   readonly #shown: Target | null;
 
   device: VerifiedDevice | null = null;
@@ -424,16 +424,25 @@ export class SettingCommand {
       const listed = KNOB_RULE.triples.some(([name, first, second]) => given.function === name && given.parameter1 === first && given.parameter2 === second);
       if (!listed) refuse({ code: "invalid_input", message: `--function, --parameter1 and --parameter2 are not one of the assignments \`${command}\` takes.` });
     } else if (verb === "set" && binding.selection === true) {
-      // The channel and side to select, as their token (F13-L-A): urx-device maps it on the model, or refuses it.
-      const channel = numberOf(request.arguments.get("channel"));
+      // The element to select, as its token (F13-L-A, F13-L-B): --channel alone, --channel and --side, or --bus alone.
+      // urx-device maps it on the model, or refuses it; the result shows the arguments given (O10).
+      const channelText = request.arguments.get("channel");
       const side = request.arguments.get("side");
-      shown = null;
-      if (channel === undefined) refuse({ code: "invalid_input", message: "--channel takes a channel number." });
-      else if (side !== "left" && side !== "right") refuse({ code: "invalid_input", message: "--side takes left or right." });
-      else {
-        requested = `channel-${channel}-${side}`;
-        shown = { channel, side };
-      }
+      const bus = request.arguments.get("bus");
+      // A bus is checked here, since a token urx-device would take as a channel must not pass as --bus.
+      const channel = numberOf(channelText);
+      let given: SelectionArguments | null = null;
+      if (bus !== undefined && (channelText !== undefined || side !== undefined)) refuse({ code: "invalid_input", message: "--bus takes no --channel or --side." });
+      else if (bus !== undefined) {
+        if (typeof bus === "string" && SELECTION_BUSES.includes(bus)) given = { bus };
+        else refuse({ code: "invalid_input", message: `--bus takes ${alternatives(SELECTION_BUSES)}.` });
+      } else if (channelText === undefined) refuse({ code: "invalid_input", message: `\`${command}\` takes --channel, --channel and --side, or --bus.` });
+      else if (channel === undefined) refuse({ code: "invalid_input", message: "--channel takes a channel number." });
+      else if (side === undefined) given = { channel };
+      else if (side === "left" || side === "right") given = { channel, side };
+      else refuse({ code: "invalid_input", message: "--side takes left or right." });
+      requested = given === null ? undefined : selectionToken(given);
+      shown = given;
     } else if (verb === "set") {
       const text = request.arguments.get("value") as string;
       // An identifier is ASCII digits only (F11-U-A): `139.0`, `-0` and `+1` are no index, though decimal text reads them.

@@ -57,8 +57,9 @@ export interface SettingBinding {
   /** What a write can do beyond its value (F11-C-A, F16-R-A), for the help and a dry run's preview. */
   readonly effects?: string;
   /**
-   * A panel selection (F13-L-A): `set` takes the selected channel and side as
-   * `--channel` and `--side`, not `--value`, and `value` says what a read gives.
+   * A panel selection (F13-L-A, F13-L-B): `set` takes the selected element as
+   * `--channel`, `--channel` and `--side`, or `--bus`, not `--value`, and
+   * `value` says what a read gives.
    */
   readonly selection?: boolean;
   /** Paragraphs every command of the setting prints in its help (F06-P-A, F06-G-A, F06-T-A, F06-M-A). */
@@ -189,7 +190,7 @@ const EQ_TYPE_EFFECTS = [
   ...(GEQ_KHZ === null ? [] : ["; a rate above flex12-geq's limit reverts the bus to PEQ and clears its GEQ values"]),
 ].join("");
 
-/** What a panel selection write does (F13-L-A): it selects, and its acceptance shows nothing of the LCD's page. */
+/** What a panel selection write does (F13-L-A, F13-L-B): it selects, and its acceptance shows nothing of the LCD's page. */
 const SELECTION_EFFECTS = "A write changes the LCD's selection only, no audio setting and no other command's target; an accepted write does not show which page the LCD shows";
 
 /**
@@ -415,12 +416,12 @@ export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
   ruled(["integration", "active"], "integration.active", "device", "Whether software integration is active"),
   ruled(["integration", "post-fader-source"], "integration.post-fader-source", "bus", "The MIX bus an FX bus's Post Fader Send takes"),
   ruled(["panel", "sends-target"], "panel.sends-target", "device", "The target of the panel's SEND display, not an audio route"),
-  // The LCD's selected fixed stereo channel and side (F13-L-A): written from --channel and --side.
+  // The LCD's selected channel or bus (F13-L-A, F13-L-B): written from --channel, --channel and --side, or --bus.
   binding({
     path: ["panel", "stereo-selection"],
     setting: "panel.stereo-selection",
     target: "device",
-    summary: "The panel LCD's selection of a fixed stereo channel and side, not an audio route",
+    summary: "The panel LCD's selection of a channel or bus, not an audio route",
     ...settingValueHelp("panel.stereo-selection"),
     effects: SELECTION_EFFECTS,
     selection: true,
@@ -479,13 +480,42 @@ function byModel(list: (model: Model) => readonly (number | string)[]): string {
   return groups.map(({ items, models }) => `${items} on ${all(models)}`).join("; ");
 }
 
+/** The buses the LCD selection names (F13-L-B), in the shared rule's order. */
+export const SELECTION_BUSES: readonly string[] = settingDefinitions["panel.stereo-selection"].rule.value.buses.map((bus) => bus.token);
+
 /**
- * The help text of a panel selection's `--channel` (F13-L-A), from the
- * shared stereo channel lists: each model's fixed stereo channels by their
- * first number, and how another channel is refused.
+ * The help text of a panel selection's `--channel` (F13-L-A, F13-L-B), from
+ * the shared channel lists: each model's mono channels by their numbers, its
+ * fixed stereo channels by their first numbers, and how another is refused.
  */
-export function stereoSelectionHelp(): string {
-  return `The fixed stereo channel to select, by its first number: ${byModel((model) => STEREO_CHANNELS[model])}. A mono channel is refused as unsupported; a stereo channel's second number, or a channel the model lacks, as invalid`;
+export function selectionChannelHelp(): string {
+  return `The channel to select. Without --side, a mono channel by its number: ${byModel((model) => MONO_CHANNELS[model])}. With --side, a fixed stereo channel by its first number: ${byModel((model) => STEREO_CHANNELS[model])}. A stereo channel's second number, a channel the model lacks, a mono channel with --side or a fixed stereo channel without it is refused as invalid`;
+}
+
+/** The help text of a panel selection's `--bus` (F13-L-B), from the shared rule's buses. */
+export function selectionBusHelp(): string {
+  return `The bus to select, given without --channel or --side: ${alternativesOf(SELECTION_BUSES)}`;
+}
+
+/** What a panel selection's `set` arguments name (F13-L-B): a channel, a fixed stereo channel and side, or a bus. */
+export type SelectionArguments = { readonly channel: number; readonly side?: "left" | "right" } | { readonly bus: string };
+
+/** The element's token that `set` arguments name (F13-L-B): `channel-N`, `channel-N-left|right` or the bus. */
+export function selectionToken(given: SelectionArguments): string {
+  if ("bus" in given) return given.bus;
+  return given.side === undefined ? `channel-${given.channel}` : `channel-${given.channel}-${given.side}`;
+}
+
+/**
+ * The `set` arguments that select an element (F13-L-B): `--channel` for a
+ * mono channel, `--channel` and `--side` for a fixed stereo channel, `--bus`
+ * for a bus; undefined for a value that names none, such as `unmapped`.
+ */
+export function selectionArguments(element: string): Readonly<Record<string, string>> | undefined {
+  if (SELECTION_BUSES.includes(element)) return { bus: element };
+  const match = /^channel-([1-9][0-9]*)(?:-(left|right))?$/.exec(element);
+  if (match === null) return undefined;
+  return match[2] === undefined ? { channel: match[1] as string } : { channel: match[1] as string, side: match[2] };
 }
 
 /**
