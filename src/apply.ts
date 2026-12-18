@@ -330,7 +330,7 @@ export async function runApply(io: SettingIo, request: ApplyRequest, json: boole
   const run = within.run ?? new CommandRun(io.diagnostics, io.interruption);
   const apply = new ApplyCommand(request.file, request.arguments.has("dry-run"));
   if (apply.refusal !== null) run.stop(apply.refusal);
-  // The file is read and its structure checked before any device is involved.
+  // The file is read, its structure checked and its plan tried on every model before any device is involved.
   if (run.first() === null) await apply.capture(run);
   apply.refuseWhereNoModelPlans(run);
   const deviceId = request.arguments.get("device");

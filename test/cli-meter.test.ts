@@ -849,7 +849,7 @@ describe("a meter watch's selections, rows and endings", () => {
   });
 
   it("leave a channel only some model has to the connected model, which refuses it as unsupported, registering nothing", async () => {
-    // CH 11/12 is a fixed stereo channel of URX44 alone.
+    // URX22 has no CH 11/12, a fixed stereo channel of URX44 and URX44V.
     const at = await unit({ model: "URX22" });
     const lacking = await urx(["meter", "level", "watch", "--channel", "11", "--tap", "post", "--json"], at.listPort);
     expect(lacking.exit).toBe(1);

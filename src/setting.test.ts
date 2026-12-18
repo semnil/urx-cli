@@ -97,7 +97,7 @@ describe("a setting command's target and value, checked before discovery (B2, C1
       expect(command(...tokens).refusal, tokens.join(" ")).toEqual(ANY);
     }
     for (const tokens of [
-      // CH 11/12 is URX44's alone, CH 3 mono on URX44 and stereo on URX22, and a fixed stereo channel has no link on any model.
+      // URX22 has no CH 11/12, CH 3 is mono on URX44 and stereo on URX22, and a fixed stereo channel has no link on any model.
       ["channel", "fader", "get", "--channel", "11"],
       ["panel", "stereo-selection", "set", "--channel", "3"],
       ["panel", "stereo-selection", "set", "--channel", "3", "--side", "left"],

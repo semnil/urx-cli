@@ -153,7 +153,7 @@ describe("a command file (B1, B2, O3, O14, J1)", () => {
   });
 
   it("check every line against the model before the first runs: a channel URX22 lacks on the last line sends no parameter request", async () => {
-    // CH 11/12 is a fixed stereo channel of URX44 alone, so only the connected model refuses it.
+    // URX22 has no CH 11/12, a fixed stereo channel of URX44 and URX44V, so only the connected model refuses it.
     const at = await unit({ model: "URX22" });
     const path = file("channel fader set --channel 1 --value 0\nchannel fader set --channel 11 --value 0\n");
     const run = await urx(["run", path, "--json"], at.listPort);

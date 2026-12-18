@@ -120,7 +120,7 @@ describe("get of a basic channel control", () => {
   });
 
   it("refuse a target only the connected model lacks once it is connected, without a parameter request, and leave an unsupported one to the model", async () => {
-    // CH 11/12 is a fixed stereo channel of URX44 alone; a fixed stereo channel has no mono pair's link on any model.
+    // URX22 has no CH 11/12, a fixed stereo channel of URX44 and URX44V; a fixed stereo channel has no mono pair's link on any model.
     const at = await unit({ model: "URX22" });
     const lacking = await urx(["channel", "fader", "get", "--channel", "11", "--json"], at.listPort);
     expect(lacking.exit).toBe(2);
