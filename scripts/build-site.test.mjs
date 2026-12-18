@@ -113,6 +113,19 @@ describe("the command reference", () => {
     expect(new Set(described).size).toBe(described.length);
   });
 
+  it.each(["", "ja/"])("names in a page's description the models its commands run on (%s)", (folder) => {
+    const modelsIn = (word) => {
+      const description = pages.get(`${folder}${word}.html`).match(/<meta name="description" content="([^"]*)"/)[1];
+      return description.split(/: |を操作する/)[0].match(/URX\w+/g);
+    };
+    for (const word of words) {
+      const members = COMMANDS.filter(({ path }) => path[0] === word);
+      expect(modelsIn(word), word).toEqual(reading.models.filter((model) => members.some((each) => reading.modelsOf(each).includes(model))));
+    }
+    // The recorder is on the URX44 and URX44V only.
+    expect(modelsIn("recorder")).toEqual(["URX44", "URX44V"]);
+  });
+
   it("names every page and its other language's to search engines, and the sitemap in robots.txt", () => {
     const crawl = crawling(pagesIn("").map(([name]) => name));
     expect(crawl.get("robots.txt")).toContain(`Sitemap: ${SITE}sitemap.xml`);

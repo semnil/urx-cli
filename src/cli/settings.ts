@@ -123,10 +123,23 @@ const ruled = (
   });
 };
 
-/** A setting the shared rule has on some models only (F11-U, F11-H, F16-R): those models, for its summary. */
+/**
+ * The models a setting is on, in model order: those its shared rule names, or
+ * the models of the tracks a track pair is made of (F11-U, F11-H, F16-R); every
+ * model where the rule names none, or where there is no setting.
+ */
+export function modelsOf(setting: SettingId | undefined): readonly Model[] {
+  const rule = setting === undefined
+    ? undefined
+    : (settingDefinitions[setting].rule as { readonly models?: readonly Model[]; readonly tracks?: number | { readonly models?: readonly Model[] } });
+  const models = rule?.models ?? (typeof rule?.tracks === "object" ? rule.tracks.models : undefined);
+  return models === undefined ? MODELS : MODELS.filter((model) => models.includes(model));
+}
+
+/** A setting on some models only: those models, for its summary. */
 function modelsNote(setting: SettingId): string {
-  const models = (settingDefinitions[setting].rule as { readonly models?: readonly Model[] }).models;
-  return models === undefined || models.length === MODELS.length ? "" : ` (${all(MODELS.filter((model) => models.includes(model)))} only)`;
+  const models = modelsOf(setting);
+  return models.length === MODELS.length ? "" : ` (${all(models)} only)`;
 }
 
 /**

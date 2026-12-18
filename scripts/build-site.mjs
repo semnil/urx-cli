@@ -31,7 +31,6 @@ const LANGUAGES = ["en", "ja"];
 const folderOf = (language) => (language === "en" ? "" : "ja/");
 /** A page's address: the folder of its language and its file, an index by its folder alone. */
 const addressOf = (language, file) => `${SITE}${folderOf(language)}${file === "index.html" ? "" : file}`;
-const MODELS = "YAMAHA URX22, URX44, URX44V";
 /** The size of the picture a shared link to a page shows, `share` of its language. */
 const SHARE = { width: 1200, height: 630 };
 /** How many of a page's settings its description names. */
@@ -45,9 +44,10 @@ const WORDS = {
     locale: "en_US",
     share: "share-en.png",
     summary: "Every command of urx, which operates a YAMAHA URX22, URX44 or URX44V from a terminal or a script: its usage, its arguments and where it runs.",
-    about: (name, named, more) =>
-      `${name} for the YAMAHA URX22, URX44 and URX44V: the usage and arguments of ${listed.format(more === 0 ? named : [...named, `${more} more`])}.`,
-    aboutOne: (name, summary) => `${name} for the YAMAHA URX22, URX44 and URX44V: ${summary}`,
+    // A page's description: for the models it names, the settings it names or its one command's summary.
+    about: (name, models, named, more) =>
+      `${name} for the YAMAHA ${listed.format(models)}: the usage and arguments of ${listed.format(more === 0 ? named : [...named, `${more} more`])}.`,
+    aboutOne: (name, models, summary) => `${name} for the YAMAHA ${listed.format(models)}: ${summary}`,
     shareAlt: "The urx command reference: its title and the usage line of urx channel fader set, in amber on a dark ground",
     lead: "Every command of <code>urx</code>, which operates a connected YAMAHA URX22, URX44 or URX44V from a terminal or a script. These pages are generated from the command's own help.",
     reading: [
@@ -78,9 +78,9 @@ const WORDS = {
     title: "urx コマンドリファレンス",
     locale: "ja_JP",
     share: "share-ja.png",
-    summary: `urx の全てのコマンドの使い方・引数・実行できる場所です。urx は、${MODELS} をターミナルやスクリプトから操作します。`,
-    about: (name, named, more) => `${MODELS} を操作する ${name} の使い方と引数です: ${named.join(", ")}${more === 0 ? "" : ` ほか ${more} 件`}。`,
-    aboutOne: (name, summary) => `${MODELS} を操作する ${name}: ${summary}`,
+    summary: "urx の全てのコマンドの使い方・引数・実行できる場所です。urx は、YAMAHA URX22, URX44, URX44V をターミナルやスクリプトから操作します。",
+    about: (name, models, named, more) => `YAMAHA ${models.join(", ")} を操作する ${name} の使い方と引数です: ${named.join(", ")}${more === 0 ? "" : ` ほか ${more} 件`}。`,
+    aboutOne: (name, models, summary) => `YAMAHA ${models.join(", ")} を操作する ${name}: ${summary}`,
     shareAlt: "urx コマンドリファレンス: 題と urx channel fader set の使い方の行を、暗い地にアンバー色で載せた絵",
     lead: "<code>urx</code> の全てのコマンドです。<code>urx</code> は、つないだ YAMAHA URX22, URX44, URX44V をターミナルやスクリプトから操作します。このページは、コマンド自身のヘルプから生成しています。",
     reading: [
@@ -152,7 +152,7 @@ function merged(members, rowsOf) {
  * command's modules. Refuses a text without a translation and a translation
  * without a text.
  */
-export function renderSite({ commands, reading: { usageOf, written, parametersOf }, japanese, version, commit, released = false }) {
+export function renderSite({ commands, reading: { usageOf, written, parametersOf, models, modelsOf }, japanese, version, commit, released = false }) {
   const translate = translator(japanese);
   // Each language's sentences, and what goes between them.
   const says = {
@@ -307,9 +307,11 @@ ${[...describe, ...runs, ...notes, ...table].join("\n")}
       const names = topics.flatMap(({ path, members: each }) => (path.length > 1 ? [path] : each.map(({ command }) => command.path)))
         .map((path) => path.slice(1).join(" ")).filter((each) => each !== "");
       const named = names.slice(0, NAMED);
+      // The models any command of the page runs on.
+      const on = models.filter((model) => members.some((command) => modelsOf(command).includes(model)));
       const about = members.length > 1
-        ? words.about(name, named, names.length - named.length)
-        : words.aboutOne(name, plain(summary(members[0].summary).join(between)));
+        ? words.about(name, on, named, names.length - named.length)
+        : words.aboutOne(name, on, plain(summary(members[0].summary).join(between)));
       page(`${word}.html`, `${name} - ${words.title}`, about, `<h1><code>${name}</code></h1>
 ${sections.join("\n")}`);
     }
@@ -345,14 +347,18 @@ ${entries.join("\n")}
   ]);
 }
 
-/** What the pages take from the command's own modules: its help's notation, and the names a `--parameter` takes. */
-export function readingOf({ usageLine, written }, { settingCommandOf }, { fxRuleOfSetting, insertRuleOfSetting }) {
-  const parametersOf = ({ path }) => {
-    const setting = settingCommandOf(path)?.binding.setting;
+/**
+ * What the pages take from the command's own modules: its help's notation, the
+ * names a `--parameter` takes, and the models a command runs on, of `models`.
+ */
+export function readingOf({ usageLine, written }, { settingCommandOf, modelsOf }, { fxRuleOfSetting, insertRuleOfSetting }) {
+  const settingOf = ({ path }) => settingCommandOf(path)?.binding.setting;
+  const parametersOf = (command) => {
+    const setting = settingOf(command);
     const rule = setting === undefined ? undefined : (fxRuleOfSetting(setting) ?? insertRuleOfSetting(setting));
     return new Set(Object.values(rule?.effects ?? {}).flatMap(({ parameters }) => Object.keys(parameters)));
   };
-  return { usageOf: (command) => usageLine(command, command.modes[0]), written, parametersOf };
+  return { usageOf: (command) => usageLine(command, command.modes[0]), written, parametersOf, models: modelsOf(undefined), modelsOf: (command) => modelsOf(settingOf(command)) };
 }
 
 /** Whether `--release` names the release of the built command; refuses another tag. */
