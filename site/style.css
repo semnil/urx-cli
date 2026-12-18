@@ -7,6 +7,12 @@
   --raised: light-dark(#f2f4f7, #1e242b);
   --line: light-dark(#d5dae0, #343c46);
   --link: light-dark(#0b5cad, #7db8f5);
+  /* The rail of first words stays dark in both schemes, as a panel does. */
+  --rail: light-dark(#27303a, #0e1216);
+  --rail-text: #d8dee5;
+  --rail-quiet: #9ba7b3;
+  --rail-here: light-dark(#3d4956, #27313b);
+  --header-height: 3.25rem;
 }
 
 * {
@@ -14,13 +20,11 @@
 }
 
 html {
-  scroll-padding-top: 1rem;
+  scroll-padding-top: calc(var(--header-height) + 1rem);
 }
 
 body {
-  margin: 0 auto;
-  max-width: 68rem;
-  padding: 0 1.25rem;
+  margin: 0;
   background: var(--ground);
   color: var(--text);
   font: 1rem/1.65 system-ui, sans-serif;
@@ -47,11 +51,63 @@ a {
 }
 
 header {
+  position: sticky;
+  top: 0;
+  z-index: 3;
   display: flex;
-  justify-content: space-between;
+  align-items: center;
   gap: 1rem;
-  padding: 0.9rem 0;
+  height: var(--header-height);
+  padding: 0 1.25rem;
   border-bottom: 1px solid var(--line);
+  background: var(--ground);
+}
+
+header > a {
+  white-space: nowrap;
+}
+
+header > a:first-of-type {
+  overflow: hidden;
+  min-width: 0;
+  margin-right: auto;
+  color: var(--text);
+  font-weight: 600;
+  text-decoration: none;
+  text-overflow: ellipsis;
+}
+
+#toc-toggle {
+  min-height: 2.25rem;
+  padding: 0 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--ground);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.875rem;
+  cursor: pointer;
+}
+
+#toc-toggle:hover {
+  background: var(--raised);
+}
+
+/* Before toc.js gives the sidebar a state the button opens nothing; it keeps its place so that the header does not move. */
+html:not([data-toc]) #toc-toggle {
+  visibility: hidden;
+}
+
+.layout {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
+.content {
+  width: 100%;
+  max-width: 62rem;
+  margin: 0 auto;
+  padding: 0 2rem;
 }
 
 footer {
@@ -89,18 +145,9 @@ main > section {
   border-top: 1px solid var(--line);
 }
 
-.links {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.35rem 1.1rem;
-  margin: 1.25rem 0;
-  padding: 0;
-  list-style: none;
-}
-
 #filter {
   position: sticky;
-  top: 0;
+  top: var(--header-height);
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -114,10 +161,8 @@ main > section {
   font-weight: 600;
 }
 
-#filter input {
-  flex: 1 1 16rem;
-  min-width: 0;
-  padding: 0.45rem 0.7rem;
+#filter input,
+.topics input {
   border: 1px solid var(--quiet);
   border-radius: 6px;
   background: var(--ground);
@@ -125,18 +170,30 @@ main > section {
   font: inherit;
 }
 
-#filter input::placeholder {
+#filter input {
+  flex: 1 1 16rem;
+  min-width: 0;
+  padding: 0.45rem 0.7rem;
+}
+
+#filter input::placeholder,
+.topics input::placeholder {
   color: var(--quiet);
   opacity: 1;
 }
 
-#count {
+#count,
+#toc-none {
   margin: 0;
   color: var(--quiet);
+}
+
+#count {
   font-variant-numeric: tabular-nums;
 }
 
-.commands {
+.commands,
+#toc ul {
   margin: 0;
   padding: 0;
   list-style: none;
@@ -231,6 +288,156 @@ th[scope="col"]:first-child {
 
 th[scope="row"] {
   font-weight: normal;
+}
+
+/* The sidebar: the rail of first words, and the commands of the page's word beside it. Each column has its own width,
+   so a page without commands, or with them hidden, has the rail alone. */
+#toc {
+  position: sticky;
+  top: var(--header-height);
+  display: flex;
+  height: calc(100vh - var(--header-height));
+  font-size: 0.875rem;
+  line-height: 1.4;
+}
+
+/* Every entry is a 36px target. */
+#toc li a {
+  display: flex;
+  align-items: center;
+  min-height: 2.25rem;
+  padding: 0 0.6rem;
+  border-radius: 4px;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+#toc code {
+  font-size: 0.8125rem;
+}
+
+.groups {
+  flex: none;
+  width: 9rem;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0.5rem 0.5rem 2rem;
+  background: var(--rail);
+}
+
+.groups a {
+  color: var(--rail-text);
+}
+
+.groups li:first-child a {
+  margin-bottom: 0.4rem;
+  color: var(--rail-quiet);
+}
+
+.groups a:hover {
+  background: var(--rail-here);
+}
+
+.groups a[aria-current] {
+  background: var(--rail-here);
+  color: #ffffff;
+  font-weight: 600;
+  box-shadow: inset 3px 0 0 #ffffff;
+}
+
+.groups :focus-visible {
+  outline-color: #ffffff;
+}
+
+/* The filter stays at the top; the commands scroll under it. */
+.topics {
+  display: flex;
+  flex-direction: column;
+  width: 15rem;
+  padding: 0.75rem 0.75rem 0;
+  border-right: 1px solid var(--line);
+  background: var(--raised);
+}
+
+.topics label {
+  margin: 0 0 0.3rem;
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
+.topics input {
+  min-height: 2.25rem;
+  margin-bottom: 0.6rem;
+  padding: 0 0.6rem;
+}
+
+#toc .topics ul {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  margin: 0 -0.25rem;
+  padding: 0 0.25rem 2rem;
+}
+
+.topics a {
+  color: var(--text);
+}
+
+.topics a:hover {
+  background: var(--line);
+}
+
+.topics a[aria-current] {
+  background: var(--ground);
+  color: var(--link);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+/* On a wide window, closed hides the commands and leaves the rail. */
+@media (width > 60rem) {
+  [data-toc="closed"] .topics {
+    display: none;
+  }
+
+  /* A page with no commands to hide has no button. */
+  body:not(:has(.topics)) #toc-toggle {
+    display: none;
+  }
+}
+
+/* On a narrow window the sidebar opens over the page; closed, or before toc.js runs, it is not shown. toc.js matches
+   this width. */
+@media (max-width: 60rem) {
+  .layout {
+    display: block;
+  }
+
+  .content {
+    padding: 0 1.25rem;
+  }
+
+  #toc {
+    position: fixed;
+    bottom: 0;
+    left: 0;
+    z-index: 2;
+    height: auto;
+    box-shadow: 0 0 0 100vmax light-dark(rgb(20 24 29 / 0.25), rgb(0 0 0 / 0.5));
+  }
+
+  .groups {
+    width: 8.5rem;
+  }
+
+  .topics {
+    width: min(16.5rem, calc(92vw - 8.5rem));
+  }
+
+  html:not([data-toc="open"]) #toc {
+    display: none;
+  }
 }
 
 @media (max-width: 44rem) {

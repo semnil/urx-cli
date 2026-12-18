@@ -22,9 +22,11 @@ const textsOf = ({ notes = [], positional, arguments: given }) => [...notes, ...
 describe("the command reference", () => {
   // Rendering refuses a help text without Japanese and an entry of site/ja.json no help text uses.
   const pages = renderSite({ ...build, commands: COMMANDS });
+  const words = [...new Set(COMMANDS.map(({ path }) => path[0]))];
+  /** The pages of one language: "" for English, "ja/" for Japanese. */
+  const pagesIn = (folder) => [...pages].filter(([name]) => name.startsWith("ja/") === (folder !== ""));
 
   it("has, in both languages, an index and a page for each first word", () => {
-    const words = [...new Set(COMMANDS.map(({ path }) => path[0]))];
     const names = ["index.html", ...words.map((word) => `${word}.html`)];
     expect([...pages.keys()].sort()).toEqual([...names, ...names.map((name) => `ja/${name}`)].sort());
   });
@@ -32,7 +34,7 @@ describe("the command reference", () => {
   it.each(["", "ja/"])("links every command from the index, and shows its usage line (%s)", (folder) => {
     const index = pages.get(`${folder}index.html`);
     for (const { path } of COMMANDS) expect(index).toContain(`href="${path[0]}.html#${path.join("-")}"`);
-    const lines = new Set([...pages].filter(([name]) => name.startsWith("ja/") === (folder !== "")).flatMap(([, html]) => shownBy(html).split("\n")));
+    const lines = new Set(pagesIn(folder).flatMap(([, html]) => shownBy(html).split("\n")));
     expect(COMMANDS.map(reading.usageOf).filter((usage) => !lines.has(usage))).toEqual([]);
   });
 
@@ -66,6 +68,33 @@ describe("the command reference", () => {
       const [, href] = /<a href="([^"]+)" lang=/.exec(html);
       const counterpart = name.startsWith("ja/") ? name.slice("ja/".length) : `ja/${name}`;
       expect(new URL(href, `${SITE}${name}`).href, name).toBe(`${SITE}${counterpart}`);
+    }
+  });
+
+  it("lists every first word in the sidebar of every page, and marks the page's own", () => {
+    for (const [name, html] of pages) {
+      const rail = /<ul class="groups">\n([\s\S]*?)\n<\/ul>/.exec(html)[1];
+      expect([...rail.matchAll(/<a href="([^"]+)"/g)].map(([, href]) => href), name).toEqual(["index.html", ...words.map((word) => `${word}.html`)]);
+      const own = name.replace(/^ja\//, "");
+      expect([...rail.matchAll(/<a href="([^"]+)" aria-current="page"/g)].map(([, href]) => href), name).toEqual([own]);
+    }
+  });
+
+  it.each(["", "ja/"])("lists in the sidebar each setting of a page that has more than one, linked to its section (%s)", (folder) => {
+    for (const word of words) {
+      const html = pages.get(`${folder}${word}.html`);
+      const sections = [...html.matchAll(/<section id="([^"]+)">/g)].map(([, id]) => id);
+      const listed = [...html.matchAll(/<li><a href="#([^"]+)"><code>/g)].map(([, id]) => id);
+      expect(listed, word).toEqual(sections.length > 1 ? sections : []);
+      expect(html.includes('<input id="toc-words"'), word).toBe(sections.length > 1);
+    }
+  });
+
+  it.each(["", "ja/"])("loads the sidebar's script on every page, and the index's filter on the index (%s)", (folder) => {
+    const root = folder === "" ? "" : "../";
+    for (const [name, html] of pagesIn(folder)) {
+      const scripts = [...html.matchAll(/<script type="module" src="([^"]+)"><\/script>/g)].map(([, src]) => src);
+      expect(scripts, name).toEqual(name.endsWith("index.html") ? [`${root}toc.js`, `${root}filter.js`] : [`${root}toc.js`]);
     }
   });
 

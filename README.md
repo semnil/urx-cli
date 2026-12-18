@@ -24,7 +24,7 @@ Every command and argument is described in the [command reference](https://urx-c
 | `vendor/urx-device` | The shared library, at the commit this repository adopts |
 | `scripts` | Repository tooling: `build-inputs.mjs` checks the build inputs, `build-info.mjs` embeds the versions and commits into the build, `build-native.mjs` builds the addon, `version.mjs` keeps the copies of the CLI version in step |
 | `test` | The integration tests, through the built command and the addon, against a local Device Center peer |
-| `site` | The command reference's Japanese text, styles and filter; `scripts/build-site.mjs` makes the pages |
+| `site` | The command reference's Japanese text, styles, sidebar and filters; `scripts/build-site.mjs` makes the pages |
 | `notices` | License texts recorded for third-party crates whose packages hold none |
 | `build-inputs.json` | The exact Node, pnpm, Rust and Inno Setup versions and the Node archive and Inno Setup installer hashes a build uses |
 
