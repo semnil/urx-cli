@@ -81,10 +81,11 @@ if (input !== null) {
   window.addEventListener("pageshow", filter);
 }
 
-const sections = [...document.querySelectorAll("main > section")];
-// Where the reader is: the section in view and how far its top is from the window's. A change of width moves the
-// page under the reader, and the browser keeps no place when the sidebar leaves or joins the page's flow, so it is
-// kept here.
+const main = document.querySelector("main");
+const sections = [...main.querySelectorAll(":scope > section[id]")];
+// Where the reader is: what of the page is at a line a little below the header, and how far its top is from the
+// window's. A change of width moves the page under the reader, and the browser keeps no place when the sidebar leaves
+// or joins the page's flow, so it is kept here.
 let place = null;
 
 function mark(id) {
@@ -97,10 +98,15 @@ function mark(id) {
   if (!toc.contains(document.activeElement)) link.scrollIntoView({ block: "nearest" });
 }
 
-// The section in view is the last whose top has passed a line a little below the header.
-function note() {
+function follow() {
   const line = header.getBoundingClientRect().bottom + 48;
-  // The sections are in page order: the last above the line is found by halving.
+  const { left, right } = main.getBoundingClientRect();
+  // What is at the line in a section of the page, under anything that stays in place there (the index's filter).
+  const at = document.elementsFromPoint((left + right) / 2, line).find((element) => element.closest("main > section") !== null);
+  place = at === undefined ? null : { element: at, top: at.getBoundingClientRect().top };
+  if (links.size === 0 || !isOpen()) return;
+  // The command in view is the last whose top has passed the line. The sections are in page order: it is found by
+  // halving.
   let low = 0;
   let high = sections.length - 1;
   while (low < high) {
@@ -108,13 +114,7 @@ function note() {
     if (sections[middle].getBoundingClientRect().top <= line) low = middle;
     else high = middle - 1;
   }
-  place = { section: sections[low], top: sections[low].getBoundingClientRect().top };
-}
-
-function follow() {
-  if (sections.length === 0) return;
-  note();
-  if (isOpen()) mark(place.section.id);
+  mark(sections[low].id);
 }
 
 const hashed = () => {
@@ -136,9 +136,9 @@ window.addEventListener("scroll", () => {
   waiting = true;
 }, { passive: true });
 window.addEventListener("resize", () => {
-  if (place !== null) window.scrollBy(0, place.section.getBoundingClientRect().top - place.top);
+  if (place !== null) window.scrollBy(0, place.element.getBoundingClientRect().top - place.top);
 });
-if (sections.length > 0) note();
+follow();
 if (links.size > 0) {
   mark(hashed() || sections[0].id);
   window.addEventListener("hashchange", () => mark(hashed()));
