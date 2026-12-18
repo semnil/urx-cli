@@ -7,7 +7,8 @@
 //   index.html       every command, with a filter
 //   <word>.html      the commands that start with <word>
 //   ja/              the same pages in Japanese
-//   style.css, toc.js, filter.js, match.js
+//   style.css, toc.js, filter.js, match.js, favicon.svg, share-en.png, share-ja.png
+//   robots.txt, sitemap.xml   every page, for search engines
 //
 // Every page has a sidebar: the first words, and beside them the commands of
 // the page's word with a filter of their own. The commands can be hidden.
@@ -28,11 +29,26 @@ const REPOSITORY = "https://github.com/semnil/urx-cli";
 const VERBS = ["get", "set", "watch"];
 const LANGUAGES = ["en", "ja"];
 const folderOf = (language) => (language === "en" ? "" : "ja/");
+/** A page's address: the folder of its language and its file, an index by its folder alone. */
+const addressOf = (language, file) => `${SITE}${folderOf(language)}${file === "index.html" ? "" : file}`;
+/** The size of the picture a shared link to a page shows, `share` of its language. */
+const SHARE = { width: 1200, height: 630 };
+/** How many of a page's settings its description names. */
+const NAMED = 4;
+const listed = new Intl.ListFormat("en-GB");
 
 const WORDS = {
   en: {
     name: "English",
     title: "urx command reference",
+    locale: "en_US",
+    share: "share-en.png",
+    summary: "Every command of urx, which operates a YAMAHA URX22, URX44 or URX44V from a terminal or a script: its usage, its arguments and where it runs.",
+    // A page's description: for the models it names, the settings it names or its one command's summary.
+    about: (name, models, named, more) =>
+      `${name} for the YAMAHA ${listed.format(models)}: the usage and arguments of ${listed.format(more === 0 ? named : [...named, `${more} more`])}.`,
+    aboutOne: (name, models, summary) => `${name} for the YAMAHA ${listed.format(models)}: ${summary}`,
+    shareAlt: "The urx command reference: its title and the usage line of urx channel fader set, in amber on a dark ground",
     lead: "Every command of <code>urx</code>, which operates a connected YAMAHA URX22, URX44 or URX44V from a terminal or a script. These pages are generated from the command's own help.",
     reading: [
       "The usage lines are written for a shell. In the console (<code>urx console</code>) and in a command file (<code>urx run &lt;file&gt;</code>) the same command is written without <code>urx</code>. A command that runs only in the console is shown as it is written there.",
@@ -60,6 +76,12 @@ const WORDS = {
   ja: {
     name: "日本語",
     title: "urx コマンドリファレンス",
+    locale: "ja_JP",
+    share: "share-ja.png",
+    summary: "urx の全てのコマンドの使い方・引数・実行できる場所です。urx は、YAMAHA URX22, URX44, URX44V をターミナルやスクリプトから操作します。",
+    about: (name, models, named, more) => `YAMAHA ${models.join(", ")} を操作する ${name} の使い方と引数です: ${named.join(", ")}${more === 0 ? "" : ` ほか ${more} 件`}。`,
+    aboutOne: (name, models, summary) => `YAMAHA ${models.join(", ")} を操作する ${name}: ${summary}`,
+    shareAlt: "urx コマンドリファレンス: 題と urx channel fader set の使い方の行を、暗い地にアンバー色で載せた絵",
     lead: "<code>urx</code> の全てのコマンドです。<code>urx</code> は、つないだ YAMAHA URX22, URX44, URX44V をターミナルやスクリプトから操作します。このページは、コマンド自身のヘルプから生成しています。",
     reading: [
       "使い方の行は、シェルでの書き方です。コンソール (<code>urx console</code>) とコマンドファイル (<code>urx run &lt;file&gt;</code>) では、同じコマンドを <code>urx</code> を付けずに書きます。コンソールでだけ実行できるコマンドは、コンソールでの書き方で載せています。",
@@ -86,6 +108,8 @@ const WORDS = {
   },
 };
 
+/** A help text as plain text, for a description: what it puts between backticks is not marked. */
+const plain = (text) => text.replace(/`([^`]+)`/g, "$1");
 const escaped = (text) => text.replace(/[&<>"]/g, (character) => `&#${character.charCodeAt(0)};`);
 /** A help text as HTML: what it puts between backticks is code. */
 const prose = (text) => escaped(text).replace(/`([^`]+)`/g, "<code>$1</code>");
@@ -128,7 +152,7 @@ function merged(members, rowsOf) {
  * command's modules. Refuses a text without a translation and a translation
  * without a text.
  */
-export function renderSite({ commands, reading: { usageOf, written, parametersOf }, japanese, version, commit, released = false }) {
+export function renderSite({ commands, reading: { usageOf, written, parametersOf, models, modelsOf }, japanese, version, commit, released = false }) {
   const translate = translator(japanese);
   // Each language's sentences, and what goes between them.
   const says = {
@@ -176,19 +200,33 @@ ${[...groups.keys()].map((word) => `<li><a href="${word}.html"${marked(word)}><c
 </nav>`;
     };
 
-    const page = (file, title, main, scripts = []) => {
+    const page = (file, title, description, main, scripts = []) => {
       const current = file === "index.html" ? null : file.replace(/\.html$/, "");
-      const address = (each) => `${SITE}${folderOf(each)}${file === "index.html" ? "" : file}`;
+      const address = (each) => addressOf(each, file);
       const other = LANGUAGES.find((candidate) => candidate !== language);
       pages.set(`${folderOf(language)}${file}`, `<!doctype html>
 <html lang="${language}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
 <title>${escaped(title)}</title>
+<meta name="description" content="${escaped(description)}">
 <link rel="canonical" href="${address(language)}">
 ${LANGUAGES.map((each) => `<link rel="alternate" hreflang="${each}" href="${address(each)}">`).join("\n")}
+<link rel="icon" type="image/svg+xml" href="${root}favicon.svg">
+<meta property="og:type" content="website">
+<meta property="og:url" content="${address(language)}">
+<meta property="og:site_name" content="${escaped(words.title)}">
+<meta property="og:locale" content="${words.locale}">
+<meta property="og:locale:alternate" content="${WORDS[other].locale}">
+<meta property="og:title" content="${escaped(title)}">
+<meta property="og:description" content="${escaped(description)}">
+<meta property="og:image" content="${SITE}${words.share}">
+<meta property="og:image:width" content="${SHARE.width}">
+<meta property="og:image:height" content="${SHARE.height}">
+<meta property="og:image:alt" content="${escaped(words.shareAlt)}">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="stylesheet" href="${root}style.css">
 <link rel="modulepreload" href="${root}match.js">
 ${["toc.js", ...scripts].map((name) => `<script type="module" src="${root}${name}"></script>`).join("\n")}
@@ -221,7 +259,7 @@ ${main}
         `<li><a href="${word}.html#${command.path.join("-")}"><code>${command.path.join(" ")}</code></a> <span>${summed(command)}</span></li>`);
       return `<section>\n<h2><a href="${word}.html"><code>${word}</code></a></h2>\n<ul class="commands">\n${rows.join("\n")}\n</ul>\n</section>`;
     });
-    page("index.html", words.title, `<h1>${words.title}</h1>
+    page("index.html", words.title, words.summary, `<h1>${words.title}</h1>
 <p>${words.lead}</p>
 <ul>
 ${words.reading.map((line) => `<li>${line}</li>`).join("\n")}
@@ -264,7 +302,17 @@ ${[...describe, ...runs, ...notes, ...table].join("\n")}
       });
       // As its usage lines are written: without `urx` where no command of the page runs in a shell.
       const name = members.some((command) => command.modes.includes("one-shot")) ? `urx ${word}` : word;
-      page(`${word}.html`, `${name} - ${words.title}`, `<h1><code>${name}</code></h1>
+      // A word of one command is described by its summary, a word of more by the settings they act on, or by
+      // the commands themselves where a setting is the word alone.
+      const names = topics.flatMap(({ path, members: each }) => (path.length > 1 ? [path] : each.map(({ command }) => command.path)))
+        .map((path) => path.slice(1).join(" ")).filter((each) => each !== "");
+      const named = names.slice(0, NAMED);
+      // The models any command of the page runs on.
+      const on = models.filter((model) => members.some((command) => modelsOf(command).includes(model)));
+      const about = members.length > 1
+        ? words.about(name, on, named, names.length - named.length)
+        : words.aboutOne(name, on, plain(summary(members[0].summary).join(between)));
+      page(`${word}.html`, `${name} - ${words.title}`, about, `<h1><code>${name}</code></h1>
 ${sections.join("\n")}`);
     }
   }
@@ -275,14 +323,42 @@ ${sections.join("\n")}`);
   return pages;
 }
 
-/** What the pages take from the command's own modules: its help's notation, and the names a `--parameter` takes. */
-export function readingOf({ usageLine, written }, { settingCommandOf }, { fxRuleOfSetting, insertRuleOfSetting }) {
-  const parametersOf = ({ path }) => {
-    const setting = settingCommandOf(path)?.binding.setting;
+/**
+ * What search engines read beside the pages: robots.txt, which names the
+ * sitemap, and sitemap.xml, every page with its other language's page. `files`
+ * are the pages' files, each written in every language.
+ */
+export function crawling(files) {
+  const entries = files.flatMap((file) => {
+    const addresses = LANGUAGES.map((language) => addressOf(language, file));
+    const both = LANGUAGES.map((language, i) => `<xhtml:link rel="alternate" hreflang="${language}" href="${addresses[i]}"/>`);
+    return addresses.map((address) => `<url>
+<loc>${address}</loc>
+${both.join("\n")}
+</url>`);
+  });
+  return new Map([
+    ["robots.txt", `User-agent: *\nAllow: /\n\nSitemap: ${SITE}sitemap.xml\n`],
+    ["sitemap.xml", `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+${entries.join("\n")}
+</urlset>
+`],
+  ]);
+}
+
+/**
+ * What the pages take from the command's own modules: its help's notation, the
+ * names a `--parameter` takes, and the models a command runs on, of `models`.
+ */
+export function readingOf({ usageLine, written }, { settingCommandOf, modelsOf }, { fxRuleOfSetting, insertRuleOfSetting }) {
+  const settingOf = ({ path }) => settingCommandOf(path)?.binding.setting;
+  const parametersOf = (command) => {
+    const setting = settingOf(command);
     const rule = setting === undefined ? undefined : (fxRuleOfSetting(setting) ?? insertRuleOfSetting(setting));
     return new Set(Object.values(rule?.effects ?? {}).flatMap(({ parameters }) => Object.keys(parameters)));
   };
-  return { usageOf: (command) => usageLine(command, command.modes[0]), written, parametersOf };
+  return { usageOf: (command) => usageLine(command, command.modes[0]), written, parametersOf, models: modelsOf(undefined), modelsOf: (command) => modelsOf(settingOf(command)) };
 }
 
 /** Whether `--release` names the release of the built command; refuses another tag. */
@@ -311,7 +387,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     commit: BUILD_INFO.appCommit,
     released: isRelease(process.argv.slice(2), BUILD_INFO.appVersion),
   });
-  for (const name of ["style.css", "toc.js", "filter.js", "match.js"]) pages.set(name, read(name));
+  const files = [...pages.keys()].filter((path) => !path.includes("/"));
+  const assets = ["style.css", "toc.js", "filter.js", "match.js", "favicon.svg", ...LANGUAGES.map((language) => WORDS[language].share)];
+  for (const [path, text] of [...crawling(files), ...assets.map((name) => [name, readFileSync(join(root, "site", name))])]) pages.set(path, text);
   for (const [path, text] of pages) {
     mkdirSync(dirname(join(output, path)), { recursive: true });
     writeFileSync(join(output, path), text);

@@ -4,7 +4,7 @@ import { COMMANDS } from "../src/cli/commands.ts";
 import * as help from "../src/cli/help.ts";
 import * as settings from "../src/cli/settings.ts";
 import * as values from "../src/values.ts";
-import { isRelease, readingOf, renderSite, SITE } from "./build-site.mjs";
+import { crawling, isRelease, readingOf, renderSite, SITE } from "./build-site.mjs";
 import { translator } from "./site-ja.mjs";
 
 const japanese = JSON.parse(readFileSync(new URL("../site/ja.json", import.meta.url), "utf8"));
@@ -13,6 +13,7 @@ const build = { reading, japanese, version: "1.2.3", commit: "0123456789abcdef01
 /** One command that needs none of the recorded Japanese, for the pages' own behaviour. */
 const command = (more) => ({ path: ["thing", "get"], summary: "Read it", modes: ["console"], arguments: [], ...more });
 const site = (commands, sentences = { it: "それ" }, more = {}) => renderSite({ ...build, ...more, commands, japanese: { sentences, patterns: [] } });
+const canonicalOf = (html) => html.match(/<link rel="canonical" href="([^"]+)">/)[1];
 const idsOf = (html) => [...html.matchAll(/ id="([^"]+)"/g)].map(([, id]) => id);
 /** What a page shows: the text between its tags. */
 const shownBy = (html) => html.split(/<[^>]+>/).join("").replace(/&#(\d+);/g, (_, code) => String.fromCharCode(code));
@@ -98,6 +99,44 @@ describe("the command reference", () => {
     }
   });
 
+  it.each(["", "ja/"])("describes each page with words of its own, the same where the page is shared (%s)", (folder) => {
+    const metas = (html) => new Map([...html.matchAll(/<meta (?:name|property)="([^"]+)" content="([^"]*)">/g)].map(([, key, value]) => [key, value]));
+    const described = pagesIn(folder).map(([name, html]) => {
+      const meta = metas(html);
+      expect(meta.get("og:url"), name).toBe(canonicalOf(html));
+      expect(meta.get("og:title"), name).toBe(html.match(/<title>([^<]+)<\/title>/)[1]);
+      expect(meta.get("og:description"), name).toBe(meta.get("description"));
+      expect(meta.get("og:image"), name).toBe(`${SITE}share-${folder === "" ? "en" : "ja"}.png`);
+      return meta.get("description");
+    });
+    expect(described.every((text) => text.length > 0 && text.length <= 160)).toBe(true);
+    expect(new Set(described).size).toBe(described.length);
+  });
+
+  it.each(["", "ja/"])("names in a page's description the models its commands run on (%s)", (folder) => {
+    const modelsIn = (word) => {
+      const description = pages.get(`${folder}${word}.html`).match(/<meta name="description" content="([^"]*)"/)[1];
+      return description.split(/: |を操作する/)[0].match(/URX\w+/g);
+    };
+    for (const word of words) {
+      const members = COMMANDS.filter(({ path }) => path[0] === word);
+      expect(modelsIn(word), word).toEqual(reading.models.filter((model) => members.some((each) => reading.modelsOf(each).includes(model))));
+    }
+    // The recorder is on the URX44 and URX44V only.
+    expect(modelsIn("recorder")).toEqual(["URX44", "URX44V"]);
+  });
+
+  it("names every page and its other language's to search engines, and the sitemap in robots.txt", () => {
+    const crawl = crawling(pagesIn("").map(([name]) => name));
+    expect(crawl.get("robots.txt")).toContain(`Sitemap: ${SITE}sitemap.xml`);
+    const sitemap = crawl.get("sitemap.xml");
+    const listed = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map(([, address]) => address);
+    expect(listed.sort()).toEqual([...pages.values()].map(canonicalOf).sort());
+    const alternates = new Set([...sitemap.matchAll(/<xhtml:link rel="alternate" hreflang="([a-z]+)" href="([^"]+)"\/>/g)].map(([, language, address]) => `${language} ${address}`));
+    const linked = [...pages.values()].flatMap((html) => [...html.matchAll(/<link rel="alternate" hreflang="([a-z]+)" href="([^"]+)">/g)].map(([, language, address]) => `${language} ${address}`));
+    expect(linked.filter((each) => !alternates.has(each))).toEqual([]);
+  });
+
   it("holds every text of every command's help in English", () => {
     const shown = new Map([...pages].map(([name, html]) => [name, shownBy(html).replace(/\s+/g, " ")]));
     const absent = COMMANDS.flatMap((each) => textsOf(each).filter((text) => !shown.get(`${each.path[0]}.html`).includes(text.replaceAll("`", ""))));
@@ -156,6 +195,20 @@ describe("a page", () => {
     const marked = (modes) => site([command({ modes, arguments: [argument] })]).get("thing.html").includes("shell only");
     expect(marked(["one-shot"])).toBe(false);
     expect(marked(["one-shot", "console"])).toBe(true);
+  });
+
+  it("describes a word by its settings, or by its commands where they differ only in the verb", () => {
+    const describe = (paths) => {
+      const pages = site(paths.map((path) => command({ path })));
+      return ["thing.html", "ja/thing.html"].map((name) => pages.get(name).match(/<meta name="description" content="([^"]*)"/)[1]);
+    };
+    expect(describe([["thing", "get"], ["thing", "set"]])).toEqual([
+      "thing for the YAMAHA URX22, URX44 and URX44V: the usage and arguments of get and set.",
+      "YAMAHA URX22, URX44, URX44V を操作する thing の使い方と引数です: get, set。",
+    ]);
+    expect(describe([["thing", "a", "get"], ["thing", "b", "set"], ["thing", "c"], ["thing", "d"], ["thing", "e"]])[0])
+      .toBe("thing for the YAMAHA URX22, URX44 and URX44V: the usage and arguments of a, b, c, d and 1 more.");
+    expect(describe([["thing"]])[0]).toBe("thing for the YAMAHA URX22, URX44 and URX44V: Read it.");
   });
 
   it("names the commit it is built from, or the release it is given", () => {

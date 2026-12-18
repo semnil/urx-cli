@@ -170,7 +170,7 @@
     "whether a card is in the recorder (URX44 and URX44V only)": "レコーダーにカードが入っているかどうか (URX44 と URX44V だけ)",
     "the recorder's track count (URX44 and URX44V only)": "レコーダーのトラック数 (URX44 と URX44V だけ)",
     "the source a recorder track pair records": "レコーダーのトラックのペアが録音する送り元",
-    "a write does not change the track count": "書き込みでトラック数は変わらない",
+    "a write does not change the track count (URX44 and URX44V only)": "書き込みでトラック数は変わらない (URX44 と URX44V だけ)",
     "the function a panel knob of a bank is assigned, with its two parameters": "あるバンクのパネルのノブに割り当てた機能と、その 2 つのパラメーター",
 
     "Start an interactive session connected to one device": "1 台の機器につないだ対話のセッションを始める",
