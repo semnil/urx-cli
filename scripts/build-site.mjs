@@ -7,7 +7,10 @@
 //   index.html       every command, with a filter
 //   <word>.html      the commands that start with <word>
 //   ja/              the same pages in Japanese
-//   style.css, filter.js
+//   style.css, toc.js, filter.js, match.js
+//
+// Every page has a sidebar: the first words, and beside them the commands of
+// the page's word with a filter of their own. The commands can be hidden.
 //
 // Usage: node scripts/build-site.mjs [--release v<version>]
 //        --release names the release the pages are for; its version must be
@@ -36,12 +39,14 @@ const WORDS = {
       "<code>&lt;value&gt;</code> stands for a value you give. An argument in <code>[ ]</code> can be left out.",
       "<code>urx &lt;command&gt; --help</code> prints the same description of the installed version.",
     ],
+    contents: "Contents",
     filter: "Filter commands",
     hint: "Words of a command or its description",
     count: "{n} of {total} commands",
     none: "No command matches.",
     all: "All commands",
-    onThisPage: "On this page",
+    filterPage: "Filter this group",
+    pageHint: "Words of a command",
     argument: "Argument",
     description: "Description",
     required: "required",
@@ -61,12 +66,14 @@ const WORDS = {
       "<code>&lt;value&gt;</code> は、自分で決めて書く値を表します。<code>[ ]</code> で囲んだ引数は省けます。",
       "<code>urx &lt;command&gt; --help</code> は、インストールした版の同じ説明を英語で表示します。",
     ],
+    contents: "目次",
     filter: "コマンドを絞り込む",
     hint: "コマンドや説明に含まれる語",
     count: "{total} 件中 {n} 件",
     none: "当てはまるコマンドはありません。",
     all: "全てのコマンド",
-    onThisPage: "このページの内容",
+    filterPage: "このグループを絞り込む",
+    pageHint: "コマンドに含まれる語",
     argument: "引数",
     description: "説明",
     required: "必須",
@@ -139,6 +146,7 @@ export function renderSite({ commands, reading: { usageOf, written, parametersOf
     })),
   ];
   const groups = Map.groupBy(commands, (command) => command.path[0]);
+  const topicsByWord = new Map([...groups].map(([word, members]) => [word, topicsOf(members)]));
   const pages = new Map();
 
   for (const language of LANGUAGES) {
@@ -147,7 +155,28 @@ export function renderSite({ commands, reading: { usageOf, written, parametersOf
     const summed = (command) => prose(summary(command.summary).join(between));
     const root = language === "en" ? "" : "../";
 
-    const page = (file, title, main, script = "") => {
+    /** The sidebar: every first word, and the commands of the page's word where it has more than one setting. */
+    const sidebar = (current) => {
+      const marked = (word) => (word === current ? ' aria-current="page"' : "");
+      const topics = current === null ? [] : topicsByWord.get(current);
+      const list = topics.length <= 1 ? "" : `
+<div class="topics">
+<label for="toc-words">${words.filterPage}</label>
+<input id="toc-words" type="search" placeholder="${words.pageHint}" autocomplete="off" spellcheck="false">
+<p id="toc-none" hidden>${words.none}</p>
+<ul>
+${topics.map(({ id, path }) => `<li><a href="#${id}" data-id="${id}"><code>${path.slice(1).join(" ")}</code></a></li>`).join("\n")}
+</ul>
+</div>`;
+      return `<nav id="toc" aria-label="${words.contents}">
+<ul class="groups">
+<li><a href="index.html"${marked(null)}>${words.all}</a></li>
+${[...groups.keys()].map((word) => `<li><a href="${word}.html"${marked(word)}><code>${word}</code></a></li>`).join("\n")}
+</ul>${list}
+</nav>`;
+    };
+
+    const page = (file, title, main, current, scripts = []) => {
       const address = (each) => `${SITE}${folderOf(each)}${file === "index.html" ? "" : file}`;
       const other = LANGUAGES.find((candidate) => candidate !== language);
       pages.set(`${folderOf(language)}${file}`, `<!doctype html>
@@ -159,13 +188,18 @@ export function renderSite({ commands, reading: { usageOf, written, parametersOf
 <title>${escaped(title)}</title>
 <link rel="canonical" href="${address(language)}">
 ${LANGUAGES.map((each) => `<link rel="alternate" hreflang="${each}" href="${address(each)}">`).join("\n")}
-<link rel="stylesheet" href="${root}style.css">${script}
+<link rel="stylesheet" href="${root}style.css">
+${["toc.js", ...scripts].map((name) => `<script type="module" src="${root}${name}"></script>`).join("\n")}
 </head>
 <body>
 <header>
+<button id="toc-toggle" type="button" aria-controls="toc" aria-expanded="true">${words.contents}</button>
 <a href="index.html">${words.title}</a>
 <a href="${other === "en" ? "../" : "ja/"}${file}" lang="${other}" hreflang="${other}">${WORDS[other].name}</a>
 </header>
+<div class="layout">
+${sidebar(current)}
+<div class="content">
 <main>
 ${main}
 </main>
@@ -173,6 +207,8 @@ ${main}
 <p>${escaped(released ? `urx ${version}` : words.development(version, commit.slice(0, 12)))} · <a href="${REPOSITORY}">${words.source}</a></p>
 <p>${words.disclaimer}</p>
 </footer>
+</div>
+</div>
 </body>
 </html>
 `);
@@ -188,20 +224,15 @@ ${main}
 <ul>
 ${words.reading.map((line) => `<li>${line}</li>`).join("\n")}
 </ul>
-<nav aria-label="${words.all}">
-<ul class="links">
-${[...groups.keys()].map((word) => `<li><a href="${word}.html"><code>${word}</code></a></li>`).join("\n")}
-</ul>
-</nav>
 <div id="filter" hidden>
 <label for="words">${words.filter}</label>
 <input id="words" type="search" placeholder="${words.hint}" autocomplete="off" spellcheck="false">
 <p id="count" role="status" data-count="${words.count}" data-none="${words.none}"></p>
 </div>
-${lists.join("\n")}`, `\n<script src="${root}filter.js" defer></script>`);
+${lists.join("\n")}`, null, ["filter.js"]);
 
     for (const [word, members] of groups) {
-      const topics = topicsOf(members);
+      const topics = topicsByWord.get(word);
       const sections = topics.map((topic) => {
         const describe = topic.members.map(({ command, id }) => `<div class="command"${id === topic.id ? "" : ` id="${id}"`}>
 <pre><code>${usage(usageOf(command))}</code></pre>
@@ -229,17 +260,10 @@ ${rows.join("\n")}
 ${[...describe, ...runs, ...notes, ...table].join("\n")}
 </section>`;
       });
-      const contents = topics.length === 1 ? "" : `<nav aria-label="${words.onThisPage}">
-<ul class="links">
-${topics.map(({ id, path }) => `<li><a href="#${id}"><code>${path.slice(1).join(" ")}</code></a></li>`).join("\n")}
-</ul>
-</nav>
-`;
       // As its usage lines are written: without `urx` where no command of the page runs in a shell.
       const name = members.some((command) => command.modes.includes("one-shot")) ? `urx ${word}` : word;
-      page(`${word}.html`, `${name} - ${words.title}`, `<p><a href="index.html">${words.all}</a></p>
-<h1><code>${name}</code></h1>
-${contents}${sections.join("\n")}`);
+      page(`${word}.html`, `${name} - ${words.title}`, `<h1><code>${name}</code></h1>
+${sections.join("\n")}`, word);
     }
   }
 
@@ -285,7 +309,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     commit: BUILD_INFO.appCommit,
     released: isRelease(process.argv.slice(2), BUILD_INFO.appVersion),
   });
-  for (const name of ["style.css", "filter.js"]) pages.set(name, read(name));
+  for (const name of ["style.css", "toc.js", "filter.js", "match.js"]) pages.set(name, read(name));
   for (const [path, text] of pages) {
     mkdirSync(dirname(join(output, path)), { recursive: true });
     writeFileSync(join(output, path), text);

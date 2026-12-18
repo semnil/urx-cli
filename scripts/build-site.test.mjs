@@ -69,6 +69,34 @@ describe("the command reference", () => {
     }
   });
 
+  it("lists every first word in the sidebar of every page, and marks the page's own", () => {
+    const words = [...new Set(COMMANDS.map(({ path }) => path[0]))];
+    for (const [name, html] of pages) {
+      const rail = /<ul class="groups">\n([\s\S]*?)\n<\/ul>/.exec(html)[1];
+      expect([...rail.matchAll(/<a href="([^"]+)"/g)].map(([, href]) => href), name).toEqual(["index.html", ...words.map((word) => `${word}.html`)]);
+      const own = name.replace(/^ja\//, "");
+      expect([...rail.matchAll(/<a href="([^"]+)" aria-current="page"/g)].map(([, href]) => href), name).toEqual([own]);
+    }
+  });
+
+  it.each(["", "ja/"])("lists in the sidebar each setting of a page that has more than one, linked to its section (%s)", (folder) => {
+    for (const word of new Set(COMMANDS.map(({ path }) => path[0]))) {
+      const html = pages.get(`${folder}${word}.html`);
+      const sections = [...html.matchAll(/<section id="([^"]+)">/g)].map(([, id]) => id);
+      const listed = [...html.matchAll(/<li><a href="#([^"]+)" data-id="\1">/g)].map(([, id]) => id);
+      expect(listed, word).toEqual(sections.length > 1 ? sections : []);
+      expect(html.includes('<input id="toc-words"'), word).toBe(sections.length > 1);
+    }
+  });
+
+  it.each(["", "ja/"])("loads the sidebar's script on every page, and the index's filter on the index (%s)", (folder) => {
+    const root = folder === "" ? "" : "../";
+    for (const [name, html] of [...pages].filter(([each]) => each.startsWith("ja/") === (folder !== ""))) {
+      const scripts = [...html.matchAll(/<script type="module" src="([^"]+)"><\/script>/g)].map(([, src]) => src);
+      expect(scripts, name).toEqual(name.endsWith("index.html") ? [`${root}toc.js`, `${root}filter.js`] : [`${root}toc.js`]);
+    }
+  });
+
   it("holds every text of every command's help in English", () => {
     const shown = new Map([...pages].map(([name, html]) => [name, shownBy(html).replace(/\s+/g, " ")]));
     const absent = COMMANDS.flatMap((each) => textsOf(each).filter((text) => !shown.get(`${each.path[0]}.html`).includes(text.replaceAll("`", ""))));
