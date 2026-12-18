@@ -190,6 +190,10 @@ const EQ_TYPE_EFFECTS = [
   ...(GEQ_KHZ === null ? [] : ["; a rate above flex12-geq's limit reverts the bus to PEQ and clears its GEQ values"]),
 ].join("");
 
+/** What a 1-knob base gain write does (F04-E-B, F07-P-B). */
+const BASE_GAIN_EFFECTS =
+  "A write changes no band's gain: the device computes the bands from the base gains at the next 1-knob level write that changes the level, and a level written as the one it holds leaves them as they are. Turning the 1-knob on, or writing its type as intensity, replaces the base gains on the device";
+
 /** What a panel selection write does (F13-L-A, F13-L-B): it selects, and its acceptance shows nothing of the LCD's page. */
 const SELECTION_EFFECTS = "A write changes the LCD's selection only, no audio setting and no other command's target; an accepted write does not show which page the LCD shows";
 
@@ -297,6 +301,8 @@ export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
   ruled(["channel", "eq", "one-knob", "on"], "channel.eq.one-knob.on", "channel", "The channel's EQ 1-knob on or off; turning it on can reset its type and level on the device"),
   ruled(["channel", "eq", "one-knob", "type"], "channel.eq.one-knob.type", "channel", "The channel's EQ 1-knob type, which can reset its level on the device"),
   ruled(["channel", "eq", "one-knob", "level"], "channel.eq.one-knob.level", "channel", "The channel's EQ 1-knob level"),
+  // The 1-knob's base curve (F04-E-B): one gain per band, written once, with no 1-knob, type or level read or written.
+  ruled(["channel", "eq", "one-knob", "base-gain"], "channel.eq.one-knob.base-gain", "channel-band", "The base gain of one band of the channel's EQ 1-knob: the gain its intensity level scales", undefined, { effects: BASE_GAIN_EFFECTS }),
   // The SSMCS strip (F04-M-A): its internal Threshold and Makeup fields have no command.
   ruled(["channel", "ssmcs", "preset"], "channel.ssmcs.preset", "channel", "The built-in sound preset of the channel's SSMCS strip, which can change its other settings on the device"),
   ruled(["channel", "ssmcs", "comp-drive"], "channel.ssmcs.comp-drive", "channel", "The COMP drive of the channel's SSMCS strip"),
@@ -369,6 +375,8 @@ export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
   ruled(["bus", "peq", "one-knob", "on"], "bus.peq.one-knob.on", "bus", "A bus's PEQ 1-knob on or off; turning it on can reset its type on the device"),
   ruled(["bus", "peq", "one-knob", "type"], "bus.peq.one-knob.type", "bus", "The type of a bus's PEQ 1-knob, which can reset its level on the device"),
   ruled(["bus", "peq", "one-knob", "level"], "bus.peq.one-knob.level", "bus", "The level of a bus's PEQ 1-knob"),
+  // The PEQ 1-knob's base curve (F07-P-B): F04-E-B's base gains on stereo, mix-1 and mix-2.
+  ruled(["bus", "peq", "one-knob", "base-gain"], "bus.peq.one-knob.base-gain", "bus-band", "The base gain of one band of a bus's PEQ 1-knob: the gain its intensity level scales", undefined, { effects: BASE_GAIN_EFFECTS }),
   // The STREAMING delay (F07-D-A): time in milliseconds only; the frame rate is a separate display setting.
   ruled(["bus", "delay", "on"], "bus.delay.on", "bus", "The STREAMING delay on or off"),
   ruled(["bus", "delay", "time"], "bus.delay.time", "bus", "The STREAMING delay time"),
