@@ -24,7 +24,7 @@
 | `vendor/urx-device` | 共通ライブラリ。このリポジトリが取り込んだコミットのもの |
 | `scripts` | リポジトリの道具: `build-inputs.mjs` はビルドの入力を確かめ、`build-info.mjs` は版とコミットをビルドに埋め込み、`build-native.mjs` はアドオンを組み立て、`version.mjs` は CLI の版の写しをそろえる |
 | `test` | 結合テスト。組み立てたコマンドとアドオンを通し、手元で応答する Device Center の代わりを相手にする |
-| `site` | コマンドリファレンスの日本語の文・見た目・サイドバー・絞り込み。ページは `scripts/build-site.mjs` が作る |
+| `site` | コマンドリファレンスの日本語の文・見た目・サイドバー・絞り込み・アイコン・共有したときの絵。ページは `scripts/build-site.mjs` が作る |
 | `notices` | パッケージにライセンスの文が無い第三者のクレートのために、このリポジトリが記録したライセンスの文 |
 | `build-inputs.json` | ビルドに使う Node・pnpm・Rust・Inno Setup の正確な版と、Node のアーカイブと Inno Setup のインストーラのハッシュ |
 

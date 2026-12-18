@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- The urx-router icon's ground and amber, with a prompt for the command line. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#241c11"/><stop offset="1" stop-color="#120f0a"/></linearGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="22"/></filter>
+  </defs>
+  <rect width="1024" height="1024" rx="224" fill="url(#bg)"/>
+  <g fill="none" stroke="#ffb84d" stroke-width="92" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M272 332 L472 512 L272 692" filter="url(#glow)" opacity="0.5"/>
+    <path d="M272 332 L472 512 L272 692"/>
+    <path d="M552 700 L760 700" filter="url(#glow)" opacity="0.5"/>
+    <path d="M552 700 L760 700" stroke="#ffd27a"/>
+  </g>
+</svg>
