@@ -464,6 +464,11 @@ export class SettingCommand {
     this.#requested = requested;
     this.#unread = unread;
     this.#shown = shown;
+    // A target or value that every model's check refuses as invalid, such as a channel number no model has, is refused
+    // before any device is looked for (C12). One a model takes, or refuses as unsupported, waits for the connected model.
+    if (refusal === null && MODELS.every((model) => this.check(model)?.code === "invalid_input")) {
+      refuse({ code: "invalid_input", message: "The target or value is not valid on any model." });
+    }
     this.refusal = refusal;
   }
 

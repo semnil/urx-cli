@@ -826,18 +826,35 @@ describe("a meter watch's selections, rows and endings", () => {
     expect(registered(at, "/vd/meters/132:0")).toEqual(["regist", "unregist"]);
   });
 
-  it("register nothing on a model this CLI does not support, nor for a channel no model has", async () => {
+  it("register nothing on a model this CLI does not support, nor for a channel no model has, which looks for no device (C12)", async () => {
     peer = await startPeer([UNIT, { id: "<id-b>", model: "URX99", firmware: "1.5.0.1" }]);
     const unknown = await urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--device", "<id-b>", "--json"], peer.listPort);
     expect(unknown.exit).toBe(1);
     expect(records(unknown.stdout)).toEqual([
       expect.objectContaining({ data: expect.objectContaining({ device: { id: "<id-b>", model: "URX99" } }), error: { code: "unsupported_operation", message: "This CLI does not support the device's model." } }),
     ]);
-    const nowhere = await urx(["meter", "level", "watch", "--channel", "99", "--tap", "post", "--device", "<id-a>", "--json"], peer.listPort);
-    expect(nowhere.exit).toBe(2);
-    expect(records(nowhere.stdout)[0]?.error).toEqual({ code: "invalid_input", message: "channel 99 post is no meter point." });
+    const before = peer.requests.length;
+    for (const args of [
+      ["level", "watch", "--channel", "99", "--tap", "post"],
+      ["level", "watch", "--channel", "6", "--tap", "post"],
+      ["reduction", "watch", "--channel", "13", "--processor", "comp"],
+    ]) {
+      const nowhere = await urx(["meter", ...args, "--device", "<id-a>", "--json"], peer.listPort);
+      expect(nowhere.exit, args.join(" ")).toBe(2);
+      expect(records(nowhere.stdout)[0], args.join(" ")).toMatchObject({ data: { device: null }, error: { code: "invalid_input", message: expect.stringMatching(/^channel \d+ .+ is no meter point\.$/) } });
+    }
+    expect(peer.requests.slice(before)).toEqual([]);
     expect(peer.requests.filter((line) => line.includes("/vd/meters/"))).toEqual([]);
     await until(() => expect(peer?.openSockets()).toBe(0));
+  });
+
+  it("leave a channel only some model has to the connected model, which refuses it as unsupported, registering nothing", async () => {
+    // URX22 has no CH 11/12, a fixed stereo channel of URX44 and URX44V.
+    const at = await unit({ model: "URX22" });
+    const lacking = await urx(["meter", "level", "watch", "--channel", "11", "--tap", "post", "--json"], at.listPort);
+    expect(lacking.exit).toBe(1);
+    expect(records(lacking.stdout)[0]).toMatchObject({ data: { device: { id: "<id-a>", model: "URX22" } }, error: { code: "unsupported_operation", message: "This URX22 has no channel 11 post meter." } });
+    expect(at.requests.filter((line) => line.includes("/vd/meters/"))).toEqual([]);
   });
 
   it("end at a row standard output does not take, writing nothing to it after (U5, O7)", async () => {

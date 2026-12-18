@@ -152,19 +152,36 @@ describe("a command file (B1, B2, O3, O14, J1)", () => {
     expect(at.requests).toEqual([]);
   });
 
-  it("check every line against the model before the first runs: a value out of range on the last line sends no parameter request", async () => {
-    const at = await unit();
-    const path = file("channel fader set --channel 1 --value 0\nchannel fader set --channel 2 --value 50\n");
+  it("check every line against the model before the first runs: a channel URX22 lacks on the last line sends no parameter request", async () => {
+    // URX22 has no CH 11/12, a fixed stereo channel of URX44 and URX44V, so only the connected model refuses it.
+    const at = await unit({ model: "URX22" });
+    const path = file("channel fader set --channel 1 --value 0\nchannel fader set --channel 11 --value 0\n");
     const run = await urx(["run", path, "--json"], at.listPort);
     expect(run.exit).toBe(2);
     expect(records(run.stdout)).toEqual([
       expect.objectContaining({
         type: "summary",
-        data: { mode: "execute", device: { id: "<id-a>", model: "URX44" }, commands: [{ line: 1, outcome: "not_run" }, { line: 2, outcome: "not_run" }], failure_line: 2 },
+        data: { mode: "execute", device: { id: "<id-a>", model: "URX22" }, commands: [{ line: 1, outcome: "not_run" }, { line: 2, outcome: "not_run" }], failure_line: 2 },
         error: expect.objectContaining({ code: "invalid_input" }),
       }),
     ]);
     expect(at.requests).toEqual(CONNECT);
+  });
+
+  it("refuse a line that every model refuses as invalid, a value out of range or a channel no model has, before any device is looked for (C12)", async () => {
+    const at = await unit();
+    for (const line of ["channel fader set --channel 2 --value 50", "channel fader get --channel 13"]) {
+      const run = await urx(["run", file(`channel fader set --channel 1 --value 0\n${line}\n`), "--json"], at.listPort);
+      expect(run.exit, line).toBe(2);
+      expect(records(run.stdout), line).toEqual([
+        expect.objectContaining({
+          type: "summary",
+          data: { mode: "execute", device: null, commands: [{ line: 1, outcome: "not_run" }, { line: 2, outcome: "not_run" }], failure_line: 2 },
+          error: expect.objectContaining({ code: "invalid_input", message: "Line 2: The target or value is not valid on any model." }),
+        }),
+      ]);
+    }
+    expect(at.requests).toEqual([]);
   });
 
   it("check every read's target against the model before the first line runs: an FX parameter its bus or effect lacks sends nothing (B2)", async () => {

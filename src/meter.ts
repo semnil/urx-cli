@@ -15,6 +15,7 @@ import {
   LEVEL_TAPS,
   METER_BUSES,
   METER_PROCESSORS,
+  MODELS,
   pointLevel,
   type MeterAddress,
   type MeterPoint,
@@ -211,8 +212,10 @@ export async function runMeter(io: MeterIo, request: MeterRequest, json: boolean
 
   const parsed = targetOf(request);
   const target = "code" in parsed ? null : parsed;
-  if ("code" in parsed) run.stop(parsed);
   const where = target === null ? command : whereOf(target);
+  if ("code" in parsed) run.stop(parsed);
+  // A point every model's catalog refuses as invalid, such as a channel no model has, is refused before discovery (C12).
+  else if (MODELS.every((model) => pointOf(model, parsed) === "invalid_input")) run.stop(refused(`${where} is no meter point.`));
 
   // Set inside the connection callback, which TypeScript cannot follow.
   let device = null as VerifiedDevice | null;
@@ -225,8 +228,9 @@ export async function runMeter(io: MeterIo, request: MeterRequest, json: boolean
       device = connected.device;
       if (run.first() !== null) return;
       const point = pointOf(connected.device.model, target);
+      // Some model has the point, or it would have been refused before discovery: the connected model lacks it.
       if (typeof point === "string") {
-        run.stop(point === "unsupported_operation" ? { code: point, message: `This ${connected.device.model} has no ${where} meter.` } : refused(`${where} is no meter point.`));
+        run.stop({ code: "unsupported_operation", message: `This ${connected.device.model} has no ${where} meter.` });
         return;
       }
       const { connection, notifications } = connected.opened;

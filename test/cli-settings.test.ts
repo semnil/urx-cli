@@ -102,17 +102,32 @@ describe("get of a basic channel control", () => {
     expect(at.requests.filter((line) => line.includes("/vd/parameters/"))).toEqual(["<id-a> get /vd/parameters/266:0:0", "<id-a> get /vd/parameters/212:0:0"]);
   });
 
-  it("refuse a target the model lacks, or a side on a mono channel, without a parameter request", async () => {
+  it("refuse a target no model has, or a side on a channel that is mono on every model, before any device is looked for (C12)", async () => {
     const at = await unit();
     for (const args of [
       ["channel", "fader", "get", "--channel", "6"],
+      ["channel", "fader", "set", "--channel", "0", "--value", "0"],
+      ["channel", "eq", "on", "set", "--channel", "99", "--value", "on", "--dry-run"],
       ["channel", "polarity", "get", "--channel", "1", "--side", "left"],
       ["channel", "polarity", "get", "--channel", "5"],
+      ["channel", "stereo-link", "get", "--channel", "13"],
     ]) {
       const result = await urx([...args, "--json"], at.listPort);
       expect(result.exit, args.join(" ")).toBe(2);
-      expect(JSON.parse(result.stdout).error.code).toBe("invalid_input");
+      expect(JSON.parse(result.stdout).error, args.join(" ")).toEqual({ code: "invalid_input", message: "The target or value is not valid on any model." });
     }
+    expect(at.requests).toEqual([]);
+  });
+
+  it("refuse a target only the connected model lacks once it is connected, without a parameter request, and leave an unsupported one to the model", async () => {
+    // URX22 has no CH 11/12, a fixed stereo channel of URX44 and URX44V; a fixed stereo channel has no mono pair's link on any model.
+    const at = await unit({ model: "URX22" });
+    const lacking = await urx(["channel", "fader", "get", "--channel", "11", "--json"], at.listPort);
+    expect(lacking.exit).toBe(2);
+    expect(JSON.parse(lacking.stdout).error.code).toBe("invalid_input");
+    expect(at.requests).toEqual(CONNECT);
+    const unsupported = await urx(["channel", "stereo-link", "get", "--channel", "5", "--json"], at.listPort);
+    expect(JSON.parse(unsupported.stdout).error.code).toBe("unsupported_operation");
     expect(at.requests.filter((line) => line.includes("/vd/parameters/"))).toEqual([]);
   });
 });
@@ -1479,7 +1494,8 @@ describe("the oscillator, device, integration, panel, scene and recorder setting
       const result = JSON.parse((await urx(["panel", "stereo-selection", "set", ...args, "--json"], at.listPort)).stdout);
       expect(result.error.code, args.join(" ")).toBe("invalid_input");
     }
-    expect(parameterRequests(at.requests.slice(refused))).toEqual([]);
+    // Each names an element no model has, or is no form the command takes: none looks for a device (C12).
+    expect(at.requests.slice(refused)).toEqual([]);
     // The selection takes no --value.
     expect((await urx(["panel", "stereo-selection", "set", "--channel", "5", "--side", "left", "--value", "channel-5-left"], at.listPort)).exit).toBe(2);
   });
