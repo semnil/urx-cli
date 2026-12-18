@@ -158,14 +158,14 @@ export function renderSite({ commands, reading: { usageOf, written, parametersOf
     /** The sidebar: every first word, and the commands of the page's word where it has more than one setting. */
     const sidebar = (current) => {
       const marked = (word) => (word === current ? ' aria-current="page"' : "");
-      const topics = current === null ? [] : topicsByWord.get(current);
+      const topics = topicsByWord.get(current) ?? [];
       const list = topics.length <= 1 ? "" : `
 <div class="topics">
 <label for="toc-words">${words.filterPage}</label>
 <input id="toc-words" type="search" placeholder="${words.pageHint}" autocomplete="off" spellcheck="false">
 <p id="toc-none" hidden>${words.none}</p>
 <ul>
-${topics.map(({ id, path }) => `<li><a href="#${id}" data-id="${id}"><code>${path.slice(1).join(" ")}</code></a></li>`).join("\n")}
+${topics.map(({ id, path }) => `<li><a href="#${id}"><code>${path.slice(1).join(" ")}</code></a></li>`).join("\n")}
 </ul>
 </div>`;
       return `<nav id="toc" aria-label="${words.contents}">
@@ -176,7 +176,8 @@ ${[...groups.keys()].map((word) => `<li><a href="${word}.html"${marked(word)}><c
 </nav>`;
     };
 
-    const page = (file, title, main, current, scripts = []) => {
+    const page = (file, title, main, scripts = []) => {
+      const current = file === "index.html" ? null : file.replace(/\.html$/, "");
       const address = (each) => `${SITE}${folderOf(each)}${file === "index.html" ? "" : file}`;
       const other = LANGUAGES.find((candidate) => candidate !== language);
       pages.set(`${folderOf(language)}${file}`, `<!doctype html>
@@ -189,6 +190,7 @@ ${[...groups.keys()].map((word) => `<li><a href="${word}.html"${marked(word)}><c
 <link rel="canonical" href="${address(language)}">
 ${LANGUAGES.map((each) => `<link rel="alternate" hreflang="${each}" href="${address(each)}">`).join("\n")}
 <link rel="stylesheet" href="${root}style.css">
+<link rel="modulepreload" href="${root}match.js">
 ${["toc.js", ...scripts].map((name) => `<script type="module" src="${root}${name}"></script>`).join("\n")}
 </head>
 <body>
@@ -229,7 +231,7 @@ ${words.reading.map((line) => `<li>${line}</li>`).join("\n")}
 <input id="words" type="search" placeholder="${words.hint}" autocomplete="off" spellcheck="false">
 <p id="count" role="status" data-count="${words.count}" data-none="${words.none}"></p>
 </div>
-${lists.join("\n")}`, null, ["filter.js"]);
+${lists.join("\n")}`, ["filter.js"]);
 
     for (const [word, members] of groups) {
       const topics = topicsByWord.get(word);
@@ -263,7 +265,7 @@ ${[...describe, ...runs, ...notes, ...table].join("\n")}
       // As its usage lines are written: without `urx` where no command of the page runs in a shell.
       const name = members.some((command) => command.modes.includes("one-shot")) ? `urx ${word}` : word;
       page(`${word}.html`, `${name} - ${words.title}`, `<h1><code>${name}</code></h1>
-${sections.join("\n")}`, word);
+${sections.join("\n")}`);
     }
   }
 
