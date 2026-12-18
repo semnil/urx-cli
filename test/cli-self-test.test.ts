@@ -403,16 +403,16 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     }
   });
 
-  it("tests an LCD selection of no fixed stereo channel, and writes it back as the unit stored it (ST-29)", async () => {
-    // Raw 0 is no stereo channel and side (F13-L-A): the panel selection reads unmapped, which no command writes.
-    const values = { ...fullUnit("URX22"), "762:0:0": 0 };
+  it("tests an LCD selection that names no element, and writes it back as the unit stored it (ST-29)", async () => {
+    // Raw 512 names no element (F13-L-B): the panel selection reads unmapped, which no command writes.
+    const values = { ...fullUnit("URX22"), "762:0:0": 512 };
     const { peer, state } = await unit("URX22", values);
     const run = await urx(["self-test", "--json"], peer.listPort);
     expect(run.exit).toBe(0);
     const record = result(run.stdout);
     expect(record.error).toBeNull();
     expect(record.data).toMatchObject({ refused: false, restored: true, restore_lines: [] });
-    expect(itemOf(record, "panel.stereo-selection", {})).toMatchObject({ captured: "unmapped", verdict: "round_tripped", stored: [{ kind: "numeric", value: "0" }], restore_read: "unmapped", final_read: "unmapped" });
+    expect(itemOf(record, "panel.stereo-selection", {})).toMatchObject({ captured: "unmapped", verdict: "round_tripped", stored: [{ kind: "numeric", value: "512" }], restore_read: "unmapped", final_read: "unmapped" });
     expect(writesOf(peer.requests).filter((key) => key === "762:0:0")).toHaveLength(2);
     expectAsRead(state(), values);
     const human = await urx(["self-test"], peer.listPort);
@@ -423,8 +423,30 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     expect(dry.stdout).toMatch(/\ncheck: [0-9]+ items to write, 1 of them to write back as the unit stores them, /);
   });
 
+  it("tests an LCD selection with the next element the model's selection names, wrapping from the last bus (F13-L-B)", async () => {
+    // URX22: CH 1 is raw 0, CH 9/10 right raw 263, FX 1 raw 768 and MIX 2 raw 1282: a stereo side goes on to the first bus,
+    // and the last bus wraps to the first mono channel.
+    for (const [raw, captured, next] of [
+      [263, "channel-9-right", 768],
+      [1282, "mix-2", 0],
+    ] as const) {
+      const values = { ...fullUnit("URX22"), "762:0:0": raw };
+      const { peer, state, writes } = await unit("URX22", values);
+      const run = await urx(["self-test", "--json"], peer.listPort);
+      expect(run.exit, captured).toBe(0);
+      const record = result(run.stdout);
+      expect(itemOf(record, "panel.stereo-selection", {}), captured).toMatchObject({ captured, verdict: "round_tripped", final_read: captured });
+      expect(
+        writes.filter((write) => write.key === "762:0:0").map((write) => Number(write.value)),
+        captured,
+      ).toEqual([next, raw]);
+      expectAsRead(state(), values);
+      await peer.close();
+    }
+  });
+
   it("writes a value back once more as the unit stored it, when its write back read as another value (ST-29, ST-31)", async () => {
-    const values = { ...fullUnit("URX22"), "762:0:0": 0 };
+    const values = { ...fullUnit("URX22"), "762:0:0": 512 };
     // The selection's write back as stored is taken as channel 3 right, not its test value; its second write back is taken.
     let writesOfIt = 0;
     const { peer, state, writes } = await unit("URX22", values, { storeWrite: (path) => (path.endsWith("/762:0:0") && ++writesOfIt === 2 ? 257 : undefined) });
@@ -433,13 +455,13 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     const record = result(run.stdout);
     expect(itemOf(record, "panel.stereo-selection", {})).toMatchObject({ verdict: "restore_mismatch", rewrite_read: "unmapped" });
     expect(rewritten(record, writes)).toEqual(["762:0:0"]);
-    expect(String(writes.at(-1)?.value)).toBe("0");
+    expect(String(writes.at(-1)?.value)).toBe("512");
     expect(record.data).toMatchObject({ restored: true, restore_lines: [], left_without_line: [] });
     expectAsRead(state(), values);
   });
 
   it("lists a value to write back as the unit stored it with no restore line, after a stop at once", async () => {
-    const values = { ...fullUnit("URX22"), "762:0:0": 0 };
+    const values = { ...fullUnit("URX22"), "762:0:0": 512 };
     // A Console Lock once the selection's test write is answered, at the run's next request, which it sends only after that
     // answer: its write back is not sent.
     let armed = false;
@@ -459,7 +481,7 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     const record = result(run.stdout);
     expect(itemOf(record, "panel.stereo-selection", {})?.verdict).toBe("not_restored");
     expect((record.data.restore_lines as string[]).some((line) => line.startsWith("panel stereo-selection set"))).toBe(false);
-    expect(record.data.left_without_line).toEqual([{ setting: "panel.stereo-selection", target: {}, captured: "unmapped", stored: [{ kind: "numeric", value: "0" }] }]);
+    expect(record.data.left_without_line).toEqual([{ setting: "panel.stereo-selection", target: {}, captured: "unmapped", stored: [{ kind: "numeric", value: "512" }] }]);
     // The same, from a unit as first read, in the human output.
     await first.peer.close();
     const again = await unit("URX22", values, locking);
@@ -469,7 +491,7 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
 
   it("takes a value its write cannot give back as unread where its read as stored fails, and writes no setting whose write changes others", async () => {
     // The selection reads unmapped, then the unit refuses its read as stored, and reads it again at the end.
-    const { peer } = await unit("URX22", { ...fullUnit("URX22"), "762:0:0": 0 }, { readSequences: { "/vd/parameters/762:0:0": [0, { code: 404 }, 0] } });
+    const { peer } = await unit("URX22", { ...fullUnit("URX22"), "762:0:0": 512 }, { readSequences: { "/vd/parameters/762:0:0": [512, { code: 404 }, 512] } });
     const run = await urx(["self-test", "--json"], peer.listPort);
     const record = result(run.stdout);
     expect(itemOf(record, "panel.stereo-selection", {})).toMatchObject({ verdict: "unread", stored: null });
@@ -479,15 +501,15 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
 
   it("takes a notification of a value written back as stored after its final read, and writes it back once more", async () => {
     // After the selection's final read (its capture, its read as stored, its read after the side-effect round trips, its test
-    // read, its read after its write back, its final read), the unit moves it to another value no stereo channel has, and
+    // read, its read after its write back, its final read), the unit moves it to another value that names no element, and
     // notifies it.
     let reads = 0;
-    const { peer, state, writes } = await unit("URX22", { ...fullUnit("URX22"), "762:0:0": 0 }, {
+    const { peer, state, writes } = await unit("URX22", { ...fullUnit("URX22"), "762:0:0": 512 }, {
       onRead: (key, parameters) => {
         if (key !== "762:0:0" || ++reads !== 6) return;
         queueMicrotask(() => {
-          (parameters as Map<string, number | string>).set("762:0:0", 1);
-          peer?.notify("<id-a>", "/vd/parameters/762:0:0", 1);
+          (parameters as Map<string, number | string>).set("762:0:0", 513);
+          peer?.notify("<id-a>", "/vd/parameters/762:0:0", 513);
         });
       },
     });
@@ -496,7 +518,7 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     const record = result(run.stdout);
     expect(itemOf(record, "panel.stereo-selection", {})).toMatchObject({ verdict: "round_tripped", final_read: "unmapped", rewrite_read: "unmapped" });
     expect(rewritten(record, writes)).toEqual(["762:0:0"]);
-    expect(String(state().get("762:0:0"))).toBe("0");
+    expect(String(state().get("762:0:0"))).toBe("512");
   });
 
   it("takes a value as unread where its read as stored is not the value first read, and writes it not", async () => {
@@ -838,7 +860,7 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
       ["a name held as a preset", "URX22", name, "channel.name", { channel: 1 }, 3, 1, null, 0],
       // A selection written back as stored: its capture, its read as stored, its read after the side-effect round trips, its
       // test read and its read after its write back.
-      ["a value written back as stored", "URX22", "762:0:0", "panel.stereo-selection", {}, 0, 5, null, 1],
+      ["a value written back as stored", "URX22", "762:0:0", "panel.stereo-selection", {}, 512, 5, null, 1],
     ] as const) {
       const sequence = [...Array.from({ length: from }, () => null), { code: 404 }];
       const { peer } = await unit(model, { ...fullUnit(model), [key]: value }, { readSequences: { [`/vd/parameters/${key}`]: sequence } });
@@ -869,7 +891,7 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
       ["a pan refused after its second write back", pan, "channel.pan", { channel: 1 }, 10, 5, 5],
       // A selection written back as stored, its first write back stored as raw 257 (a stereo channel's right side): its
       // capture, its read as stored and its read after the side-effect round trips come first.
-      ["a value written back as stored", "762:0:0", "panel.stereo-selection", {}, 0, 257, 7],
+      ["a value written back as stored", "762:0:0", "panel.stereo-selection", {}, 512, 257, 7],
     ] as const) {
       // Its first write back stores another value; its second is taken as written.
       let writes = 0;
@@ -3174,8 +3196,8 @@ describe("a self-test stopped while a request is unanswered (ST-5, I3)", { timeo
     { label: "the recorder state's read before the capture", model: "URX44V", at: "get 836:0:0", count: 1, presses: 2 },
     { label: "a source pair's capture read as stored", model: "URX44V", at: `get ${mainLeft}`, count: 1, presses: 1 },
     { label: "a source pair's capture read as stored", model: "URX44V", at: `get ${mainLeft}`, count: 1, presses: 2 },
-    // An LCD selection of no stereo channel is read again as the unit stores it, before any write (ST-29).
-    { label: "the read as stored of a value its write cannot give back", model: "URX22", at: "get 762:0:0", count: 2, presses: 1, values: { "762:0:0": 0 } },
+    // An LCD selection that names no element is read again as the unit stores it, before any write (ST-29).
+    { label: "the read as stored of a value its write cannot give back", model: "URX22", at: "get 762:0:0", count: 2, presses: 1, values: { "762:0:0": 512 } },
     // FX 1's REV-X Room Size, read a third time by the Reverb Time's plan, which reads it of the unit.
     // The Reverb Time is left untested: its plan was stopped, not refused.
     {
@@ -3273,9 +3295,9 @@ describe("what a self-test knows of an item after its writes (ST-19, ST-22)", { 
 
   it("lists a value written back as the unit stored it whose write back a stop left unconfirmed, and not one its notification confirmed (ST-29)", async () => {
     for (const ignored of [true, false]) {
-      // Raw 0 is no stereo channel and side, written back as stored. That write back is ignored, with no notification, or
+      // Raw 512 names no element, written back as stored. That write back is ignored, with no notification, or
       // taken and notified; a Console Lock comes at the next write, before the write back is read.
-      const values = { ...fullUnit("URX22"), "762:0:0": 0 };
+      const values = { ...fullUnit("URX22"), "762:0:0": 512 };
       let selectionWrites = 0;
       let stopAt = false;
       const { peer } = await unit("URX22", values, {
@@ -3294,7 +3316,7 @@ describe("what a self-test knows of an item after its writes (ST-19, ST-22)", { 
       // No command writes a value as stored: an item left not known is listed with no line.
       expect((record.data.restore_lines as string[]).some((line) => line.startsWith("panel stereo-selection")), `ignored: ${ignored}`).toBe(false);
       if (ignored) {
-        expect(item).toMatchObject({ verdict: "unconfirmed", stored: [{ kind: "numeric", value: "0" }] });
+        expect(item).toMatchObject({ verdict: "unconfirmed", stored: [{ kind: "numeric", value: "512" }] });
         expect(listed).toContain("panel.stereo-selection");
       } else {
         expect(item?.verdict).not.toBe("unconfirmed");

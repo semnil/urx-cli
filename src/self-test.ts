@@ -16,6 +16,7 @@ import {
   INSERT_FX_PARAMETER_RULES,
   isDecimalValue,
   KNOB_RULES,
+  MONO_CHANNELS,
   settingDefinitions,
   STEREO_CHANNELS,
   type FxParameterRule,
@@ -53,7 +54,7 @@ import {
   type WriteProgress,
 } from "@urx/device-control/operations";
 import { COMMANDS } from "./cli/commands.js";
-import { isWritable, SETTING_BINDINGS, type SettingBinding } from "./cli/settings.js";
+import { isWritable, SELECTION_BUSES, selectionArguments, SETTING_BINDINGS, type SettingBinding } from "./cli/settings.js";
 import { argumentText } from "./command-file.js";
 import { CommandRun, type Outcome } from "./command-run.js";
 import { onConnection, type ConsoleCommand, type VerifiedDevice } from "./connect.js";
@@ -347,8 +348,13 @@ function candidates(model: Model, item: Item, context?: number): unknown[] {
       // The model's pairs: the planner then refuses one the destination's write does not take (F07-R-B).
       return rotation((rule.byModel[model] as readonly { readonly token: string }[]).map((pair) => pair.token), own);
     case "stereo-selection":
+      // Every element the model's selection names (F13-L-B): its mono channels, its fixed stereo channels' sides and the buses.
       return rotation(
-        STEREO_CHANNELS[model].flatMap((channel) => [`channel-${channel}-left`, `channel-${channel}-right`]),
+        [
+          ...MONO_CHANNELS[model].map((channel) => `channel-${channel}`),
+          ...STEREO_CHANNELS[model].flatMap((channel) => [`channel-${channel}-left`, `channel-${channel}-right`]),
+          ...SELECTION_BUSES,
+        ],
         own,
       );
     case "name":
@@ -409,10 +415,8 @@ function valueArgument(value: unknown): string {
 function setLine(binding: SettingBinding, target: Target, value: unknown): string {
   const given: Record<string, string | number> = { ...target };
   if (binding.target === "knob") Object.assign(given, value as Triple);
-  else if (binding.selection === true) {
-    const match = /^channel-([0-9]+)-(left|right)$/.exec(String(value));
-    if (match !== null) Object.assign(given, { channel: match[1], side: match[2] });
-  } else given["value"] = valueArgument(value);
+  else if (binding.selection === true) Object.assign(given, selectionArguments(String(value)));
+  else given["value"] = valueArgument(value);
   // Every bound writable setting has its set command.
   const set = COMMANDS.find((command) => command.path.join(" ") === [...binding.path, "set"].join(" ")) as (typeof COMMANDS)[number];
   const args = set.arguments.filter((spec) => given[spec.name] !== undefined).map((spec) => `--${spec.name}=${argumentText(String(given[spec.name]))}`);

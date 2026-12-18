@@ -492,34 +492,38 @@ describe("the oscillator, device, integration, panel, scene and recorder setting
     expect(parseValue(flag, "on")).toBeUndefined();
   });
 
-  it("take a fixed stereo channel and side as its token, and name each model's channels (F13-L)", () => {
+  it("take an element's token as given, and say what a read gives (F13-L-B)", () => {
     const selection = valueRuleOf("panel.stereo-selection") as Parameters<typeof parseValue>[0];
     // The token as given: urx-device maps it on the model, or refuses it.
-    expect([parseValue(selection, "channel-3-right"), parseValue(selection, "")]).toEqual(["channel-3-right", ""]);
-    expect([valueJson(selection, "unmapped"), valueText(selection, "channel-5-left")]).toEqual(["unmapped", "channel-5-left"]);
+    expect([parseValue(selection, "channel-3-right"), parseValue(selection, "channel-1"), parseValue(selection, "mix-1"), parseValue(selection, "")]).toEqual(["channel-3-right", "channel-1", "mix-1", ""]);
+    expect([valueJson(selection, "unmapped"), valueText(selection, "channel-5-left"), valueText(selection, "stream")]).toEqual(["unmapped", "channel-5-left", "stream"]);
     expect(settingValueHelp("panel.stereo-selection")).toEqual({
-      value: "channel-N-left or channel-N-right, where N is a fixed stereo channel by its first number: 3, 5, 7, 9 on URX22; 5, 7, 9, 11 on URX44; 5, 7, 9, 11 on URX44V; or unmapped, for any other selection, which this command does not name",
-      placeholder: "channel-<n>-left|right",
+      value: "channel-N for a mono channel, channel-N-left or channel-N-right for a fixed stereo channel by its first number, the bus's name for a bus (fx-1, fx-2, stereo, stream, mix-1 or mix-2), or unmapped for a selection that names none of them",
+      placeholder: "<element>",
     });
   });
 
-  it("write a panel selection from --channel and --side, with no --value, and say what a read gives (F13-L-A)", () => {
+  it("write a panel selection from --channel, --side or --bus, with no --value, and say what a read gives (F13-L-A, F13-L-B)", () => {
     const set = renderHelp(["panel", "stereo-selection", "set"], "one-shot");
-    expect(set).toContain("Usage: urx panel stereo-selection set --channel <n> --side left|right [--device <device-id>] [--json] [--verbose] [--dry-run]\n");
+    expect(set).toContain("Usage: urx panel stereo-selection set [--channel <n>] [--side left|right] [--bus <bus>] [--device <device-id>] [--json] [--verbose] [--dry-run]\n");
     expect(set).not.toContain("--value");
     expect(set).toContain(
-      "--channel <n>         The fixed stereo channel to select, by its first number: 3, 5, 7, 9 on URX22; 5, 7, 9, 11 on URX44 and URX44V. A mono channel is refused as unsupported; a stereo channel's second number, or a channel the model lacks, as invalid\n",
+      "--channel <n>         The channel to select. Without --side, a mono channel by its number: 1, 2 on URX22; 1, 2, 3, 4 on URX44 and URX44V. With --side, a fixed stereo channel by its first number: 3, 5, 7, 9 on URX22; 5, 7, 9, 11 on URX44 and URX44V. A stereo channel's second number, a channel the model lacks, a mono channel with --side or a fixed stereo channel without it is refused as invalid\n",
     );
+    expect(set).toContain("--side left|right     With --channel, the side of the fixed stereo channel to select\n");
+    expect(set).toContain("--bus <bus>           The bus to select, given without --channel or --side: fx-1, fx-2, stereo, stream, mix-1 or mix-2\n");
     expect(set).toContain("\nA write changes the LCD's selection only, no audio setting and no other command's target; an accepted write does not show which page the LCD shows.\n");
     for (const verb of ["get", "watch"]) {
       const read = renderHelp(["panel", "stereo-selection", verb], "one-shot");
       expect(read, verb).toContain(
-        "\nA read gives channel-N-left or channel-N-right, where N is a fixed stereo channel by its first number: 3, 5, 7, 9 on URX22; 5, 7, 9, 11 on URX44; 5, 7, 9, 11 on URX44V; or unmapped, for any other selection, which this command does not name.\n",
+        "\nA read gives channel-N for a mono channel, channel-N-left or channel-N-right for a fixed stereo channel by its first number, the bus's name for a bus (fx-1, fx-2, stereo, stream, mix-1 or mix-2), or unmapped for a selection that names none of them.\n",
       );
       // A read takes no target: the selection is the unit's one.
       expect(read, verb).not.toContain("--channel");
+      expect(read, verb).not.toContain("--bus");
     }
     expect(parse(["panel", "stereo-selection", "get", "--channel", "5"], "one-shot").kind).toBe("error");
+    expect(parse(["panel", "stereo-selection", "get", "--bus", "stereo"], "one-shot").kind).toBe("error");
   });
 
   it("say what a write reads first, and the models a setting is on, from the shared rule (F11-C-A, F11-U-A)", () => {

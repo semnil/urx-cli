@@ -160,10 +160,10 @@ describe("a setting watch (M1, M3, M4, O15)", () => {
     expect(at.requests.filter((line) => line.includes("/vd/parameters/") && line !== `<id-a> get ${FADER}`)).toEqual([]);
   });
 
-  it("watch the panel's fixed-stereo selection from a channel to unmapped and back, an unmapped value as one (F13-L-A)", async () => {
+  it("watch the panel's selection from a channel to unmapped and to a bus, an unmapped value as one (F13-L-A, F13-L-B)", async () => {
     const PANEL = "/vd/parameters/762:0:0";
-    // URX44: 258 is CH 7/8 left; 0 and 768 are both unmapped, one value to a watch.
-    const at = await unit({ readSequences: { [PANEL]: [258, 0, 768, 258] } });
+    // URX44: 258 is CH 7/8 left; 512 and 769 are both unmapped, one value to a watch; 1024 is STEREO.
+    const at = await unit({ readSequences: { [PANEL]: [258, 512, 769, 1024] } });
     const interrupt = interrupts();
     const pending = urx(["panel", "stereo-selection", "watch", "--json"], at.listPort, { interrupts: interrupt });
     await until(() => expect(reads(at, PANEL)).toBeGreaterThanOrEqual(5));
@@ -175,7 +175,7 @@ describe("a setting watch (M1, M3, M4, O15)", () => {
     expect(lines.slice(0, 3).map((line) => [line.data.target, line.data.reading.value])).toEqual([
       [{}, "channel-7-left"],
       [{}, "unmapped"],
-      [{}, "channel-7-left"],
+      [{}, "stereo"],
     ]);
     expect(at.requests.filter((line) => line.includes("/vd/parameters/") && line !== `<id-a> get ${PANEL}`)).toEqual([]);
   });

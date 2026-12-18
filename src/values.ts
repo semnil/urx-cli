@@ -8,7 +8,6 @@ import {
   isDecimalValue,
   MODELS,
   settingDefinitions,
-  STEREO_CHANNELS,
   type ChannelName,
   type ContextStopsRule,
   type DecimalValue,
@@ -169,7 +168,7 @@ export function parseValue(rule: Supported, text: string): unknown {
       // The exact text, an empty one included: urx-device checks its length and characters and never changes it (F03-K).
       return text;
     case "stereo-selection":
-      // A fixed stereo channel and side as its token: urx-device maps it on the model, or refuses it (F13-L).
+      // An element's token (a channel, a fixed stereo channel and side, a bus): urx-device maps it on the model, or refuses it (F13-L-B).
       return text;
     case "source-pair":
       // A pair some model has (F07-R-B): urx-device then refuses one this model or destination lacks. No write takes split.
@@ -320,13 +319,11 @@ export function ruleHelp(rule: Supported): { readonly value: string; readonly pl
         value: "One source for both sides, written left then right: a bus's left and right, a mono channel on both sides, a fixed stereo channel by its first number, or a mono pair in order (channel-N-M)",
         placeholder: "<source>",
       };
-    case "stereo-selection": {
-      const byModel = MODELS.map((model) => `${STEREO_CHANNELS[model].join(", ")} on ${model}`);
+    case "stereo-selection":
       return {
-        value: `channel-N-left or channel-N-right, where N is a fixed stereo channel by its first number: ${byModel.join("; ")}; or ${rule.unmapped}, for any other selection, which this command does not name`,
-        placeholder: "channel-<n>-left|right",
+        value: `channel-N for a mono channel, channel-N-left or channel-N-right for a fixed stereo channel by its first number, the bus's name for a bus (${alternatives(rule.buses.map((bus) => bus.token))}), or ${rule.unmapped} for a selection that names none of them`,
+        placeholder: "<element>",
       };
-    }
     case "name":
       return {
         value: `A name of up to ${rule.maxCodePoints} characters (Unicode code points), sent exactly as given, its spaces included; an empty value sets an empty name, and a control character is refused`,
