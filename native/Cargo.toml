@@ -1,7 +1,7 @@
 [package]
 name = "urx-cli-native"
 # Generated from the root package.json version by scripts/version.mjs.
-version = "0.1.0"
+version = "0.2.0"
 description = "Node-API addon of the urx command over the urx-device transport"
 license = "MIT"
 edition = "2021"
