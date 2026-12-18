@@ -13,51 +13,50 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Each platform reports its own result and first step to ci-required. A
-  # matrix would give the gate only one result for both runners.
+  # Each job reports its own result and first step to ci-required. A matrix
+  # would give the gate only one result for every runner.
   typescript-macos:
     runs-on: macos-latest
     timeout-minutes: 30
     outputs:
       ran: ${{ steps.ran.outputs.ran }}
     steps: &typescript-steps
-      - id: ran
+      - &ran
+        id: ran
         shell: bash
         run: echo "ran=true" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
         with:
           submodules: true
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - &pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         timeout-minutes: 5
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         timeout-minutes: 5
         with:
           node-version-file: .node-version
           cache: pnpm
       # Installs the toolchain and components pinned in rust-toolchain.toml.
-      - run: rustup toolchain install --no-self-update
+      - &rust
+        run: rustup toolchain install --no-self-update
         timeout-minutes: 5
-      - run: pnpm install --frozen-lockfile
+      - &install
+        run: pnpm install --frozen-lockfile
         timeout-minutes: 5
-      - run: pnpm build-inputs:check
-      - run: pnpm version:check
-      - run: pnpm typecheck
       - run: pnpm build
       # The command reference pages.yml publishes: every help text has its Japanese.
       - run: pnpm build:site
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-        timeout-minutes: 10
-      - run: cargo test --workspace --locked
-        timeout-minutes: 10
       - run: pnpm build:native
         timeout-minutes: 10
       # macOS measures the coverage the `coverage` job uploads; Windows runs the same tests
-      # without it.
-      - run: pnpm test:coverage
+      # without it. The scripts' tests run in the package job, but the site build's, which
+      # reaches src/ code no other test does.
+      - run: pnpm test:coverage src/ test/ scripts/build-site
         if: runner.os == 'macOS'
-      - run: pnpm test
+      - run: pnpm test src/ test/ scripts/build-site
         if: runner.os != 'macOS'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: runner.os == 'macOS'
@@ -72,6 +71,38 @@ jobs:
           # GitHub re-runs a failed job up to 30 days after the run, and a re-run of the
           # `coverage` job alone takes this report from the run, not a new one.
           retention-days: 30
+
+  typescript-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    outputs:
+      ran: ${{ steps.ran.outputs.ran }}
+    steps: *typescript-steps
+
+  # Beside the platform's tests, not after them: none of these steps reads what
+  # the typescript job builds.
+  package-macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    outputs:
+      ran: ${{ steps.ran.outputs.ran }}
+    steps: &package-steps
+      - *ran
+      - *checkout
+      - *pnpm
+      - *node
+      - *rust
+      - *install
+      - run: pnpm build-inputs:check
+      - run: pnpm version:check
+      # Also builds the control package that the scripts' tests read.
+      - run: pnpm typecheck
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        timeout-minutes: 10
+      - run: cargo test --workspace --locked
+        timeout-minutes: 10
+      - run: pnpm test scripts/ --exclude scripts/build-site.test.mjs
       # The release build exports the commit under test and builds it again there.
       - run: pnpm build:release
         timeout-minutes: 15
@@ -158,18 +189,18 @@ jobs:
         env:
           URX_DISPOSABLE_MACHINE: "1"
 
-  typescript-windows:
+  package-windows:
     runs-on: windows-latest
     timeout-minutes: 30
     outputs:
       ran: ${{ steps.ran.outputs.ran }}
-    steps: *typescript-steps
+    steps: *package-steps
 
   # The upload to Codecov, apart from the jobs that install, build and test, so the OIDC
   # token Codecov's tokenless upload exchanges is requested by no job that runs the
   # project's dependencies or code.
   coverage:
-    needs: [typescript-macos, typescript-windows]
+    needs: [typescript-macos]
     runs-on: ubuntu-latest
     # A failure anywhere in this job fails a pull request, where `ci-required` requires it,
     # and leaves a push to main's run green, as its upload step does.
@@ -206,13 +237,13 @@ jobs:
   # .github/required-checks.json lists. `if: always()` keeps it from being skipped
   # when a job it needs fails: a skipped required check reports success.
   ci-required:
-    needs: [typescript-macos, typescript-windows, coverage]
+    needs: [typescript-macos, typescript-windows, package-macos, package-windows, coverage]
     if: always()
     runs-on: ubuntu-latest
     permissions: {}
     timeout-minutes: 5
     steps:
-      - name: Check both platforms and, on pull requests, coverage
+      - name: Check each platform's two jobs and, on pull requests, coverage
         shell: bash
         env:
           NEEDS: ${{ toJSON(needs) }}
@@ -220,8 +251,7 @@ jobs:
         run: |
           if ! jq -e --arg event "$EVENT" '
             def passed: .result == "success" and .outputs.ran == "true";
-            (.["typescript-macos"] | passed) and
-            (.["typescript-windows"] | passed) and
+            all(.["typescript-macos", "typescript-windows", "package-macos", "package-windows"]; passed) and
             ($event != "pull_request" or .coverage.result == "success")
           ' <<< "$NEEDS" > /dev/null; then
             echo "::error::CI did not pass — $(jq -c . <<< "$NEEDS")"
