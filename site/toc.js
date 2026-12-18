@@ -40,6 +40,7 @@ settle();
 narrow.addEventListener("change", settle);
 
 const links = new Map([...toc.querySelectorAll(".topics a")].map((link) => [link.hash.slice(1), link]));
+const input = document.getElementById("toc-words");
 let marked = null;
 
 toggle.addEventListener("click", () => {
@@ -47,7 +48,8 @@ toggle.addEventListener("click", () => {
   show(open);
   if (open) follow();
   if (!narrow.matches) remember(open ? "open" : "closed");
-  else if (open) (marked ?? toc.querySelector('[aria-current="page"]')).focus();
+  // Opened over the page, the sidebar takes the focus: on the command in view, or on the filter that hides it.
+  else if (open) (marked === null ? toc.querySelector('[aria-current="page"]') : marked.parentElement.hidden ? input : marked).focus();
 });
 
 document.addEventListener("keydown", (event) => {
@@ -61,7 +63,13 @@ toc.addEventListener("click", (event) => {
   if (narrow.matches && event.target.closest("a") !== null) show(false);
 });
 
-const input = document.getElementById("toc-words");
+// Opened over the page, the sidebar closes when the focus or a press leaves it for the page it covers.
+function leave(event) {
+  if (narrow.matches && isOpen() && !toc.contains(event.target) && !header.contains(event.target)) show(false);
+}
+document.addEventListener("focusin", leave);
+document.addEventListener("pointerdown", leave);
+
 if (input !== null) {
   const rows = rowsOf(toc.querySelectorAll(".topics li"));
   const none = document.getElementById("toc-none");
@@ -73,8 +81,11 @@ if (input !== null) {
   window.addEventListener("pageshow", filter);
 }
 
-// The command in view: the last one whose heading has passed a line a little below the header.
-const sections = [...document.querySelectorAll("main > section[id]")];
+const sections = [...document.querySelectorAll("main > section")];
+// Where the reader is: the section in view and how far its top is from the window's. A change of width moves the
+// page under the reader, and the browser keeps no place when the sidebar leaves or joins the page's flow, so it is
+// kept here.
+let place = null;
 
 function mark(id) {
   // A command's own anchor is marked by the section that holds it.
@@ -86,8 +97,8 @@ function mark(id) {
   if (!toc.contains(document.activeElement)) link.scrollIntoView({ block: "nearest" });
 }
 
-function follow() {
-  if (links.size === 0 || !isOpen()) return;
+// The section in view is the last whose top has passed a line a little below the header.
+function note() {
   const line = header.getBoundingClientRect().bottom + 48;
   // The sections are in page order: the last above the line is found by halving.
   let low = 0;
@@ -97,7 +108,13 @@ function follow() {
     if (sections[middle].getBoundingClientRect().top <= line) low = middle;
     else high = middle - 1;
   }
-  mark(sections[low].id);
+  place = { section: sections[low], top: sections[low].getBoundingClientRect().top };
+}
+
+function follow() {
+  if (sections.length === 0) return;
+  note();
+  if (isOpen()) mark(place.section.id);
 }
 
 const hashed = () => {
@@ -108,17 +125,21 @@ const hashed = () => {
   }
 };
 
+let waiting = false;
+window.addEventListener("scroll", () => {
+  if (!waiting) {
+    requestAnimationFrame(() => {
+      waiting = false;
+      follow();
+    });
+  }
+  waiting = true;
+}, { passive: true });
+window.addEventListener("resize", () => {
+  if (place !== null) window.scrollBy(0, place.section.getBoundingClientRect().top - place.top);
+});
+if (sections.length > 0) note();
 if (links.size > 0) {
-  let waiting = false;
-  window.addEventListener("scroll", () => {
-    if (!waiting) {
-      requestAnimationFrame(() => {
-        waiting = false;
-        follow();
-      });
-    }
-    waiting = true;
-  }, { passive: true });
   mark(hashed() || sections[0].id);
   window.addEventListener("hashchange", () => mark(hashed()));
 }
