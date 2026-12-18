@@ -156,7 +156,7 @@ describe("the channel processing values (F04)", () => {
     const processing = (Object.keys(settingDefinitions) as SettingId[]).filter((id) => /^channel\.(processing-mode|hpf|gate|comp|eq|ssmcs|ducker)(\.|$)/.test(id));
     const bound = new Set(SETTING_BINDINGS.map((each) => each.setting));
     expect(processing.filter((id) => !bound.has(id)).sort()).toEqual(["channel.ssmcs.internal-makeup", "channel.ssmcs.internal-threshold"]);
-    expect(processing.filter((id) => bound.has(id))).toHaveLength(53);
+    expect(processing.filter((id) => bound.has(id))).toHaveLength(54);
   });
 
   it("write each value's help from its rule: its range, step or steps, named value and each band's", () => {
