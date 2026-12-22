@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { EditorOutput } from "./editor-output.js";
 
 /** A terminal whose writes complete as `answer` says: at once, with an error, or never. */
@@ -110,10 +110,26 @@ describe("the terminal output at the prompt (U5)", () => {
     expect(await new EditorOutput(accept.target, () => undefined).finish("\x1b[?2004l")).toBeNull();
     expect(accept.written).toEqual(["\x1b[?2004l"]);
     expect(await new EditorOutput(terminal(() => "fail").target, () => undefined).finish("x")).toBe("output_error");
-    expect(await new EditorOutput(terminal(() => "never").target, () => undefined, 20).finish("x")).toBe("output_timeout");
     const earlier = new EditorOutput(terminal(() => "fail").target, () => undefined);
     earlier.write("urx> ");
     expect(await earlier.finish("x")).toBe("output_error");
+  });
+
+  it("report a stalled last write only once when both the write and finish time out", async () => {
+    vi.useFakeTimers();
+    try {
+      const { target } = terminal(() => "never");
+      const failures: string[] = [];
+      const output = new EditorOutput(target, (failure) => failures.push(failure), 20);
+      const result = output.finish("x");
+      vi.advanceTimersByTime(20);
+      expect(failures).toEqual(["output_timeout"]);
+      vi.runAllTimers();
+      expect(await result).toBe("output_timeout");
+      expect(failures).toEqual(["output_timeout"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("report the terminal's error event, and nothing once disposed", async () => {
