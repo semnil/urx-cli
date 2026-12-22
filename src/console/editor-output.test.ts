@@ -115,18 +115,24 @@ describe("the terminal output at the prompt (U5)", () => {
     expect(await earlier.finish("x")).toBe("output_error");
   });
 
-  it("report a stalled last write only once when both the write and finish time out", async () => {
+  it.each([0, 2])("report a stalled last write only once when the write starts %i ms into finish", async (delay) => {
     vi.useFakeTimers();
     try {
       const { target } = terminal(() => "never");
       const failures: string[] = [];
       const output = new EditorOutput(target, (failure) => failures.push(failure), 20);
+      // The wait ends at 21 ms. Starting the write at 0 or 2 ms puts its deadline on either side of that wait.
+      const write = output.write.bind(output);
+      output.write = (...args) => {
+        vi.advanceTimersByTime(delay);
+        return write(...args);
+      };
       const result = output.finish("x");
-      vi.advanceTimersByTime(20);
+      vi.advanceTimersByTime(20 - delay);
+      expect(failures).toEqual(delay === 0 ? ["output_timeout"] : []);
+      vi.advanceTimersByTime(1);
       expect(failures).toEqual(["output_timeout"]);
-      vi.runAllTimers();
       expect(await result).toBe("output_timeout");
-      expect(failures).toEqual(["output_timeout"]);
     } finally {
       vi.useRealTimers();
     }
