@@ -39,14 +39,15 @@ describe("the command reference", () => {
     expect(COMMANDS.map(reading.usageOf).filter((usage) => !lines.has(usage))).toEqual([]);
   });
 
-  it("has no repeated anchor and no link to a page or an anchor that is not there", () => {
-    const ids = new Map([...pages].map(([name, html]) => [name, idsOf(html)]));
+  it("has no repeated anchor, and links to a page by its canonical address and to an anchor that is there", () => {
+    const ids = new Map([...pages.values()].map((html) => [canonicalOf(html), idsOf(html)]));
     for (const [name, html] of pages) {
-      expect(new Set(ids.get(name)).size, name).toBe(ids.get(name).length);
+      const own = ids.get(canonicalOf(html));
+      expect(new Set(own).size, name).toBe(own.length);
       for (const [, href] of html.matchAll(/<a href="([^"]+)"/g)) {
         if (href.startsWith("https://")) continue;
-        const { pathname, hash } = new URL(href, `${SITE}${name}`);
-        const anchors = ids.get(pathname.slice(1));
+        const { origin, pathname, hash } = new URL(href, `${SITE}${name}`);
+        const anchors = ids.get(`${origin}${pathname}`);
         expect(anchors, `${name}: ${href}`).toBeDefined();
         if (hash !== "") expect(anchors.includes(hash.slice(1)), `${name}: ${href}`).toBe(true);
       }
@@ -68,15 +69,15 @@ describe("the command reference", () => {
     for (const [name, html] of pages) {
       const [, href] = /<a href="([^"]+)" lang=/.exec(html);
       const counterpart = name.startsWith("ja/") ? name.slice("ja/".length) : `ja/${name}`;
-      expect(new URL(href, `${SITE}${name}`).href, name).toBe(`${SITE}${counterpart}`);
+      expect(new URL(href, `${SITE}${name}`).href, name).toBe(canonicalOf(pages.get(counterpart)));
     }
   });
 
   it("lists every first word in the sidebar of every page, and marks the page's own", () => {
     for (const [name, html] of pages) {
       const rail = /<ul class="groups">\n([\s\S]*?)\n<\/ul>/.exec(html)[1];
-      expect([...rail.matchAll(/<a href="([^"]+)"/g)].map(([, href]) => href), name).toEqual(["index.html", ...words.map((word) => `${word}.html`)]);
-      const own = name.replace(/^ja\//, "");
+      expect([...rail.matchAll(/<a href="([^"]+)"/g)].map(([, href]) => href), name).toEqual(["./", ...words.map((word) => `${word}.html`)]);
+      const own = name.endsWith("index.html") ? "./" : name.replace(/^ja\//, "");
       expect([...rail.matchAll(/<a href="([^"]+)" aria-current="page"/g)].map(([, href]) => href), name).toEqual([own]);
     }
   });

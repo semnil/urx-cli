@@ -29,8 +29,10 @@ const REPOSITORY = "https://github.com/semnil/urx-cli";
 const VERBS = ["get", "set", "watch"];
 const LANGUAGES = ["en", "ja"];
 const folderOf = (language) => (language === "en" ? "" : "ja/");
-/** A page's address: the folder of its language and its file, an index by its folder alone. */
-const addressOf = (language, file) => `${SITE}${folderOf(language)}${file === "index.html" ? "" : file}`;
+/** A page in its folder's address: its file, an index by the folder alone. */
+const inFolder = (file) => (file === "index.html" ? "" : file);
+/** A page's address, which every link to the page resolves to. */
+const addressOf = (language, file) => `${SITE}${folderOf(language)}${inFolder(file)}`;
 /** The size of the picture a shared link to a page shows, `share` of its language. */
 const SHARE = { width: 1200, height: 630 };
 /** How many of a page's settings its description names. */
@@ -194,7 +196,7 @@ ${topics.map(({ id, path }) => `<li><a href="#${id}"><code>${path.slice(1).join(
 </div>`;
       return `<nav id="toc" aria-label="${words.contents}">
 <ul class="groups">
-<li><a href="index.html"${marked(null)}>${words.all}</a></li>
+<li><a href="./"${marked(null)}>${words.all}</a></li>
 ${[...groups.keys()].map((word) => `<li><a href="${word}.html"${marked(word)}><code>${word}</code></a></li>`).join("\n")}
 </ul>${list}
 </nav>`;
@@ -234,8 +236,8 @@ ${["toc.js", ...scripts].map((name) => `<script type="module" src="${root}${name
 <body>
 <header>
 <button id="toc-toggle" type="button" aria-controls="toc" aria-expanded="true">${words.contents}</button>
-<a href="index.html">${words.title}</a>
-<a href="${other === "en" ? "../" : "ja/"}${file}" lang="${other}" hreflang="${other}">${WORDS[other].name}</a>
+<a href="./">${words.title}</a>
+<a href="${other === "en" ? "../" : "ja/"}${inFolder(file)}" lang="${other}" hreflang="${other}">${WORDS[other].name}</a>
 </header>
 <div class="layout">
 ${sidebar(current)}
