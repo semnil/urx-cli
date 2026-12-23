@@ -10,7 +10,7 @@ import { FX_RETURN_RULES, KNOB_RULES, settingDefinitions, type FxParameterRule }
 import { targetsOf } from "@urx/device-control/operations";
 import { describe, expect, it, vi } from "vitest";
 import { SILENCE_SETTINGS } from "../src/self-test-classes.js";
-import type { Peer, PeerUnit } from "./device-center-peer.js";
+import type { PeerUnit } from "./device-center-peer.js";
 import { fullUnit, keyOf, keysOf } from "./self-test-fixture.js";
 import { FULL_RUN_MS, LOCK, expectAsRead, itemOf, itemsOf, peer, readsOf, result, rewritten, unit, urx, writesOf } from "./self-test-harness.js";
 
@@ -484,56 +484,71 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
     expect(readsOf(stopped.peer.requests).filter((key) => key === main[1])).toHaveLength(1);
   });
 
+  // Store 5 on the first write back so the pan needs a second one after the final reads.
+  async function lockAtPanRewrite(values: Record<string, number | string>, onPanWrite: (count: number, parameters: Map<string, number | string>) => void) {
+    const pan = keyOf("URX44V", "channel.pan", { channel: 1 }) as string;
+    const path = `/vd/parameters/${pan}`;
+    let panWrites = 0;
+    let firstWriteBack: number | string | undefined;
+    let readsAtRewrite: number | undefined;
+    const { peer, state } = await unit("URX44V", { ...values, [pan]: 10 }, {
+      unnotified: [path],
+      storeWrite: (at) => (at === path && ++panWrites === 2 ? 5 : undefined),
+      onWrite: (key, value, parameters) => {
+        // Notify the first write back after the next write so the pan is never the last write before its notification.
+        if (firstWriteBack !== undefined) {
+          peer.notify("<id-a>", path, firstWriteBack);
+          firstWriteBack = undefined;
+        }
+        if (key !== pan) return;
+        onPanWrite(panWrites, parameters as Map<string, number | string>);
+        if (panWrites === 1) peer.notify("<id-a>", path, value);
+        if (panWrites === 2) firstWriteBack = value;
+        if (panWrites === 3) {
+          readsAtRewrite = readsOf(peer.requests).length;
+          vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+        }
+      },
+    });
+    try {
+      const pending = urx(["self-test", "--json"], peer.listPort);
+      // Wait for the timer without advancing it. The lock must precede the pan notification that wakes the wait.
+      await vi.waitUntil(() => vi.isFakeTimers() && vi.getTimerCount() > 0, { interval: 0, timeout: FULL_RUN_MS });
+      peer.notify("<id-a>", LOCK, 1);
+      peer.notify("<id-a>", path, state().get(pan));
+      const record = result((await pending).stdout);
+      expect(panWrites).toBe(3);
+      expect(readsOf(peer.requests).length).toBe(readsAtRewrite);
+      expect(record.error).toMatchObject({ code: "precondition_failed" });
+      expect(record.data.restored).toBe(false);
+      return { peer, record };
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
   it("keeps a name held as a preset that a read at the end found changed listed, though a second write back made that read stale (ST-30, ST-31)", async () => {
     const name = keyOf("URX44V", "channel.name", { channel: 1 }) as string;
-    const pan = keyOf("URX44V", "channel.pan", { channel: 1 }) as string;
     for (const changed of [true, false]) {
-      const values = { ...fullUnit("URX44V"), [name]: 3, [pan]: 10 };
-      // The pan's test write turns the name to another preset (or not); its write back stores 5, so it is written back once
-      // more, and the unit locks before the reads after that.
-      let panWrites = 0;
-      const box: { peer?: Peer } = {};
-      const made = await unit("URX44V", values, {
-        storeWrite: (path) => (path.endsWith(`/${pan}`) && ++panWrites === 2 ? 5 : undefined),
-        onWrite: (key, _value, parameters) => {
-          if (key !== pan) return;
-          if (panWrites === 1 && changed) (parameters as Map<string, number | string>).set(name, 4);
-          if (panWrites === 3) queueMicrotask(() => box.peer?.notify("<id-a>", LOCK, 1));
-        },
+      const { peer, record } = await lockAtPanRewrite({ ...fullUnit("URX44V"), [name]: 3 }, (count, parameters) => {
+        if (count === 1 && changed) parameters.set(name, 4);
       });
-      box.peer = made.peer;
-      const record = result((await urx(["self-test", "--json"], made.peer.listPort)).stdout);
-      expect(panWrites, String(changed)).toBe(3);
       const listed = (record.data.left_without_line as { setting: string }[]).map((item) => item.setting);
       expect(listed.includes("channel.name"), String(changed)).toBe(changed);
       expect((record.data.restore_lines as string[]).some((line) => line.startsWith("channel name set")), String(changed)).toBe(false);
-      for (const key of [name]) expect(writesOf(made.peer.requests), key).not.toContain(key);
-      await made.peer.close();
+      expect(writesOf(peer.requests), String(changed)).not.toContain(name);
+      await peer.close();
     }
   });
 
   it("takes no read at the end from before a second write back as a source pair's, which a stop then leaves not known (ST-31, ST-39)", async () => {
     const main = [keyOf("URX44V", "output.source", { output: "main", side: "left" }), keyOf("URX44V", "output.source", { output: "main", side: "right" })] as [string, string];
-    const pan = keyOf("URX44V", "channel.pan", { channel: 1 }) as string;
-    const values = { ...fullUnit("URX44V"), [main[0]]: 256, [main[1]]: 256, [pan]: 10 };
-    // The pan's write back stores 5, so it is written back once more; that write moves MAIN's right side to another split,
-    // and the unit locks before the reads after it.
-    let panWrites = 0;
-    const box: { peer?: Peer } = {};
-    const made = await unit("URX44V", values, {
-      storeWrite: (path) => (path.endsWith(`/${pan}`) && ++panWrites === 2 ? 5 : undefined),
-      onWrite: (key, _value, parameters) => {
-        if (key !== pan || panWrites !== 3) return;
-        (parameters as Map<string, number | string>).set(main[1], 288);
-        queueMicrotask(() => box.peer?.notify("<id-a>", LOCK, 1));
-      },
+    const values = { ...fullUnit("URX44V"), [main[0]]: 256, [main[1]]: 256 };
+    const { peer, record } = await lockAtPanRewrite(values, (count, parameters) => {
+      if (count === 3) parameters.set(main[1], 288);
     });
-    box.peer = made.peer;
-    const record = result((await urx(["self-test", "--json"], made.peer.listPort)).stdout);
-    expect(panWrites).toBe(3);
-    expect(record.data.restored).toBe(false);
     // Read at the end once, before the second write back, and not since.
-    expect(readsOf(made.peer.requests).filter((key) => key === main[1])).toHaveLength(2);
+    expect(readsOf(peer.requests).filter((key) => key === main[1])).toHaveLength(2);
     expect((record.data.left_without_line as { setting: string; target: object }[]).map((item) => `${item.setting} ${JSON.stringify(item.target)}`)).toContain('output.source-pair {"output":"main"}');
     expect((record.data.restore_lines as string[]).some((line) => line.startsWith("output source set --output=main "))).toBe(false);
   });
