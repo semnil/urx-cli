@@ -155,6 +155,8 @@ async function urx(args: string[], listPort: number, options: Options = {}) {
 const UNIT = { id: "<id-a>", model: "URX44", firmware: "1.5.0.1" };
 const records = (text: string) => text.split("\n").filter((line) => line !== "").map((line) => JSON.parse(line) as Record<string, any>);
 const until = (check: () => void) => vi.waitFor(check, { timeout: 5000 });
+// waitFor advances fake timers by its interval. Let the peer and addon run without moving the row clock.
+const waitForIo = (check: () => void) => vi.waitFor(check, { interval: 0, timeout: 5000 });
 
 async function unit(settings: Partial<PeerUnit> = {}) {
   peer = await startPeer([{ ...UNIT, ...settings }]);
@@ -408,22 +410,37 @@ describe("a meter watch (F10-M-A, M6–M8, O15)", () => {
     const at = await unit();
     const interrupt = interrupts();
     const stdout = output();
-    const pending = urx(["meter", "level", "watch", "--channel", "2", "--tap", "post", "--json"], at.listPort, { interrupts: interrupt, stdout, timing: null });
-    await until(() => expect(registered(at, "/vd/meters/115:1")).toEqual(["regist"]));
-    for (let i = 0; i < 30; i += 1) {
-      at.notify("<id-a>", "/vd/meters/115:1", -100 - i);
-      await new Promise((resolve) => setTimeout(resolve, 10));
+    const handed = await deliveries();
+    vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+    try {
+      const pending = urx(["meter", "level", "watch", "--channel", "2", "--tap", "post", "--json"], at.listPort, { interrupts: interrupt, stdout, timing: null });
+      await waitForIo(() => expect(registered(at, "/vd/meters/115:1")).toEqual(["regist"]));
+      // At 100 and 200 ms the row timer runs before the reading at that same instant.
+      for (let i = 0; i < 30; i += 1) {
+        if (i > 0) await vi.advanceTimersByTimeAsync(10);
+        at.notify("<id-a>", "/vd/meters/115:1", -100 - i);
+        await waitForIo(() => expect(handed.count()).toBe(i + 1));
+      }
+      await vi.advanceTimersByTimeAsync(9);
+      expect(stdout.started).toEqual([0, 100, 200]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(stdout.started).toEqual([0, 100, 200, 300]);
+      // No new reading in the next interval, so there is no fifth row.
+      await vi.advanceTimersByTimeAsync(100);
+      interrupt.send();
+      const result = await pending;
+      expect(result.exit).toBe(130);
+      expect(records(result.stdout).map((line) => [line.type, line.data.reading?.value ?? null, line.data.omitted_total.value])).toEqual([
+        ["observation", -10, 0],
+        ["observation", -10.9, 8],
+        ["observation", -11.9, 17],
+        ["observation", -12.9, 26],
+        ["result", null, 26],
+      ]);
+    } finally {
+      vi.useRealTimers();
+      handed.restore();
     }
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    interrupt.send();
-    const result = await pending;
-    expect(result.exit).toBe(130);
-    const gaps = stdout.started.slice(1).map((time, i) => time - (stdout.started[i] as number));
-    // The last write is the terminal result, which no interval holds.
-    for (const gap of gaps.slice(0, -1)) expect(gap).toBeGreaterThanOrEqual(99);
-    const lines = records(result.stdout);
-    expect(lines.length).toBeLessThan(8);
-    expect(lines.at(-2)?.data.reading.value).toBe(-12.9);
   });
 
   it("show the readings to a person, a stereo point's sides each with its time", async () => {
@@ -926,19 +943,23 @@ describe("a meter watch's selections, rows and endings", () => {
       const stdout = output();
       if (ending === "failed") stdout.fail.add(1);
       const handed = await deliveries();
+      vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
       try {
-        const pending = urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--json"], at.listPort, { interrupts: interrupt, stdout, timing: { intervalMs: 1000, deadlineMs: 5000 } });
-        await until(() => expect(registered(at, "/vd/meters/115:0")).toEqual(["regist"]));
+        const pending = urx(["meter", "level", "watch", "--channel", "1", "--tap", "post", "--json"], at.listPort, { interrupts: interrupt, stdout, timing: null });
+        await waitForIo(() => expect(registered(at, "/vd/meters/115:0")).toEqual(["regist"]));
         at.notify("<id-a>", "/vd/meters/115:0", -100);
-        await until(() => expect(rows(stdout)).toBe(1));
-        // Within the interval: the watch holds this reading for the next row.
+        await waitForIo(() => expect(rows(stdout)).toBe(1));
+        // Ctrl+C halfway through the interval leaves only the other half to wait for the last row.
+        await vi.advanceTimersByTimeAsync(50);
         at.notify("<id-a>", "/vd/meters/115:0", -200);
-        await until(() => expect(handed.count()).toBe(2));
+        await waitForIo(() => expect(handed.count()).toBe(2));
         interrupt.send();
-        if (ending === "abandoned") {
-          // The watch ends in the same turn as the Ctrl+C; by the next, it waits for the rest of the interval.
-          await new Promise((resolve) => setImmediate(resolve));
-          interrupt.send();
+        await vi.advanceTimersByTimeAsync(49);
+        expect(stdout.started).toEqual([0]);
+        if (ending === "abandoned") interrupt.send();
+        else {
+          await vi.advanceTimersByTimeAsync(1);
+          expect(stdout.started[1]).toBe(100);
         }
         const result = await pending;
         expect(result.exit, ending).toBe(130);
@@ -957,6 +978,7 @@ describe("a meter watch's selections, rows and endings", () => {
         if (ending === "failed") expect(result.stderr).toContain("output_error: Standard output could not be written.");
         expect(registered(at, "/vd/meters/115:0"), ending).toEqual(ending === "abandoned" ? ["regist"] : ["regist", "unregist"]);
       } finally {
+        vi.useRealTimers();
         handed.restore();
       }
       await at.close();
