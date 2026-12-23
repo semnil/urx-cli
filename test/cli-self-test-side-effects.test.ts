@@ -6,11 +6,11 @@
 // after an item's final read. Needs `pnpm build` and `pnpm build:native`.
 
 import { FX_RETURN_RULES, type FxParameterRule } from "@urx/device-control/catalog";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { SIDE_EFFECT_PARAMETERS, SIDE_EFFECT_SETTINGS, SILENCE_SETTINGS } from "../src/self-test-classes.js";
 import type { Peer } from "./device-center-peer.js";
 import { fullUnit, keyOf, keysOf, otherRaw } from "./self-test-fixture.js";
-import { FULL_RUN_MS, LOCK, commandFile, expectAsRead, interrupts, itemOf, itemsOf, result, rewritten, unit, urx, writesOf } from "./self-test-harness.js";
+import { FULL_RUN_MS, LOCK, commandFile, expectAsRead, interrupts, itemOf, itemsOf, readsOf, result, rewritten, unit, urx, writesOf } from "./self-test-harness.js";
 
 describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
   it("round-trips a side-effect item on its own, and the final write back restores what it changed natively", async () => {
@@ -169,20 +169,39 @@ describe("side-effect items (ST-2)", { timeout: FULL_RUN_MS }, () => {
     const type = keyOf("URX22", "bus.eq.type", { bus: "stereo" }) as string;
     const on = keyOf("URX22", "bus.eq.on", { bus: "stereo" }) as string;
     values[on] = 0;
-    // The STEREO EQ type's round trip turns its EQ on with no notification; the Console Lock is notified once it is written back.
+    // The STEREO EQ type's round trip turns its EQ on with no notification.
+    const path = `/vd/parameters/${type}`;
     let typeWrites = 0;
-    const box: { peer?: Peer } = {};
-    const made = await unit("URX22", values, {
-      onWrite: (key, _value, parameters) => {
+    let readsAtWriteBack: number | undefined;
+    const { peer, state } = await unit("URX22", values, {
+      unnotified: [path],
+      onWrite: (key, value, parameters) => {
         if (key !== type) return;
         (parameters as Map<string, number | string>).set(on, 1);
-        if (++typeWrites === 2) queueMicrotask(() => box.peer?.notify("<id-a>", LOCK, 1));
+        typeWrites += 1;
+        if (typeWrites === 1) peer.notify("<id-a>", path, value);
+        if (typeWrites === 2) {
+          readsAtWriteBack = readsOf(peer.requests).length;
+          vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+        }
       },
     });
-    box.peer = made.peer;
-    const record = result((await urx(["self-test", "--json"], made.peer.listPort)).stdout);
+    let run: Awaited<ReturnType<typeof urx>>;
+    try {
+      const pending = urx(["self-test", "--json"], peer.listPort);
+      // Keep the write-back deadline frozen until the lock arrives and the type notification wakes the wait.
+      await vi.waitUntil(() => vi.isFakeTimers() && vi.getTimerCount() > 0, { interval: 0, timeout: FULL_RUN_MS });
+      peer.notify("<id-a>", LOCK, 1);
+      peer.notify("<id-a>", path, state().get(type));
+      run = await pending;
+    } finally {
+      vi.useRealTimers();
+    }
+    const record = result(run.stdout);
     expect(typeWrites).toBe(2);
-    expect(Number(made.state().get(on))).toBe(1);
+    expect(readsOf(peer.requests).length).toBe(readsAtWriteBack);
+    expect(Number(state().get(on))).toBe(1);
+    expect(record.error).toMatchObject({ code: "precondition_failed" });
     expect(record.data.restored).toBe(false);
     const lines = record.data.restore_lines as string[];
     expect(lines).toContain("bus eq on set --bus=stereo --value=off");
