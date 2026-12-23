@@ -464,16 +464,21 @@ describe("the verdicts of a self-test", { timeout: FULL_RUN_MS }, () => {
       await peer.close();
     }
     // A run that stops before its final read leaves the pair not known, listed with no line.
-    let locked = false;
+    // Send the lock before answering the read of the link just written, after its initial read.
+    let linkWritten = false;
     const stopped = await unit("URX44V", values, {
       onWrite: (key) => {
-        if (key !== link || locked) return;
-        locked = true;
-        setTimeout(() => stopped.peer.notify("<id-a>", LOCK, 1), 0);
+        if (key === link) linkWritten = true;
+      },
+      onRead: (key) => {
+        if (key !== link || !linkWritten) return;
+        linkWritten = false;
+        stopped.peer.notify("<id-a>", LOCK, 1);
       },
     });
     const record = result((await urx(["self-test", "--json"], stopped.peer.listPort)).stdout);
-    expect(locked).toBe(true);
+    expect(record.error).toMatchObject({ code: "precondition_failed" });
+    expect(writesOf(stopped.peer.requests).filter((key) => key === link)).toHaveLength(1);
     expect(record.data.restored).toBe(false);
     expect(listed(record)).toContain('output.source-pair {"output":"main"}');
     expect(readsOf(stopped.peer.requests).filter((key) => key === main[1])).toHaveLength(1);
