@@ -12,7 +12,7 @@ name = "urx-output"
 path = "src/main.rs"
 
 [target.'cfg(unix)'.dependencies]
-libc = "=0.2.191"
+libc = "=0.2.192"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.101.0", features = [
