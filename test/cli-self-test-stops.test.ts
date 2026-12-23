@@ -9,7 +9,7 @@
 
 import { KNOB_RULES, settingDefinitions, type Model, type SettingId } from "@urx/device-control/catalog";
 import { targetsOf } from "@urx/device-control/operations";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { SILENCE_SETTINGS } from "../src/self-test-classes.js";
 import type { PeerUnit } from "./device-center-peer.js";
 import { fullUnit, keyOf, keysOf, undecodable } from "./self-test-fixture.js";
@@ -164,15 +164,30 @@ describe("a stopped self-test (ST-5, ST-6, ST-32)", { timeout: FULL_RUN_MS }, ()
   it("stops at a Console Lock after a test write, writes nothing back, and lists the restore lines in K36 order with the silence items last", async () => {
     const values = { ...fullUnit("URX22"), "725:0:0": 50 };
     const silence = keysOf("URX22", SILENCE_SETTINGS);
-    let count = 0;
+    const link = keyOf("URX22", "channel.stereo-link", { channel: 1 }) as string;
+    const path = `/vd/parameters/${link}`;
+    let readsAtWrite: number | undefined;
     const { peer, state, writes } = await unit("URX22", values, {
-      // At the first side-effect test write, after every silence write.
-      onWrite: () => {
-        count += 1;
-        if (count === silence.size + 1) peer?.notify("<id-a>", LOCK, 1);
+      // Hold the first side-effect write's notification and freeze its deadline after the silence phase.
+      unnotified: [path],
+      onWrite: (key) => {
+        if (key !== link || readsAtWrite !== undefined) return;
+        readsAtWrite = readsOf(peer.requests).length;
+        vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
       },
     });
-    const run = await urx(["self-test"], peer.listPort);
+    let run: Awaited<ReturnType<typeof urx>>;
+    try {
+      const pending = urx(["self-test"], peer.listPort);
+      // Once the wait is armed, the lock arrives first and the link notification wakes the wait.
+      await vi.waitFor(() => expect(vi.isFakeTimers() && vi.getTimerCount() > 0).toBe(true), { interval: 0, timeout: 5000 });
+      peer.notify("<id-a>", LOCK, 1);
+      peer.notify("<id-a>", path, state().get(link));
+      run = await pending;
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(readsOf(peer.requests).length).toBe(readsAtWrite);
     // A level already at its lowest value reads back as it was read, and needs no line.
     const floored = writes.filter((write) => silence.has(write.key) && String(write.value) !== String((values as Record<string, number | string>)[write.key] ?? 0)).length;
     expect(floored).toBeGreaterThan(0);
