@@ -30,7 +30,7 @@
     "@urx/device-control": "workspace:*"
   },
   "devDependencies": {
-    "@napi-rs/cli": "3.12.0",
+    "@napi-rs/cli": "3.13.0",
     "@types/node": "26.6.12",
     "@vitest/coverage-v8": "5.1.2",
     "js-yaml": "5.6.1",
