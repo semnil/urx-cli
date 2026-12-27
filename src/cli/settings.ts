@@ -225,7 +225,7 @@ const INPUT_INSERT_NOTES: readonly string[] = Object.freeze([
 /** The same for the output engine (F06-P-A, F06-M-A). */
 const OUTPUT_INSERT_NOTES: readonly string[] = Object.freeze([
   "The parameter is a value of the output engine, which stereo, mix-1 and mix-2 share. A read or write first reads the bus's Insert-FX type, which must be the effect, then every other bus's; a bus holding the engine with the other layout (a Compander and the Multi-band compressor) is refused (precondition_failed). A write changes the value for every bus that holds the engine: measured at System 1.5.0.1 on URX22 and URX44V, one gain write to the Compander that stereo and mix-1 both selected lowered the output of both.",
-  "Multi-band compressor: turning one-knob-on on changes the other parameters' values on the device, and one-knob-level sets values of several bands; turning it off restores none of them. A write to another parameter is sent whatever one-knob-on is.",
+  "Multi-band compressor: enabling one-knob-on changes the other parameter values on the device, and one-knob-level controls several bands; disabling one-knob-on does not restore the previous values. The CLI sends writes to other parameters whether one-knob-on is enabled or disabled.",
 ]);
 
 /** Every bound setting, in the order help lists them (F02-B, F03-G, F03-H to F03-K, F03-R, F04, F05, F06, then F07 and F08). */
@@ -817,7 +817,7 @@ export function fxParameterHelp(setting: SettingId): string {
     if (group === undefined) groups.push({ names, effects: [effect] });
     else group.effects.push(effect);
   }
-  return `The parameter: ${groups.map(({ names, effects }) => `${names} for ${all(effects)}`).join("; ")}; one another effect has is refused as unsupported`;
+  return `The parameter: ${groups.map(({ names, effects }) => `${names} for ${all(effects)}`).join("; ")}; a parameter that belongs only to another effect is rejected as unsupported`;
 }
 
 /** The holder help of an Insert-FX parameter's `--channel` or `--bus` (F06-P-A), from the shared holder lists. */
@@ -848,7 +848,7 @@ export function insertParameterHelp(setting: SettingId): string {
     if (group === undefined) groups.push({ names, effects: [effect] });
     else group.effects.push(effect);
   }
-  return `The parameter: ${groups.map(({ names, effects }) => `${names} for ${all(effects)}`).join("; ")}; one another effect has is refused as unsupported`;
+  return `The parameter: ${groups.map(({ names, effects }) => `${names} for ${all(effects)}`).join("; ")}; a parameter that belongs only to another effect is rejected as unsupported`;
 }
 
 /**
