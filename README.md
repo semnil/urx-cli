@@ -9,7 +9,17 @@ The `urx` command: operate a connected YAMAHA URX22, URX44 or URX44V and inspect
 
 Every command and argument is described in the [command reference](https://urx-cli-doc.semnil.com/), and by `urx <command> --help`.
 
-**Status:** initial development, released as `0.x` versions. The command shows its help and its version, lists the online devices (`urx device list`), reads and writes one setting at a time (`get`, and `set` with `--dry-run`) and watches one (`watch`, its value and then each change until Ctrl+C) for the physical inputs, the input source gains, the channel settings, the sends, the buses, the effects, the outputs, the oscillator, the device settings, the knob assignments, the scene and the recorder bound so far, and watches the device's meters (`meter level watch`, `meter reduction watch`). `urx settings apply <file>` applies the CURRENT settings of a settings file (`.urxf`) to the connected device, checking the whole file and planning every write before the first, with `--dry-run` to preview them. `urx run <file>` runs a command file of `get`, `set` and `settings apply` lines over one connection, checking the whole file first, with `--dry-run` to preview its writes. `urx self-test` writes each setting of the connected device to another value and back and reports what it read, with `--dry-run` to read and plan without writing; it never writes +48V, the oscillator, the sample rate, Follow USB or Auto Power OFF, and a setting that reads back what was written shows only that its address keeps a value. `urx console` opens an interactive session on one device: the same commands, one at a time over one connection, with `device current`, `device use --id <id>` to switch devices and `exit`, the session's command history (Up and Down) and Tab completion of command words, argument names and fixed choices; it needs a terminal for its input and for standard error.
+**Status:** initial development, released as `0.x` versions.
+
+The command displays help and version information and lists online devices (`urx device list`). It reads and writes one setting at a time (`get` and `set`). Use `set` with `--dry-run` to preview a write. Use `watch` to see the current value and every change until you press Ctrl+C. These operations cover the supported settings for the physical inputs, the input source gains, the channel settings, the sends, the buses, the effects, the outputs, the oscillator, the device settings, the knob assignments, the scene and the recorder. It also watches the device's meters (`meter level watch`, `meter reduction watch`).
+
+- `urx settings apply <file>` applies the CURRENT settings of a settings file (`.urxf`) to the connected device, checking the whole file and planning every write before the first, with `--dry-run` to preview them.
+
+- `urx run <file>` runs a command file of `get`, `set` and `settings apply` lines over one connection, checking the whole file first, with `--dry-run` to preview its writes.
+
+- `urx self-test` writes each setting of the connected device to another value and back and reports what it read, with `--dry-run` to read and plan without writing. It never writes +48V, the oscillator, the sample rate, Follow USB or Auto Power OFF, and a successful readback proves only that the address retains the value. It does not verify the physical effect.
+
+- `urx console` opens an interactive session on one device: the same commands, one at a time over one connection, with `device current`, `device use --id <id>` to switch devices and `exit`, the session's command history (Up and Down) and Tab completion of command words, argument names and fixed choices. It needs a terminal for its input and for standard error.
 
 ## Layout
 
@@ -20,8 +30,8 @@ Every command and argument is described in the [command reference](https://urx-c
 | `launcher` | The installed `urx` program (Rust): it checks the installation and starts the bundled Node with the command |
 | `maintenance` | The macOS installer `urx-install` and removal tool `urx-uninstall` (Rust) |
 | `installer` | The Windows installer (Inno Setup) |
-| `tools/output` | `urx-output` (Rust), which publishes a build's output whole or not at all |
-| `vendor/urx-device` | The shared library, at the commit this repository adopts |
+| `tools/output` | `urx-output` (Rust) makes the build output visible only when all files are ready. If the destination exists, the tool leaves it untouched. |
+| `vendor/urx-device` | The shared device library, pinned to a specific commit as a Git submodule |
 | `scripts` | Repository tooling: `build-inputs.mjs` checks the build inputs, `build-info.mjs` embeds the versions and commits into the build, `build-native.mjs` builds the addon, `version.mjs` keeps the copies of the CLI version in step |
 | `test` | The integration tests, through the built command and the addon, against a local Device Center peer |
 | `site` | The command reference's Japanese text, styles, sidebar, filters, icon and pictures for shared links; `scripts/build-site.mjs` makes the pages |
