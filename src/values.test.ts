@@ -420,7 +420,9 @@ describe("the Insert-FX parameters (F06-P-A, F06-G-A, F06-T-A, F06-M-A)", () => 
       expect(channel, verb).toContain("Pitch Fix: midi-enable and midi-realtime each write their own switch.");
       const bus = renderHelp(["bus", "insert-fx", "parameter", verb], "one-shot");
       expect(bus, verb).toContain("one gain write to the Compander that stereo and mix-1 both selected lowered the output of both.\n");
-      expect(bus, verb).toContain("Multi-band compressor: turning one-knob-on on changes the other parameters' values on the device,");
+      expect(bus, verb).toContain("Multi-band compressor: enabling one-knob-on changes the other parameter values on the device,");
+      expect(bus, verb).toContain("disabling one-knob-on does not restore the previous values. The CLI sends writes to other parameters whether one-knob-on is enabled or disabled.");
+      for (const text of [channel, bus]) expect(text, verb).toContain("a parameter that belongs only to another effect is rejected as unsupported");
     }
     // A value's help, each effect's parameters with their own rules.
     expect(set).toContain("For pitch-fix: coarse, ");
