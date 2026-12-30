@@ -112,7 +112,10 @@ jobs:
   # secrets of the certificate and the notarization, in the `release`
   # environment, are all set, or none is: a release tag requires them, since a
   # release's macOS files are signed and notarized (K41), and a branch dispatch,
-  # which reads no environment, signs ad hoc.
+  # which reads no environment, signs ad hoc. MACOS_SIGNING_CERT is the
+  # Developer ID Application certificate with its key, a base64 PKCS #12 file,
+  # MACOS_NOTARIZATION_USERNAME an Apple ID and MACOS_NOTARIZATION_PASSWORD
+  # its app-specific password.
   # MACOS_SIGNING_IDENTITY, beside them, names the certificate's identity to
   # sign with; without it scripts/signing-keychain.sh takes the certificate's
   # one Developer ID Application identity. This job runs nothing but the check.

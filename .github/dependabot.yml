@@ -32,7 +32,8 @@ updates:
         update-types: ["version-update:semver-major"]
 
   # The workspace crates' dependencies (Dependabot reads Cargo.lock). The napi
-  # crates are pinned with `=`, so each bump is a pull request of its own.
+  # crates are pinned with `=`; the group below says which of their updates
+  # arrive together.
   - package-ecosystem: cargo
     directory: /
     schedule:

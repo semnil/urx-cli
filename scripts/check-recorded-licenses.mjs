@@ -9,7 +9,10 @@
 // no recorded commit or published from a commit with changes, a repository
 // not on GitHub, a failed fetch and another blob each stop it. The release
 // build takes a recorded text for any version of the crate; CI runs this
-// check, which needs the network, beside it.
+// check, which needs the network, beside it. An update of such a crate whose
+// license file is unchanged passes with no change here. One whose license
+// file changed stops until the crate's license is checked and its text is
+// recorded again: the file in notices/ and its blob in RECORDED_TEXTS.
 
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";

@@ -52,8 +52,8 @@ jobs:
       - run: pnpm build:native
         timeout-minutes: 10
       # macOS measures the coverage the `coverage` job uploads; Windows runs the same tests
-      # without it. The scripts' tests run in the package job, but the site build's, which
-      # reaches src/ code no other test does.
+      # without it. The Rust crates are not measured. The scripts' tests run in the package
+      # job, but the site build's, which reaches src/ code no other test does.
       - run: pnpm test:coverage src/ test/ scripts/build-site
         if: runner.os == 'macOS'
       - run: pnpm test src/ test/ scripts/build-site
