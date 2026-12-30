@@ -238,6 +238,7 @@ export const SETTING_BINDINGS: readonly SettingBinding[] = Object.freeze([
   ruled(["input", "clip-safe-active"], "input.clip-safe-active", "input", "Whether Clip Safe of a physical input jack is reducing its gain at the moment it is read"),
   // The gain of a digital input source (F03-G), shared by every channel it feeds.
   ruled(["source", "gain"], "source.gain", "source", "The digital gain of an input source, shared by every channel it feeds"),
+  // The four basic channel controls: the `--value` help of these is written here, not taken from the shared rule.
   binding({
     path: ["channel", "on"],
     setting: "channel.on",

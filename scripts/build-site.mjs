@@ -12,6 +12,9 @@
 //
 // Every page has a sidebar: the first words, and beside them the commands of
 // the page's word with a filter of their own. The commands can be hidden.
+// Every page also carries a description and the tags a shared link reads. The
+// pictures those name, share-en.png and share-ja.png (1200x630), are made from
+// the icon of favicon.svg in a browser and kept as they are.
 //
 // Usage: node scripts/build-site.mjs [--release v<version>]
 //        --release names the release the pages are for; its version must be

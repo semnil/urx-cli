@@ -5,11 +5,13 @@ name: Pages
 # the release tag it is given, or without one those of a development build at
 # main's commit, which stay until the next release or a dispatch with that
 # release's tag. A release that a person publishes starts that dispatch with
-# its tag.
+# its tag; one published with GITHUB_TOKEN would start nothing. The custom
+# domain is in the repository's Pages settings.
 #
-# Every deployment is of a run on `main`. GitHub Pages reports a deployment of
-# a tag's run as a success, and goes on serving the previous pages, when the
-# tag's commit has been deployed before.
+# Every deployment is of a run on `main`, the one branch the `github-pages`
+# environment admits. GitHub Pages reports a deployment of a tag's run as a
+# success, and goes on serving the previous pages, when the tag's commit has
+# been deployed before.
 on:
   release:
     types: [published]

@@ -15,6 +15,9 @@ name: Tag release
 # A tag pushed with GITHUB_TOKEN starts no workflow, so release.yml's tag trigger does not
 # see this one: release.yml is dispatched on the tag, which it treats as it treats the tag's
 # push. A tag a person pushes starts release.yml through that trigger, with nothing here.
+#
+# The `release-tags` ruleset refuses to move or delete a `v*` tag, and the files of a
+# published release cannot be changed.
 on:
   workflow_run:
     workflows: [CI]
